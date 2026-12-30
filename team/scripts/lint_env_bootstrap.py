@@ -7,15 +7,22 @@ both runtimes: bash entry points and Python entry points.
 
 BASH-SIDE CHECK
 ---------------
-Every executable non-lib ``.sh`` file under the swept script directories
-(``scripts/``, ``scripts/cm/``, ``scripts/dashboard/``) that contains a
-non-comment reference to ``PGAI_AGENT_KANBAN_ROOT_PATH`` must source either
+Every executable non-lib ``.sh`` file in the swept script directories
+(see SCOPE) whose code reads a root variable must source either
 ``env_bootstrap.sh`` (the canonical prelude) or ``wake_common.sh`` (the
-accepted equivalent for wake-family entry points).
+accepted equivalent for wake-family entry points), before it first reads
+the root. A read is any mention of ``PGAI_AGENT_KANBAN_ROOT_PATH``, or an
+expansion of the older ``KANBAN_ROOT`` in a script that does not assign
+that name itself (one that does owns a variable of its own by that name).
+A line that only captures the root with a default to test it
+(``ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"``) is not the first use, so a
+script that sources the prelude only when no root is given passes.
 
-A file that references the root env var without sourcing one of the two
-approved preludes is a violation — it means the script may fail silently
-on unsourced shells.
+A source is a ``source`` or ``.`` command at the start of a line, indented
+or not, optionally behind ``if`` / ``if !`` or a ``[[ ... ]] &&`` test,
+whose word names the prelude; a prelude named in a printed message is not
+a source. A file that reads the root without such a source is a
+violation — it means the script may fail silently on unsourced shells.
 
 An entry point named in ``_BASH_ROOT_ENTRY_POINTS`` (``task-status.sh``)
 must source a prelude even though it never names the variable: the
@@ -26,47 +33,55 @@ itself is a violation too: the prelude has already sourced the root's
 shell-env once, with nounset lifted, and a second source under the
 script's own strict mode stops on a shell-env that tests an unset variable.
 
-A top-level source of ``env_bootstrap.sh`` that would let the script run
-on after the prelude returns non-zero is a violation as well: the prelude's
-refusals ``return 1`` and rely on the caller to stop. A source line counts
-as stopping when it carries an ``||`` branch that exits or returns
-(``|| exit 1``, ``|| return 1``, ``|| { ...; exit 2; }``), or when a
-top-level ``set`` line before it turns errexit on (``set -e``,
-``set -euo pipefail``, ``set -o errexit``) and no later top-level
-``set +e`` turns it off again. "Top-level" means the line starts in
-column 0; an indented source or ``set`` (inside a function or a block) is
-not judged. A source behind ``if ! source ...; then`` is not a bare source
-line and is not reported.
+A source of ``env_bootstrap.sh`` that would let the script run on after
+the prelude returns non-zero is a violation as well: the prelude's
+refusals ``return 1`` and rely on the caller to stop. Every source line is
+judged, indented or not. One with an ``||`` branch stops only when that
+branch exits or returns (``|| exit 1``, ``|| return 1``,
+``|| { ...; exit 2; }``); ``|| true`` or ``|| echo ...`` runs on, errexit
+or not. One with no ``||`` branch stops when a top-level (column 0)
+``set`` line before it turns errexit on (``set -e``, ``set -euo pipefail``,
+``set -o errexit``) and no later top-level ``set +e`` turns it off again.
+A source behind ``if ! source ...; then`` is a test the script handles
+itself and is not reported.
 
 PYTHON-SIDE CHECK
 -----------------
 Every Python file outside ``pgai_agent_kanban/env.py`` (the canonical
-resolver) and outside test files must NOT access
-``PGAI_AGENT_KANBAN_ROOT_PATH`` directly via ``os.environ``.  Python entry
-points must import ``resolve_kanban_root`` from ``pgai_agent_kanban.env``
-and call it; bypassing the resolver is a violation.
+resolver) and outside test files must NOT read a root variable
+(``PGAI_AGENT_KANBAN_ROOT_PATH`` or ``KANBAN_ROOT``) from the environment
+itself. The file is read as a syntax tree: ``os.environ[NAME]``,
+``os.environ.get(NAME ...)`` and ``os.getenv(NAME ...)`` are reads,
+whatever name ``os`` is imported under, as are ``environ`` and ``getenv``
+imported from ``os`` by name, and a call written over several lines.
+Setting the variable for a child (an assignment to ``os.environ[NAME]``)
+is not a read, nor is a name ``environ`` that was not imported from
+``os``. Python entry points must import ``resolve_kanban_root`` from
+``pgai_agent_kanban.env`` and call it; bypassing the resolver is a
+violation.
 
-Comment lines (lines whose first non-whitespace character is ``#``) are
-excluded from both checks — documentation references do not imply a runtime
-dependency.
+Comments, heredoc bodies (bash), docstrings and other string text
+(Python) are excluded from both checks — documentation references do not
+imply a runtime dependency.
 
 SCOPE
 -----
-Bash directories scanned (non-recursive in each, then recursive into
-``cm/`` and ``dashboard/`` subdirectories):
+Bash directories scanned (the direct children of each):
 
   scripts/                  top-level entry points
   scripts/cm/               CM scripts
   scripts/dashboard/        dashboard pane scripts
+  scripts/cleanup/          cleanup scripts
+  scripts/migrate/          data migrations
+  scripts/migrations/       version migrations
 
-Directories NOT in scope (cleanup/, harness/) are not scanned. In cleanup/,
-cleanup.sh, cleanup_logs.sh and purge-old-files.sh source env_bootstrap.sh
-on every run, and test-stale-artifact-branches.sh sources it when neither
---kanban-root nor PGAI_AGENT_KANBAN_ROOT_PATH names a root.
+Directories NOT in scope (harness/, wake/, lib/) are not scanned. In
+cleanup/, test-stale-artifact-branches.sh sources env_bootstrap.sh only
+when neither --kanban-root nor PGAI_AGENT_KANBAN_ROOT_PATH names a root.
 
 Python scope:
 
-  scripts/*.py              Python CLI entry points
+  scripts/**/*.py           Python CLI entry points and their helpers
   pgai_agent_kanban/**/*.py package modules (excluding env.py and tests)
 
 FINDINGS
@@ -124,6 +139,7 @@ EXAMPLES
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import sys
@@ -159,8 +175,13 @@ _KIND_PYTHON_DIRECT_READ = "python-direct-env-read"
 # The root env var that entry points must NOT access directly.
 _ROOT_VAR = "PGAI_AGENT_KANBAN_ROOT_PATH"
 
-# Approved bash prelude source lines (structural check — presence of the
-# filename is sufficient; the full path form may vary).
+# The older name for the root, which the prelude and the resolver still read.
+_OLDER_ROOT_VAR = "KANBAN_ROOT"
+
+# Both root variables, as Python reads them.
+_ROOT_VARS: tuple[str, ...] = (_ROOT_VAR, _OLDER_ROOT_VAR)
+
+# Approved bash preludes; a source of either counts.
 _BASH_APPROVED_PRELUDES: tuple[str, ...] = (
     "env_bootstrap.sh",
     "wake_common.sh",
@@ -171,6 +192,32 @@ _BASH_APPROVED_PRELUDES: tuple[str, ...] = (
 # source an approved prelude all the same.
 _BASH_ROOT_ENTRY_POINTS: tuple[str, ...] = ("task-status.sh",)
 
+# A line that sources an approved prelude: a `source` or `.` command at the
+# start of the line, optionally indented, behind `if` / `if !` or behind a
+# `[[ ... ]] &&` test, whose word names the prelude. A prelude named in a
+# printed message or any other string is not a source. ``lead`` holds what
+# stands before the command; a source behind `if` is a guarded test, not a
+# bare source line.
+_BASH_PRELUDE_SOURCE_RE = re.compile(
+    r"^\s*(?P<lead>(?:if\s+)?(?:!\s+)?|\[\[[^]]*\]\]\s*&&\s*)(?:source|\.)\s+[^;&|]*?"
+    r"(?P<name>env_bootstrap|wake_common)\.sh\b"
+)
+
+# A read of the older root variable: an expansion of it. A script that
+# assigns the name itself (``KANBAN_ROOT="$2"``) owns a variable of its own
+# by that name, and its expansions are not reads of the environment.
+_BASH_OLDER_ROOT_READ_RE = re.compile(r"\$\{?" + _OLDER_ROOT_VAR + r"\b")
+_BASH_OLDER_ROOT_ASSIGN_RE = re.compile(r"(?:^|[\s;(])" + _OLDER_ROOT_VAR + r"=")
+
+# A line that only captures the root variable with a default to test it
+# (``ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"``): it reads nothing the prelude
+# must have set first, so it is not the first use the ordering check finds.
+_BASH_ROOT_CAPTURE_RE = re.compile(
+    r"""^\s*(?:local\s+|export\s+|readonly\s+)?[A-Za-z_][A-Za-z0-9_]*="?\$\{"""
+    + _ROOT_VAR
+    + r""":?-[^}]*\}"?\s*(?:#.*)?$"""
+)
+
 # A line that sources a shell-env file as a command of its own, optionally
 # behind a `[[ -f ... ]] &&` test. A shell-env named inside a string (an
 # echoed hint, a line typed into a pane) is not a source.
@@ -178,24 +225,26 @@ _BASH_SHELL_ENV_SOURCE_RE = re.compile(
     r"""^\s*(?:\[\[[^]]*\]\]\s*&&\s*)?(?:source|\.)\s+["']?[^"'\s]*shell-env["']?\s*(?:\|\|.*)?$"""
 )
 
-# A top-level (column 0) command that sources env_bootstrap.sh, and the
-# `|| exit` / `|| return` branch that makes such a source stop on failure.
-_BASH_TOP_PRELUDE_SOURCE_RE = re.compile(r"^(?:source|\.)\s+.*env_bootstrap\.sh")
-_BASH_PRELUDE_STOP_RE = re.compile(r"env_bootstrap\.sh.*\|\|.*\b(?:exit|return)\b")
+# The `||` branch of a source line, and the exit or return that makes it stop.
+_BASH_OR_BRANCH_RE = re.compile(r"\|\|(?P<branch>.*)$")
+_BASH_STOP_RE = re.compile(r"\b(?:exit|return)\b")
 
 # A top-level `set` command; its arguments stop at a command separator or
 # a comment.
 _BASH_TOP_SET_RE = re.compile(r"^set\s+(?P<args>[^;#&|]*)")
 
-# Bash script directories to sweep, relative to team/scripts/.
-# Each tuple is (base_dir_relative_to_scripts, recursive).
+# Bash script directories to sweep, relative to team/scripts/; only the
+# direct children of each are read.
 _BASH_SCRIPT_SUBDIRS: tuple[str, ...] = (
-    "",  # scripts/ itself (non-recursive, only direct children)
-    "cm",  # scripts/cm/
-    "dashboard",  # scripts/dashboard/
+    "",  # scripts/ itself
+    "cm",
+    "dashboard",
+    "cleanup",
+    "migrate",
+    "migrations",
 )
 
-# Python module directories to scan, relative to team/.
+# Python module directories to scan, relative to team/, each recursively.
 # The canonical resolver itself is excluded.
 _PYTHON_SCAN_DIRS: tuple[str, ...] = (
     "scripts",
@@ -206,10 +255,6 @@ _PYTHON_SCAN_DIRS: tuple[str, ...] = (
 # define the access pattern it owns.
 _CANONICAL_RESOLVER_NAME = "env.py"
 _CANONICAL_RESOLVER_PACKAGE = "pgai_agent_kanban"
-
-# Pattern: a non-comment line in a Python file that reads the root env var
-# directly via os.environ (both dict-style and .get() form).
-_PY_DIRECT_ENV_READ_RE = re.compile(r'os\.environ\s*(?:\[|\.get\s*\()\s*["\']' + re.escape(_ROOT_VAR) + r'["\']')
 
 
 # ---------------------------------------------------------------------------
@@ -304,62 +349,63 @@ def _heredoc_body_line_numbers(lines: list[str]) -> set[int]:
     return body_lines
 
 
-def _file_references_root_var(text: str) -> bool:
-    """Return True when the file contains a non-comment, non-heredoc-body line
-    referencing the root env var.
-    """
+def _code_lines(text: str) -> list[tuple[int, str]]:
+    """The 1-based (line number, line) pairs of *text* that are code: not a comment, not a heredoc body."""
     lines = text.splitlines()
     heredoc_body = _heredoc_body_line_numbers(lines)
-    for lineno, line in enumerate(lines, start=1):
-        if lineno in heredoc_body:
-            continue
-        if not _line_is_comment(line) and _ROOT_VAR in line:
-            return True
-    return False
+    return [
+        (lineno, line)
+        for lineno, line in enumerate(lines, start=1)
+        if lineno not in heredoc_body and not _line_is_comment(line)
+    ]
+
+
+def _prelude_source(line: str, prelude: str | None = None) -> re.Match[str] | None:
+    """The match when *line* sources an approved prelude (or the one named *prelude*), else None."""
+    m = _BASH_PRELUDE_SOURCE_RE.match(line)
+    if m and (prelude is None or f"{m.group('name')}.sh" == prelude):
+        return m
+    return None
+
+
+def _line_reads_root(line: str, *, owns_older_name: bool) -> bool:
+    """True when the code *line* reads a root variable.
+
+    Any mention of ``PGAI_AGENT_KANBAN_ROOT_PATH`` counts; the older
+    ``KANBAN_ROOT`` counts as an expansion, unless the script assigns that
+    name itself (*owns_older_name*).
+    """
+    if _ROOT_VAR in line:
+        return True
+    return not owns_older_name and bool(_BASH_OLDER_ROOT_READ_RE.search(line))
+
+
+def _owns_older_name(code: list[tuple[int, str]]) -> bool:
+    """True when the script assigns ``KANBAN_ROOT`` itself, so that name is a variable of its own."""
+    return any(_BASH_OLDER_ROOT_ASSIGN_RE.search(line) for _, line in code)
+
+
+def _file_references_root_var(text: str) -> bool:
+    """Return True when a code line of the file reads a root variable."""
+    code = _code_lines(text)
+    owns = _owns_older_name(code)
+    return any(_line_reads_root(line, owns_older_name=owns) for _, line in code)
 
 
 def _file_sources_approved_prelude(text: str) -> bool:
-    """Return True when the file contains a source/. call for an approved prelude.
-
-    Checks for both ``source <name>`` and ``. <name>`` forms anywhere in the
-    file content (including the shellcheck-source comment directive is not
-    sufficient; the actual runtime source call must be present).
-    """
-    for line in text.splitlines():
-        stripped = line.strip()
-        for prelude in _BASH_APPROVED_PRELUDES:
-            # Match: source "...env_bootstrap.sh" or . "...env_bootstrap.sh"
-            # or source '...' or the bare form: source lib/env_bootstrap.sh
-            if re.search(
-                r"\b(source|\.)\b.*" + re.escape(prelude),
-                stripped,
-            ) and not stripped.startswith("#"):
-                return True
-    return False
+    """Return True when a code line of the file sources an approved prelude with ``source`` or ``.``."""
+    return any(_prelude_source(line) for _, line in _code_lines(text))
 
 
 def _source_precedes_first_usage(text: str) -> tuple[bool, int, int]:
     """Return whether the approved prelude source appears BEFORE the first usage.
 
-    The predicate gap this lint targets: a script can source an approved
-    prelude anywhere in the file and pass the old presence-only check — even
-    when the source appears AFTER the first non-comment runtime use of
-    PGAI_AGENT_KANBAN_ROOT_PATH.  Such a script fails from a fresh shell because
-    the env var is read before the bootstrap has a chance to set it.
-
-    This function closes that hole by checking LINE ORDER, not just presence.
-
-    Heredoc body lines are excluded from the usage scan.  A reference to
-    PGAI_AGENT_KANBAN_ROOT_PATH inside a ``<<HELPTEXT ... HELPTEXT`` block is
-    documentation (for example, a ``--help`` output block), not executable code.
-    Including heredoc body text in the first-use scan produces false ordering
-    violations when ``--help`` heredocs that describe the env var appear above
-    the ``source env_bootstrap.sh`` line.
-
-    Parameters
-    ----------
-    text:
-        Full file content as a string.
+    A script can source an approved prelude anywhere in the file; one that
+    reads the root before the source fails from a fresh shell because the
+    variable is read before the bootstrap has a chance to set it. Comments
+    and heredoc bodies (a ``--help`` text, for example) are not code, and a
+    line that only captures the root with a default to test it
+    (``ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"``) is not a use.
 
     Returns
     -------
@@ -368,43 +414,22 @@ def _source_precedes_first_usage(text: str) -> tuple[bool, int, int]:
         ``ordering_ok`` is True when the source appears before the first usage
         (or when the file has a source but no runtime usage — exempt).
         Line numbers are 1-based; 0 means "not found".
-        When ``ordering_ok`` is False, the caller should report both line numbers
-        in the violation message so the operator knows exactly what to move.
     """
-    lines = text.splitlines()
-    heredoc_body = _heredoc_body_line_numbers(lines)
-    first_source_line: int = 0
-    first_usage_line: int = 0
-
-    for lineno, line in enumerate(lines, start=1):
-        # Skip heredoc body lines — they are documentation, not executable code.
-        if lineno in heredoc_body:
-            continue
-
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            continue
-
-        # Detect the first approved-prelude source call.
-        if first_source_line == 0:
-            for prelude in _BASH_APPROVED_PRELUDES:
-                if re.search(r"\b(source|\.)\b.*" + re.escape(prelude), stripped):
-                    first_source_line = lineno
-                    break
-
-        # Detect the first non-comment, non-heredoc-body runtime use of the root env var.
-        if first_usage_line == 0 and _ROOT_VAR in line:
-            first_usage_line = lineno
-
-    # Ordering is correct when:
-    #  - There is a source AND it precedes the first usage.
-    #  - There is a source but no usage (the bootstrap call itself may not
-    #    count, and pure-bootstrap helpers don't use the var directly).
+    code = _code_lines(text)
+    owns = _owns_older_name(code)
+    first_source_line = next((lineno for lineno, line in code if _prelude_source(line)), 0)
+    first_usage_line = next(
+        (
+            lineno
+            for lineno, line in code
+            if _line_reads_root(line, owns_older_name=owns) and not _BASH_ROOT_CAPTURE_RE.match(line)
+        ),
+        0,
+    )
     if first_source_line == 0:
         # No source found — not an ordering issue, handled by _file_sources_approved_prelude.
         return True, 0, first_usage_line
     if first_usage_line == 0:
-        # Source present, no runtime usage detected — ordering is fine.
         return True, first_source_line, 0
     return first_source_line < first_usage_line, first_source_line, first_usage_line
 
@@ -416,14 +441,8 @@ def _second_shell_env_source_lines(text: str) -> list[int]:
     sources shell-env on its own terms) or sources no shell-env itself.
     Comment lines and heredoc bodies are not code and are skipped.
     """
-    lines = text.splitlines()
-    heredoc_body = _heredoc_body_line_numbers(lines)
-    code = [
-        (lineno, line)
-        for lineno, line in enumerate(lines, start=1)
-        if lineno not in heredoc_body and not _line_is_comment(line)
-    ]
-    if not any(re.search(r"\b(source|\.)\b.*env_bootstrap\.sh", line) for _, line in code):
+    code = _code_lines(text)
+    if not any(_prelude_source(line, "env_bootstrap.sh") for _, line in code):
         return []
     return [lineno for lineno, line in code if _BASH_SHELL_ENV_SOURCE_RE.match(line)]
 
@@ -450,13 +469,16 @@ def _set_line_errexit(line: str) -> bool | None:
 
 
 def _unguarded_prelude_source_lines(text: str) -> list[int]:
-    """1-based lines of top-level env_bootstrap.sh sources that do not stop on failure.
+    """1-based lines that source env_bootstrap.sh and do not stop on its failure.
 
-    A source stops on failure when its own line carries an ``||`` branch
-    that exits or returns, or when errexit is on at that point from the
-    top-level ``set`` lines above it. Only column-0 lines are judged;
-    comment lines and heredoc bodies are skipped. A source line continued
-    with a trailing backslash is read together with its continuation.
+    Every source line is judged, indented or not. One with an ``||``
+    branch stops only when that branch exits or returns (``|| true`` and
+    ``|| echo ...`` let the script run on, errexit or not); one with no
+    ``||`` branch stops when errexit is on at that point from the
+    top-level ``set`` lines above it. A source behind ``if`` is a test the
+    script handles itself and is not judged. Comment lines and heredoc
+    bodies are skipped; a source line continued with a trailing backslash
+    is read together with its continuation.
     """
     lines = text.splitlines()
     heredoc_body = _heredoc_body_line_numbers(lines)
@@ -470,14 +492,17 @@ def _unguarded_prelude_source_lines(text: str) -> list[int]:
         if state is not None:
             errexit = state
             continue
-        if not _BASH_TOP_PRELUDE_SOURCE_RE.match(line):
+        m = _prelude_source(line, "env_bootstrap.sh")
+        if not m or m.group("lead").strip().startswith("if"):
             continue
         command = line
         follow = idx
         while command.rstrip().endswith("\\") and follow + 1 < len(lines):
             follow += 1
             command = command.rstrip()[:-1] + " " + lines[follow]
-        if not errexit and not _BASH_PRELUDE_STOP_RE.search(command):
+        branch = _BASH_OR_BRANCH_RE.search(command[m.end() :])
+        stops = bool(_BASH_STOP_RE.search(branch.group("branch"))) if branch else errexit
+        if not stops:
             unguarded.append(lineno)
     return unguarded
 
@@ -489,9 +514,9 @@ def check_bash_side(
 ) -> list[Violation]:
     """Check all bash entry points in the swept directories.
 
-    For each executable ``.sh`` file in ``scripts/``, ``scripts/cm/``, and
-    ``scripts/dashboard/`` (non-recursive within each), if the file contains
-    a non-comment reference to ``PGAI_AGENT_KANBAN_ROOT_PATH``, assert that
+    For each executable ``.sh`` file directly in ``scripts/`` or one of its
+    ``cm/``, ``dashboard/``, ``cleanup/``, ``migrate/`` and ``migrations/``
+    folders, if a code line of the file reads a root variable, assert that
     it sources ``env_bootstrap.sh`` or ``wake_common.sh``. Every such file,
     whether or not it names the root, is also checked for a second
     shell-env source and for a top-level ``env_bootstrap.sh`` source that
@@ -563,7 +588,8 @@ def check_bash_side(
                         path=sh_path,
                         message=(
                             f"sources env_bootstrap.sh at line {lineno} without stopping on its "
-                            f"failure (no '|| exit 1' on the line and no 'set -e' above it), so a "
+                            f"failure (no '|| exit 1' on the line, and no 'set -e' above it or an "
+                            f"'||' branch that does not exit), so a "
                             f"prelude refusal lets the script run on"
                         ),
                         line=lineno,
@@ -619,21 +645,64 @@ def check_bash_side(
 # ---------------------------------------------------------------------------
 
 
-def _py_line_is_comment(line: str) -> bool:
-    """Return True when the Python line is a comment (first non-ws char is ``#``)."""
-    return line.lstrip().startswith("#")
+def _python_root_reads(text: str) -> list[int]:
+    """1-based lines where the Python *text* reads a root variable from the environment.
 
-
-def _py_is_string_literal_context(line: str, match_start: int) -> bool:
-    """Return True when the match appears to be inside a docstring or string literal.
-
-    Heuristic: the line content before the match starts with triple-quote
-    or is part of a multi-line string.  This is a lightweight filter; the
-    check is conservative (errs toward reporting rather than suppressing).
+    The file is read as a syntax tree, so a read written over several
+    lines is found and a comment, docstring or printed text is not. A read
+    is ``os.environ[NAME]`` (not an assignment or a ``del``),
+    ``os.environ.get(NAME ...)`` or ``os.getenv(NAME ...)``, with ``os``
+    imported under any name or ``environ`` / ``getenv`` imported from
+    ``os`` by name; NAME is either root variable. A name ``environ`` that
+    was not imported from ``os`` (a parameter, say) is not the environment.
+    A file that does not parse reports nothing here.
     """
-    # If the line has a triple-quote before the match, consider it a string context.
-    prefix = line[:match_start]
-    return '"""' in prefix or "'''" in prefix
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+
+    os_names: set[str] = set()
+    environ_names: set[str] = set()
+    getenv_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os" or (alias.name.startswith("os.") and not alias.asname):
+                    os_names.add(alias.asname or "os")
+        elif isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+            for alias in node.names:
+                if alias.name == "environ":
+                    environ_names.add(alias.asname or alias.name)
+                elif alias.name == "getenv":
+                    getenv_names.add(alias.asname or alias.name)
+
+    def _is_os_attr(node: ast.AST, attr: str) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr == attr
+            and isinstance(node.value, ast.Name)
+            and node.value.id in os_names
+        )
+
+    def _is_environ(node: ast.AST) -> bool:
+        return _is_os_attr(node, "environ") or (isinstance(node, ast.Name) and node.id in environ_names)
+
+    def _is_root_name(node: ast.AST) -> bool:
+        return isinstance(node, ast.Constant) and node.value in _ROOT_VARS
+
+    reads: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            if _is_environ(node.value) and _is_root_name(node.slice):
+                reads.add(node.lineno)
+        elif isinstance(node, ast.Call) and node.args and _is_root_name(node.args[0]):
+            func = node.func
+            is_get = isinstance(func, ast.Attribute) and func.attr == "get" and _is_environ(func.value)
+            is_getenv = _is_os_attr(func, "getenv") or (isinstance(func, ast.Name) and func.id in getenv_names)
+            if is_get or is_getenv:
+                reads.add(node.lineno)
+    return sorted(reads)
 
 
 def check_python_file_for_direct_env_reads(
@@ -641,7 +710,7 @@ def check_python_file_for_direct_env_reads(
     *,
     verbose: bool = False,
 ) -> list[tuple[int, str]]:
-    """Scan a Python file for non-comment direct ``os.environ`` reads of the root var.
+    """Scan a Python file for direct environment reads of a root variable.
 
     Parameters
     ----------
@@ -658,17 +727,9 @@ def check_python_file_for_direct_env_reads(
     if verbose:
         print(f"  [python] {py_path}")
 
-    hits: list[tuple[int, str]] = []
     text = py_path.read_text(encoding="utf-8", errors="replace")
-
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if _py_line_is_comment(line):
-            continue
-        m = _PY_DIRECT_ENV_READ_RE.search(line)
-        if m and not _py_is_string_literal_context(line, m.start()):
-            hits.append((lineno, line.rstrip()))
-
-    return hits
+    lines = text.splitlines()
+    return [(lineno, lines[lineno - 1].rstrip()) for lineno in _python_root_reads(text)]
 
 
 def _should_exclude_python_file(
@@ -722,9 +783,9 @@ def check_python_side(
 ) -> list[Violation]:
     """Check Python entry points and package modules for direct env-var reads.
 
-    Scans ``team/scripts/*.py`` and ``team/pgai_agent_kanban/**/*.py``
-    (excluding the canonical resolver and test files) for lines that access
-    ``PGAI_AGENT_KANBAN_ROOT_PATH`` directly via ``os.environ``.
+    Scans ``team/scripts/**/*.py`` and ``team/pgai_agent_kanban/**/*.py``
+    (excluding the canonical resolver and test files) for direct environment
+    reads of either root variable.
 
     Parameters
     ----------
@@ -747,12 +808,7 @@ def check_python_side(
                 print(f"  [python] directory not found, skipping: {scan_dir}")
             continue
 
-        if scan_subdir == "scripts":
-            # Only direct .py files in scripts/ — not subdirectories.
-            candidates = sorted(scan_dir.glob("*.py"))
-        else:
-            # Recursive scan of pgai_agent_kanban/ package.
-            candidates = sorted(scan_dir.rglob("*.py"))
+        candidates = sorted(scan_dir.rglob("*.py"))
 
         for py_path in candidates:
             if _should_exclude_python_file(py_path, team_dir=team_dir):
@@ -766,7 +822,7 @@ def check_python_side(
                     Violation(
                         path=py_path,
                         message=(
-                            f"line {lineno}: direct os.environ read of {_ROOT_VAR} "
+                            f"line {lineno}: direct environment read of the kanban root "
                             f"outside the canonical resolver — "
                             f"import resolve_kanban_root from pgai_agent_kanban.env instead: "
                             f"{line_content!r}"
@@ -818,7 +874,7 @@ def _remedy(v: Violation, *, scripts_dir: Path, relint: str) -> str:
             f"around it); env_bootstrap.sh has already sourced it. Then re-check: {relint}"
         )
     return (
-        f"in {v.path}, replace the os.environ read of {_ROOT_VAR} on line {v.line} with "
+        f"in {v.path}, replace the environment read of the kanban root on line {v.line} with "
         f"resolve_kanban_root() imported from pgai_agent_kanban.env, then re-check: {relint}"
     )
 
@@ -853,7 +909,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "(must source env_bootstrap.sh or wake_common.sh, and that source must stop "
             "the script when the prelude fails: '|| exit 1' on the source line or "
             "'set -e' above it) and Python entry points "
-            "(must not read PGAI_AGENT_KANBAN_ROOT_PATH via os.environ directly).  "
+            "(must not read PGAI_AGENT_KANBAN_ROOT_PATH or KANBAN_ROOT from the environment directly).  "
             "Quality class: each violation is a finding, and the lint exits 0 "
             "whatever it finds."
         ),

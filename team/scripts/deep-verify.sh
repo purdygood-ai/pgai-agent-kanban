@@ -59,9 +59,13 @@
 # project.cfg, then kanban.cfg, then the default (weekly; 03:00-03:59)
 # (pgai_agent_kanban.deep_verify.schedule.evaluate_due). A run that is not
 # due starts nothing, writes nothing and exits 0 after its one narration
-# line (the resolution line is printed only once the run is due); an
+# line (the resolution line is printed only once the run is due). A ledger
+# whose latest record cannot be read prints one line naming the ledger and
+# the reason and is read as never deep-verified (window and deep_verify=off
+# still apply); an
 # unrecognized deep_verify value refuses dual-channel (CENSUS-ANCHOR
-# deep-verify-02). A due run passes the hook the words of project.cfg
+# deep-verify-02), and a python3 older than 3.12 gets the guard's one refusal
+# before the ledger is read (CENSUS-ANCHOR deep-verify-09). A due run passes the hook the words of project.cfg
 # [hooks] deep_verify_scheduled_args (default empty), split as POSIX shell
 # words, ahead of any words after a bare --; a value that is not shell words
 # refuses dual-channel (CENSUS-ANCHOR deep-verify-07). Without --project it
@@ -76,8 +80,9 @@
 #        cited); or the run's record could not be written; or refused:
 #        --image or --operator-approved given before the bare --, the
 #        project is not registered, the in-repo hook is not executable, the
-#        log folder cannot be created, the result cannot be read, or
-#        (--scheduled) deep_verify is unrecognized or
+#        python3 on PATH is older than 3.12 (the guard's one refusal, before
+#        the log folder), the log folder cannot be created, the result cannot
+#        be read, or (--scheduled) deep_verify is unrecognized or
 #        deep_verify_scheduled_args is not shell words; or (--scheduled
 #        fan-out) any project's run exited non-zero
 #
@@ -215,9 +220,10 @@ if argparse_has help; then
         "not due (no record written); 1 = verdict failed or timed-out (a bug per" \
         "failed check filed or cited), or the record could not be written, or" \
         "refused: --image or --operator-approved before the bare --, unregistered" \
-        "--project, a non-executable in-repo hook, an unwritable log folder, an" \
-        "unreadable result, an unrecognized [release] deep_verify value, or" \
-        "[hooks] deep_verify_scheduled_args that is not shell words."
+        "--project, a non-executable in-repo hook, a python3 older than 3.12, an" \
+        "unwritable log folder, an unreadable result, an unrecognized [release]" \
+        "deep_verify value, or [hooks] deep_verify_scheduled_args that is not shell" \
+        "words."
     exit 0
 fi
 
@@ -443,21 +449,44 @@ if argparse_has scheduled; then
         exit 0
     fi
 
+    # The python3 check, ahead of the due-check's Python steps (the ledger
+    # read, then the due decision): an older python3 would fail both, and the
+    # failures read as an unreadable ledger or a not-due run with exit
+    # 0. The guard's python_version_guard.too_old refusal is the one error
+    # instead, before any hook runs or anything is written.
+    if ! pp_python_check pgai_agent_kanban.deep_verify.schedule; then
+        # BLOCK-WORTHY: the due-check runs package Python this python3 cannot
+        # run, so the scheduled run cannot decide whether it is due and
+        # verification cannot run at all; the guard printed its dual-channel
+        # refusal, no hook ran and nothing was recorded.
+        # CENSUS-ANCHOR: deep-verify-09
+        exit 1
+    fi
+
     _dv_offhours_window="$(pp_deep_verify_offhours_window "${_dv_project}")"
     _dv_now_iso="${PGAI_DEEP_VERIFY_NOW:-$(date -u +%Y-%m-%dT%H:%M:%S+00:00)}"
 
     _dv_last_run_iso=""
-    if _dv_ledger_latest="$(deep_verify_ledger_read_latest "${_dv_project}")"; then
+    _dv_ledger_err_file="$(pgai_mktemp deep_verify_ledger_read_err)"
+    if _dv_ledger_latest="$(deep_verify_ledger_read_latest "${_dv_project}" 2>"${_dv_ledger_err_file}")"; then
         _dv_last_run_iso="$(printf '%s\n' "${_dv_ledger_latest}" | sed -n 's/^timestamp=//p')"
     else
-        # A malformed ledger cannot be trusted to answer "is this due" --
-        # fail safe (skip this cycle, do not guess) rather than fail open
-        # (running the hook on ambiguous state). Writes no record, touches
-        # no task state; the operator fixes the ledger and the next
-        # scheduled firing (or an on-demand run) re-evaluates cleanly.
-        echo "deep-verify: project=${_dv_project} scheduled run skipped -- ledger unreadable: ${_dv_ledger_latest}" >&2
-        exit 0
+        # A ledger whose latest record cannot be read leaves the project
+        # treated as never deep-verified: the due-check below gets an empty
+        # last-run time, so the off-hours window still applies and a run
+        # inside it is due. The run's record is appended after the
+        # unreadable one, untouched, and becomes the latest the next
+        # scheduled run reads. Skipping instead would turn the schedule off
+        # for the project until the ledger is repaired by hand.
+        _dv_ledger_file="$(deep_verify_ledger_path "${_dv_project}" 2>/dev/null || echo "deep-verify-ledger.md")"
+        _dv_ledger_reason="$(tr '\n' ' ' <"${_dv_ledger_err_file}")"
+        _dv_ledger_reason="${_dv_ledger_reason#deep_verify_ledger: }"
+        _dv_ledger_reason="${_dv_ledger_reason#deep_verify.ledger: }"
+        _dv_ledger_reason="${_dv_ledger_reason// in ${_dv_ledger_file}/}"
+        _dv_ledger_reason="${_dv_ledger_reason%"${_dv_ledger_reason##*[![:space:]]}"}"
+        echo "deep-verify: project=${_dv_project} ledger ${_dv_ledger_file} unreadable (${_dv_ledger_reason:-no reason given}); treating the project as never deep-verified"
     fi
+    rm -f "${_dv_ledger_err_file}"
 
     # --- Evaluate due-ness (pure decision, routed through pp_run_ops per
     # this file's own convention -- never a bare python module invocation). ---
@@ -546,6 +575,19 @@ if argparse_has dry-run; then
     exit 0
 fi
 
+# --- The python3 check, on its own ahead of the run's Python steps (the
+# hook's runner, then its classifier): a python3 older than 3.12 gets the
+# guard's python_version_guard.too_old refusal once, as the only error,
+# before any log folder is made -- never a second refusal or the
+# deep_verify.result_unreadable error below. ---
+if ! pp_python_check pgai_agent_kanban.lib.bounded_run; then
+    # BLOCK-WORTHY: the hook runs under, and is classified by, package Python
+    # this python3 cannot run, so verification cannot run at all; the guard
+    # printed its dual-channel refusal, no hook ran and nothing was recorded.
+    # CENSUS-ANCHOR: deep-verify-08
+    exit 1
+fi
+
 # --- A new log folder for this run under the project's logs/. ---
 _dv_logs_root="${_dv_project_root}/logs/deep-verify"
 _dv_log_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -573,9 +615,11 @@ _dv_result_json="${_dv_log_dir}/result.json"
 
 # --- Run the hook at the commit under test, as the leader of its own process
 # group under the time limit (pgai_agent_kanban.lib.bounded_run): past it the
-# whole group gets SIGTERM, then SIGKILL, and the runner exits 124. Its
-# combined stdout and stderr are saved to the log folder and shown live with
-# the release hooks' "[hook <name>]" prefix. The hook gets the caller's
+# whole group gets SIGTERM, then SIGKILL, and the runner exits 124. The hook
+# is over when its own process exits: the runner then exits, so a process the
+# hook left behind holding its output holds neither tee nor sed. Its combined
+# stdout and stderr are saved to the log folder and shown live with the
+# release hooks' "[hook <name>]" prefix. The hook gets the caller's
 # PYTHONPATH, not pp_run_ops'. ---
 echo "deep-verify: running ${_dv_hook_command} for project '${_dv_project}' in ${_DV_REPO_ROOT} (commit ${_dv_commit}; time limit ${_dv_timeout}s; log ${_dv_log_dir})"
 _dv_hook_env=(env -u PYTHONPATH ${PYTHONPATH+"PYTHONPATH=$PYTHONPATH"})

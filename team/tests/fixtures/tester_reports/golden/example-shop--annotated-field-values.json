@@ -1,0 +1,96 @@
+{
+  "recommendation": "ship-with-concerns",
+  "systemic_risk": "medium",
+  "summary": "The release adds gift-card checkout. Two defects ship as known issues; the\nrest of the bundle verifies.",
+  "findings": [
+    {
+      "number": 1,
+      "label": "1",
+      "title": "gift-card balance rounds down on partial refunds",
+      "heading": "Finding 1: gift-card balance rounds down on partial refunds",
+      "level": 3,
+      "body": "**Category:** bug (pre-existing)\n**Severity:** medium (incorrect, with a workaround: refund the card in full)\n**Fix Effort:** small (1-2 CODER tasks)\n**Systemic Risk:** medium (a real defect that ships and is fixed next cycle)\n**Regression:** no (the rounding predates this release)\n**Integrity:** none (no test failed; the suite is green)\n**Integrity Damage:** no\n**Filed As:** BUG-9101 (filed as a bug: code defect)\n**Filed By:** TESTER\n\nA partial refund of 3.335 credits the card 3.33.",
+      "filed_as": "BUG-9101",
+      "filed_by": "TESTER",
+      "severity": "medium",
+      "category": "bug",
+      "regression": "no",
+      "integrity": "none",
+      "fix_effort": "small",
+      "systemic_risk": "medium",
+      "extra": {
+        "integrity_damage": "no"
+      },
+      "raw": {
+        "category": "bug (pre-existing)",
+        "severity": "medium (incorrect, with a workaround: refund the card in full)",
+        "fix_effort": "small (1-2 CODER tasks)",
+        "systemic_risk": "medium (a real defect that ships and is fixed next cycle)",
+        "regression": "no (the rounding predates this release)",
+        "integrity": "none (no test failed; the suite is green)",
+        "filed_as": "BUG-9101 (filed as a bug: code defect)",
+        "filed_by": "TESTER"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": 2,
+      "label": "2",
+      "title": "the receipt test asserts the old column order",
+      "heading": "Finding 2: the receipt test asserts the old column order",
+      "level": 3,
+      "body": "**Category:** stale-assertion\n**Fix Effort:** small\n**Systemic Risk:** high (the gated unit suite is red until the test is updated)\n**Regression:** yes (this release reordered the receipt columns)\n**Integrity:** breakage (gated unit suite fails)\n**Filed As:** BUG-9102-receipt-column-order (filed as a bug)\n**Traces To:** the receipt layout requirement",
+      "filed_as": "BUG-9102",
+      "filed_by": null,
+      "severity": null,
+      "category": "stale-assertion",
+      "regression": "yes",
+      "integrity": "breakage",
+      "fix_effort": "small",
+      "systemic_risk": "high",
+      "extra": {
+        "traces_to": "the receipt layout requirement"
+      },
+      "raw": {
+        "category": "stale-assertion",
+        "fix_effort": "small",
+        "systemic_risk": "high (the gated unit suite is red until the test is updated)",
+        "regression": "yes (this release reordered the receipt columns)",
+        "integrity": "breakage (gated unit suite fails)",
+        "filed_as": "BUG-9102-receipt-column-order (filed as a bug)"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": 3,
+      "label": "3",
+      "title": "gift-card purchase flow",
+      "heading": "Finding 3: gift-card purchase flow",
+      "level": 3,
+      "body": "**Category:** pass\n**Evidence:**\n- Bought a card, spent it across two orders, and read the ledger.\n- The balance matched at every step.\n\n**Checked On**: the staging store\n- **Orders Checked:** 2\n*Note:* read against the ledger export\n\n```\n$ shop ledger --card demo-card\nbalance 0.00\n```\n\n**Integrity Damage:** no",
+      "filed_as": null,
+      "filed_by": null,
+      "severity": null,
+      "category": "pass",
+      "regression": null,
+      "integrity": null,
+      "fix_effort": null,
+      "systemic_risk": null,
+      "extra": {
+        "checked_on": "the staging store",
+        "orders_checked": "2",
+        "note": "read against the ledger export",
+        "integrity_damage": "no"
+      },
+      "raw": {
+        "category": "pass"
+      },
+      "sub_findings": []
+    }
+  ],
+  "raw": {
+    "recommendation": "SHIP-WITH-CONCERNS",
+    "systemic_risk": "Medium"
+  },
+  "integration_tests": null
+}

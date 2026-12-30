@@ -1,0 +1,10 @@
+# Test files that keep a path other than the one rule W-21 of README.md gives.
+# One line per pair (W-28): the source path (a folder ends in "/"), a tab, the
+# test path; both relative to the repository root.
+#
+# The four test files below are older than the rules and keep their paths
+# because other code runs or names them (U-05).
+team/pgai_agent_kanban/	team/tests/unit/test_package_modules_run_by_path.py
+docker/entrypoint.sh	team/tests/unit/test_entrypoint_shipped_image.py
+team/scripts/lib/wake_bootstrap.sh	team/tests/unit/test_wake_bootstrap_bg_ceiling.py
+team/pgai_agent_kanban/api/routers/codegraph.py	team/pgai_agent_kanban/api/tests/test_codegraph.py

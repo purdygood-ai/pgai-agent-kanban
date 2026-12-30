@@ -11,6 +11,10 @@
 #                                                            coder:  in 1 min
 #   Progress: ▓▓▓▓▓▓░░░░░░░░ 45%                            writer: in 14 min
 #
+# With pseudocron.cfg as the schedule and the bundled scheduler not running,
+# the line under "Next cron firings:" says so and names the command that
+# starts it, in place of the times.
+#
 # While the operator's wake stop file exists the headline reads chain=STOPPED
 # (unless a scope is halted or unknown) and a "[STOP file: <path>]" segment
 # follows the HALT segments.
@@ -247,7 +251,11 @@ NOW_TS="${SHOW_HEADER_NOW:-$(date +%s)}"
 CRON_FIRINGS_AVAILABLE=false
 CRON_ERROR=false
 CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "${KANBAN_ROOT}/pm-agent/lib/cron_parser.py")"
-if [[ -n "$CRONTAB_TEXT" ]]; then
+# A pseudocron schedule the bundled scheduler is not running has no next
+# firing: the column shows the notice instead, and no roster is fetched.
+if dashboard_schedule_stopped_notice "$CRONTAB_TEXT"; then
+  :
+elif [[ -n "$CRONTAB_TEXT" ]]; then
   # cron_parser.py is resolved from the live-install anchor only.
   # The dev tree is DATA to the live runtime; executing python code under
   # PGAI_DEV_TREE_PATH is prohibited for live-runtime scripts.
@@ -378,7 +386,10 @@ LEFT_LINES+=("${TIMESTAMP}")
 # separately from the fixed "Next cron firings:" title line above them.
 RIGHT_LINES=()
 ROSTER_LINES=()
-if [[ "$CRON_FIRINGS_AVAILABLE" == "true" ]]; then
+if [[ -n "$DASHBOARD_SCHEDULE_STOPPED_NOTICE" ]]; then
+  RIGHT_LINES+=("${C_CYAN}Next cron firings:${RESET}")
+  RIGHT_LINES+=("  ${C_YELLOW}${DASHBOARD_SCHEDULE_STOPPED_NOTICE}${RESET}")
+elif [[ "$CRON_FIRINGS_AVAILABLE" == "true" ]]; then
   RIGHT_LINES+=("${C_CYAN}Next cron firings:${RESET}")
   ROSTER_LINES=("${ROSTER_BAND_DISPLAY[@]}")
   if [[ "$ROSTER_BAND_READ_FAILED" == "true" ]]; then

@@ -18,14 +18,23 @@ Supported verbs:
     archived_tasks  --tasks-root=DIR ID...                  (archive/lookup.py)
                     prints the IDs that are archived and not live; the wake
                     prerequisite gate reads it through pp_run_ops
+    needed_tasks    --project-root=DIR                      (archive/plan.py)
+                    prints one "<prerequisite> <first task naming it>"
+                    line per task an unfinished task names under
+                    ## Prerequisites; purge-old-files.sh keeps those folders
 """
 
+import importlib
 import sys
 
 from pgai_agent_kanban.archive import lookup as _lookup
 from pgai_agent_kanban.archive import run as _run
 
-_VERBS = {verb: module for module in (_run, _lookup) for verb in module.CLI_VERBS}
+# The package re-exports the function ``plan``, which hides the submodule of
+# that name from ``from ... import``; the submodule is taken by its full name.
+_plan = importlib.import_module("pgai_agent_kanban.archive.plan")
+
+_VERBS = {verb: module for module in (_run, _lookup, _plan) for verb in module.CLI_VERBS}
 
 if len(sys.argv) > 1 and sys.argv[1] in _VERBS:
     sys.exit(_VERBS[sys.argv[1]]._cli_main())

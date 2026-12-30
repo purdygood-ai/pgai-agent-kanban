@@ -59,6 +59,18 @@ is moved back. Because followers move before their item, re-running
 after a failure finishes the item: it is still live and still selected,
 and its followers are already in place.
 
+``archive_deleted_task(project, task_dir)`` moves one task folder a
+``delete`` removes from the board into the archive's ``tasks/``, with its
+ledger row, through the same move. It takes no repo lock. Before the folder
+moves, each live queue line of the task is written to the archive's queue
+file of the same name, marked ``[x]``, so ``restore`` brings the task back
+with its line and the restored task is not started until it is reset; the
+live line stays for ``ops.write.delete_item`` to remove once the folder has
+moved. When the archive already holds a folder of that name (a task number
+used again after a delete), the folder lands as ``<ID>-2``, ``<ID>-3`` and
+so on, and its archived line carries that name; nothing in the archive is
+overwritten.
+
 ``restore`` mirrors this in the other direction, with a ledger row of
 category :data:`~pgai_agent_kanban.archive.ledger.CATEGORY_RESTORE`
 (``restore``). It refuses, dual-channel (:class:`ArchiveRestoreError`),
@@ -73,6 +85,7 @@ Public API
 ----------
 ``apply(plan, *, task="none", log=None, accept_chain_lock=False) -> RunResult``
 ``restore(project, item_id, *, kanban_root=None, task="none", log=None, accept_chain_lock=False) -> RunResult``
+``archive_deleted_task(project, task_dir, *, kanban_root=None, log=None) -> LedgerRow``
 ``RunResult``, ``ArchiveRestoreError``, ``RESULT_OK``, ``RESULT_SKIPPED``,
 ``RESULT_FAILED``.
 
@@ -86,6 +99,7 @@ import contextlib
 import dataclasses
 import os
 import pathlib
+import re
 import shlex
 import sys
 from typing import Union
@@ -116,7 +130,7 @@ from pgai_agent_kanban.lib.released_version import last_released_version
 from pgai_agent_kanban.lib.timeutil import utc_now_iso
 from pgai_agent_kanban.ops.errors import OpsError
 from pgai_agent_kanban.ops.locks import LockContended, acquire_lock, pid_in_own_ancestry, repo_lock_path
-from pgai_agent_kanban.ops.write import append_queue_lines, queue_entries, remove_marker
+from pgai_agent_kanban.ops.write import append_queue_lines, queue_entries, remove_marker, replace_marker
 
 __all__ = [
     "LOCK_HOLDER",
@@ -127,8 +141,10 @@ __all__ = [
     "RESULT_OK",
     "RESULT_SKIPPED",
     "ArchiveRestoreError",
+    "OP_DELETE",
     "RunResult",
     "apply",
+    "archive_deleted_task",
     "restore",
 ]
 
@@ -143,6 +159,8 @@ RESULT_FAILED = "failed"
 LOCK_HOLDER = "archive"
 OP_APPLY = "archive-apply"
 OP_RESTORE = "archive-restore"
+#: The ``op`` of :func:`archive_deleted_task`'s narration.
+OP_DELETE = "archive-delete"
 #: The ``task`` provenance of a run not made for one task.
 NO_TASK = "none"
 
@@ -501,6 +519,114 @@ def _apply_locked(run: _Run, planned: ArchivePlan) -> RunResult:
         f"to {run.archive.root}."
     )
     return run.result(RESULT_OK, dropped=tuple(dropped))
+
+
+# ---------------------------------------------------------------------------
+# archive_deleted_task
+# ---------------------------------------------------------------------------
+
+
+def _free_task_path(tasks: pathlib.Path, name: str) -> pathlib.Path:
+    """``tasks/<name>``, or the first of ``<name>-2``, ``<name>-3`` ... the archive does not hold yet."""
+    candidate, suffix = tasks / name, 1
+    while os.path.lexists(candidate):
+        suffix += 1
+        candidate = tasks / f"{name}-{suffix}"
+    return candidate
+
+
+def archive_deleted_task(
+    project: str,
+    task_dir: PathLike,
+    *,
+    kanban_root: PathLike | None = None,
+    log: Callable[[str], None] | None = None,
+) -> LedgerRow:
+    """Move the live task folder *task_dir* into *project*'s archive and record its ledger row.
+
+    The folder keeps the record that the task was finished: the wake's
+    prerequisite check, the release close and every reader of
+    ``lookup.task_dirs_with_archived`` read an archived task as they read
+    one an archive run moved. See the module docstring for the name a
+    folder gets when the archive already holds one of the same name.
+
+    Args:
+        project:     Project name.
+        task_dir:    The live task folder, ``<kanban_root>/projects/<project>/tasks/<ID>``.
+        kanban_root: The kanban root; ``None`` uses ``env.resolve_kanban_root()``.
+        log:         Receives the narration line (default: stderr).
+
+    Returns:
+        The ledger row written, category ``tasks``.
+
+    Raises:
+        ArchiveMoveError: the folder could not be moved; it is still live,
+            and no archived queue line of it is left.
+        OSError: the task's queue line could not be written to the archive
+            (nothing was moved), or the ledger row could not be written and
+            the folder was moved back (the exception's message says where it
+            is).
+        ArchiveLayoutError: *project* is not a valid project name.
+    """
+    root = pathlib.Path(resolve_kanban_root() if kanban_root is None else kanban_root)
+    run = _Run(root, project, OP_DELETE, log)
+    src = pathlib.Path(task_dir)
+    dst = _free_task_path(run.archive.tasks, src.name)
+    try:
+        written = _archive_deleted_queue_lines(run, src.name, dst.name)
+    except OpsError as exc:
+        raise OSError(f"the queue line of {src.name} could not be written to {run.archive.queues}: {exc}") from exc
+    try:
+        _move_item(run, src.name, src, dst, last_released_version(root, project), CATEGORY_TASKS)
+    except (ArchiveMoveError, _LedgerWriteFailed) as exc:
+        for queue_file in written:
+            with contextlib.suppress(OpsError):
+                remove_marker(queue_file, dst.name)
+        if isinstance(exc, _LedgerWriteFailed):
+            raise OSError(f"{exc.message}; inspect it with: {exc.remedy}") from exc
+        raise
+    run.say(f"archive: task {src.name} moved to {dst} with {len(run.queue_lines)} queue line(s).")
+    return run.rows[-1]
+
+
+def _archived_queue_line(text: str, task_id: str, archived_name: str) -> str:
+    """*text*, a live queue line of *task_id*, as the archive keeps it: marked ``[x]``, under *archived_name*."""
+    marked, _count = replace_marker(text, task_id, "x")
+    if archived_name == task_id:
+        return marked
+    return re.sub(rf"(\]\s+){re.escape(task_id)}(?=\s|$)", lambda m: m.group(1) + archived_name, marked, count=1)
+
+
+def _archive_deleted_queue_lines(run: _Run, task_id: str, archived_name: str) -> list[pathlib.Path]:
+    """Write the live queue lines of *task_id* to the archive's queue files of the same names.
+
+    Each line is marked ``[x]`` and names *archived_name*, the folder name the
+    task gets in the archive, so :func:`restore` brings it back with the task.
+    A line the archive already holds for *archived_name* (left by a delete
+    whose move failed) is replaced, not doubled. The live lines are left for
+    the caller to remove. Returns the archive queue files written.
+
+    Raises:
+        OpsError: a queue file could not be read or written.
+        OSError:  the archive's queue folder could not be made.
+    """
+    notes: list[str] = []
+    names = dict.fromkeys(line.queue_file.name for line in _queue_followers(run.live, {task_id: CATEGORY_TASKS}, notes))
+    for note in notes:
+        run.say(f"archive: {note}")
+    written = []
+    for name in names:
+        texts = queue_entries(run.live.queues / name, task_id)
+        if not texts:
+            continue
+        lines = [_archived_queue_line(text, task_id, archived_name) for text in texts]
+        target = run.archive.queues / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        remove_marker(target, archived_name)
+        append_queue_lines(target, lines)
+        written.append(target)
+        run.queue_lines.extend(lines)
+    return written
 
 
 # ---------------------------------------------------------------------------

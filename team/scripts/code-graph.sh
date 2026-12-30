@@ -260,6 +260,17 @@ if argparse_has help; then
     exit 0
 fi
 
+# --- A declared value flag typed without its value goes to the module's
+#     parser bare, after the subcommand, which refuses it (exit 2) in its own
+#     words; the shared check below would refuse it in its generic ones. ---
+for _cg_flag in "${ARGPARSE_MISSING[@]+"${ARGPARSE_MISSING[@]}"}"; do
+    if [[ " ${OPERATOR_VALID_FLAGS[*]} " == *" ${_cg_flag} "* ]]; then
+        pp_run_ops pgai_agent_kanban.codegraph ${ARGPARSE_POSITIONAL[0]:+"${ARGPARSE_POSITIONAL[0]}"} \
+            "--${_cg_flag}" || exit "$?"
+        break
+    fi
+done
+
 operator_args_validate_known "code-graph.sh" OPERATOR_VALID_FLAGS || exit 2
 
 # --- A second --changed would overwrite the first in the shared layer, so a

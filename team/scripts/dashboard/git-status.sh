@@ -15,6 +15,8 @@
 #   3. In-flight rc/* branches (filtered by branch_prefix when configured)
 #   4. Recent commits on <branch_prefix>main (top 5)
 #   5. Recent tags (last 5, filtered by branch_prefix when configured)
+#   A section whose git command fails (a damaged or unreadable index, say)
+#   reads "unknown", and the pane goes on with the next section and project.
 #
 # Document-workflow projects (workflow_type=document) are omitted.
 # A release project whose dev tree is missing, unconfigured, or not a git
@@ -69,6 +71,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --project)
       PROJECT_FILTER="${2:-}"
+      if [[ -z "$PROJECT_FILTER" || "$PROJECT_FILTER" == --* ]]; then
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would show every project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_git_status.project_needs_value" \
+          "git-status.sh: --project needs a value (see git-status.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: dashboard-git-status-project-needs-value-01
+        exit 1
+      fi
       shift 2
       ;;
     *)
@@ -251,11 +262,15 @@ render_project_git_status() {
 
   # GIT_OPTIONAL_LOCKS=0: read only -- never take .git/index.lock or
   # rewrite the index, so an agent's git command in the same tree never
-  # collides with this pane's refresh.
-  local status_output
-  status_output="$(GIT_OPTIONAL_LOCKS=0 git -C "$dev_tree" status --porcelain 2>/dev/null)"
+  # collides with this pane's refresh. A git status that fails (a damaged
+  # or unreadable index) reads "unknown" and the pane goes on to the next
+  # section: it is never "none", and never ends the pane.
+  local status_output status_read=true
+  status_output="$(GIT_OPTIONAL_LOCKS=0 git -C "$dev_tree" status --porcelain 2>/dev/null)" || status_read=false
 
-  if [[ -z "$status_output" ]]; then
+  if [[ "$status_read" == "false" ]]; then
+    printf '  %sunknown%s\n' "$YELLOW" "$RESET"
+  elif [[ -z "$status_output" ]]; then
     printf '  %snone%s\n' "$GREEN" "$RESET"
   else
     local staged=0 unstaged=0 untracked=0
@@ -295,7 +310,7 @@ render_project_git_status() {
     while IFS= read -r branch; do
       [[ -z "$branch" ]] && continue
       local branch_date
-      branch_date="$(git -C "$dev_tree" log --format="%ar" -1 "$branch" 2>/dev/null || echo "unknown")"
+      branch_date="$(git -C "$dev_tree" log --format="%ar" -1 "$branch" -- 2>/dev/null || echo "unknown")"
       printf '  %s%s%s  %s(%s)%s\n' "$YELLOW" "$branch" "$RESET" "$DIM" "$branch_date" "$RESET"
     done <<< "$rc_branches"
   fi
@@ -308,11 +323,15 @@ render_project_git_status() {
   # -------------------------------------------------------------------------
   section_header --rule "Recent Commits (${main_branch}, last 5)"
 
+  # A log git cannot read reads "unknown" rather than ending the pane.
+  local recent_commits
   if git -C "$dev_tree" rev-parse --verify "$main_branch" &>/dev/null; then
-    git -C "$dev_tree" log "$main_branch" --oneline -5 --format="%C(dim)%h%Creset  %s" 2>/dev/null \
-      | while IFS= read -r line; do
-          printf '  %s\n' "$line"
-        done
+    if recent_commits="$(git -C "$dev_tree" log "$main_branch" --oneline -5 \
+         --format="%C(dim)%h%Creset  %s" -- 2>/dev/null)"; then
+      [[ -n "$recent_commits" ]] && printf '  %s\n' "${recent_commits//$'\n'/$'\n'  }"
+    else
+      printf '  %sunknown%s\n' "$YELLOW" "$RESET"
+    fi
   else
     printf '  %s(%s branch not found)%s\n' "$DIM" "$main_branch" "$RESET"
   fi
@@ -324,10 +343,19 @@ render_project_git_status() {
   # -------------------------------------------------------------------------
   section_header --rule "Recent Tags (last 5)"
 
-  local recent_tags
-  recent_tags="$(git -C "$dev_tree" tag --list "$tag_pattern" --sort=-version:refname 2>/dev/null | head -5 || true)"
+  # The list is cut to five after git has exited, so tags git cannot list
+  # read "unknown", never "(no tags)".
+  local recent_tags tags_read=true
+  local -a newest_tags=()
+  recent_tags="$(git -C "$dev_tree" tag --list "$tag_pattern" --sort=-version:refname 2>/dev/null)" || tags_read=false
+  if [[ -n "$recent_tags" ]]; then
+    mapfile -t -n 5 newest_tags <<< "$recent_tags"
+    printf -v recent_tags '%s\n' "${newest_tags[@]}"
+  fi
 
-  if [[ -z "$recent_tags" ]]; then
+  if [[ "$tags_read" == "false" ]]; then
+    printf '  %sunknown%s\n' "$YELLOW" "$RESET"
+  elif [[ -z "$recent_tags" ]]; then
     printf '  %s(no tags)%s\n' "$DIM" "$RESET"
   else
     local tags_line

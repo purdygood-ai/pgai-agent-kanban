@@ -16,7 +16,7 @@ Layer 3 of the instruction stack: the rules that apply only when a task belongs 
 
 - **Targeted run (CODER/WRITER):** `<command that runs only named test files>`
 - **Certification (TESTER):** `<per integration level (off, standard, full), the gated runner command(s) whose exit codes are the verdict>`, or one command when one runner covers every test or the command reads the level itself. Never name a second runner for tests the first already runs.
-- **Long runs (targeted, pre-merge):** a run that may pass two minutes goes through `bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/run-detached.sh" start --name <n> --wait --seconds 240 -- <command>`, then the same script's `wait <n> --seconds 240` until the state line no longer reads `running`, each call with a 300-second tool timeout; never one call over five minutes. The certification run follows the TESTER role file.
+- **Long runs (targeted, pre-merge):** a run that may pass two minutes goes through `bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/run-detached.sh" start --name <n> --wait --seconds 240 -- <command>`, then the same script's `wait <n> --seconds 240` until the state line no longer reads `running`, each call with a 300-second tool timeout; never one call over five minutes. The certification run is not bound by this: TESTER starts it through the same script and waits up to an hour a call (TESTER role file, Step 5a).
 - **Never:** `<anything that costs money, needs a container engine, or touches shared state>`
 
 ## Coding standard and checks

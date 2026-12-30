@@ -33,6 +33,7 @@
 #   pgai_lock_release <lock_file> <fd>
 #   pgai_lock_release_all_held
 #   pgai_lock_read_provenance <lock_file>
+#   pgai_lock_held_wake_locks <kanban_root>
 #   pgai_lock_describe_provenance <content>
 #   pgai_lock_field <content> <key>
 #   pgai_lock_pid_liveness_verdict <content>
@@ -1298,6 +1299,44 @@ _pgai_wake_batch_lock_project() {
 pgai_lock_read_provenance() {
     local lock_file="$1"
     cat "$lock_file" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# pgai_lock_held_wake_locks <kanban_root>
+# Print one tab-separated line for each wake lock of the install at
+# <kanban_root> -- locks/repo-wake-*.lock, then locks/wake-batch-*.lock --
+# whose recorded holder is still running, or whose file cannot be read:
+#   held<TAB><file name><TAB><pid><TAB><op><TAB><task><TAB><description>
+#   unreadable<TAB><file name><TAB>-<TAB>-<TAB>-<TAB>(record unreadable)
+# A field the record lacks prints as "-"; <description> is the one line
+# pgai_lock_describe_provenance renders. A lock whose holder has ended, and
+# an empty file (a lock let go), print nothing. Reads only: no lock is
+# taken, changed or removed. Always exits 0. Its callers are
+# scripts/cleanup/test-cleanup.sh, which counts every held line, and
+# upgrade.sh, which names the projects whose wake chain is running.
+# ---------------------------------------------------------------------------
+pgai_lock_held_wake_locks() {
+    local root="${1:-}" lock record field value
+    local locks_dir="${root}/locks"
+    [[ -n "$root" && -d "$locks_dir" ]] || return 0
+    local -a fields
+    for lock in "$locks_dir"/repo-wake-*.lock "$locks_dir"/wake-batch-*.lock; do
+        [[ -f "$lock" ]] || continue
+        if [[ ! -r "$lock" ]]; then
+            printf 'unreadable\t%s\t-\t-\t-\t(record unreadable)\n' "${lock##*/}"
+            continue
+        fi
+        record="$(pgai_lock_read_provenance "$lock")"
+        [[ "$(pgai_lock_pid_liveness_verdict "$record")" == "held" ]] || continue
+        fields=()
+        for field in pid op task; do
+            value="$(_pgai_lock_field "$record" "$field")"
+            fields+=("${value:--}")
+        done
+        printf 'held\t%s\t%s\t%s\t%s\t%s\n' "${lock##*/}" "${fields[@]}" \
+            "$(pgai_lock_describe_provenance "$record")"
+    done
+    return 0
 }
 
 # ---------------------------------------------------------------------------

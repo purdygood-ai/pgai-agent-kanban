@@ -1,0 +1,93 @@
+{
+  "recommendation": "ship-with-serious-concerns",
+  "systemic_risk": "high",
+  "summary": "The order export rewrite deletes saved carts on upgrade. Do not ship as is.",
+  "findings": [
+    {
+      "number": 1,
+      "label": "1",
+      "title": "upgrading drops every saved cart",
+      "heading": "Finding 1: upgrading drops every saved cart",
+      "level": 3,
+      "body": "**Category:** bug\n**Severity:** high\n**Fix Effort:** large (the migration must be rewritten)\n**Systemic Risk:** high (shipping this release loses customer data)\n**Regression:** yes\n**Integrity:** destructive\n**Filed As:** BUG-9103 (filed as a bug)\n\nRegression: on the last release the same upgrade keeps every cart.",
+      "filed_as": "BUG-9103",
+      "filed_by": null,
+      "severity": "high",
+      "category": "bug",
+      "regression": "yes",
+      "integrity": "destructive",
+      "fix_effort": "large",
+      "systemic_risk": "high",
+      "extra": {},
+      "raw": {
+        "category": "bug",
+        "severity": "high",
+        "fix_effort": "large (the migration must be rewritten)",
+        "systemic_risk": "high (shipping this release loses customer data)",
+        "regression": "yes",
+        "integrity": "destructive",
+        "filed_as": "BUG-9103 (filed as a bug)"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": 2,
+      "label": "2",
+      "title": "the export skips orders with no shipping address",
+      "heading": "Finding 2: the export skips orders with no shipping address",
+      "level": 3,
+      "body": "- **Category:** gap\n**Fix Effort:** small-to-medium (2-3 CODER tasks)\n**Systemic Risk:** medium\n**Regression:** no\n**Integrity:** breakage\n**Filed As:** BUG-9104\n\nSeverity: low (not exercised, nothing failing). Digital orders carry no\naddress and fall out of the export.",
+      "filed_as": "BUG-9104",
+      "filed_by": null,
+      "severity": "low",
+      "category": "gap",
+      "regression": "no",
+      "integrity": "breakage",
+      "fix_effort": null,
+      "systemic_risk": "medium",
+      "extra": {},
+      "raw": {
+        "category": "gap",
+        "fix_effort": "small-to-medium (2-3 CODER tasks)",
+        "systemic_risk": "medium",
+        "regression": "no",
+        "integrity": "breakage",
+        "filed_as": "BUG-9104",
+        "severity": "low (not exercised, nothing failing). Digital orders carry no"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": 3,
+      "label": "3",
+      "title": "the coupon test fails on the base branch too",
+      "heading": "Finding 3: the coupon test fails on the base branch too",
+      "level": 3,
+      "body": "**Category:** pre-existing-bug\n**Severity:** low\n**Fix Effort:** small\n**Systemic Risk:** low\n**Regression:** no\n**Integrity:** none\n**Filed As:** BUG-9106",
+      "filed_as": "BUG-9106",
+      "filed_by": null,
+      "severity": "low",
+      "category": "pre-existing-bug",
+      "regression": "no",
+      "integrity": "none",
+      "fix_effort": "small",
+      "systemic_risk": "low",
+      "extra": {},
+      "raw": {
+        "category": "pre-existing-bug",
+        "severity": "low",
+        "fix_effort": "small",
+        "systemic_risk": "low",
+        "regression": "no",
+        "integrity": "none",
+        "filed_as": "BUG-9106"
+      },
+      "sub_findings": []
+    }
+  ],
+  "raw": {
+    "recommendation": "SHIP-WITH-SERIOUS-CONCERNS",
+    "systemic_risk": "High"
+  },
+  "integration_tests": null
+}

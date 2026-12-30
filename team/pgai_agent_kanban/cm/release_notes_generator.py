@@ -18,6 +18,17 @@ Where the bullets come from, in priority order:
    (see ``CATEGORY_SECTION``); a bug report (``BUG-NNNN-*.md``) always lands
    under Bug Fixes, whatever its Category names. Each bullet describes the
    item's substance (``get_item_title``), never its bare internal ledger ID.
+   With a TASKS_DIR, an item is listed only when a DONE task of the release's
+   newest attempt at its version claims it (``claimed_items.derive_shipped_item_ids_from_tasks``, the rule
+   the release close promotes by): an item the release carried, or one left
+   for the operator, is listed nowhere, and when every item is carried the
+   sections read "None" rather than falling back to commit subjects. With no
+   TASKS_DIR every listed item is listed. A requirements document that
+   carries a ride-along bug -- a ``## Bundled Items`` line ending in
+   ``— ride-along`` (``ops.write.ride_along_listing_line``) -- gets its own
+   bullet first, under the section and with the title it gets in point 2,
+   and then its listed items; a bug bundle's ``— hygiene ride-along (...)``
+   lines are not that marker, so a bundle gets no bullet of its own.
 2. A bundle file with no bundled items is an operator-authored item in its
    own right: its Category and its title make one bullet. A requirements
    document -- a file with no ``## Bundled Items`` section at all -- is a
@@ -35,8 +46,9 @@ Where the bullets come from, in priority order:
 
 ``## Documentation`` also lists every WRITER ticket that shipped in the
 release: each task folder under TASKS_DIR whose README names Role WRITER
-and the release's own ``## Release Version``, and whose status.md reads
-State DONE, adds one bullet -- the lead sentence of the task's ``## Goal``,
+and the release's own ``## Release Version``, that is no ticket of an
+earlier, canceled attempt at the version, and whose status.md reads State
+DONE, adds one bullet -- the lead sentence of the task's ``## Goal``,
 scrubbed (``shipped_documentation``). A lead sentence that, scrubbed, names
 only the items it cites gives way to the task's own title, and failing that
 to a plain statement that documentation shipped, so no bullet is scrub
@@ -45,11 +57,11 @@ placeholders alone. Task folders are read in name order.
 ``## Bugs Skipped`` and ``## Known Issues`` are rendered from blocks the
 ship-policy stage already built and scrubbed; this module places them as
 given and never recomputes them. The one derived body is Known Issues
-under status KNOWN-BUGS: it lists the Bugs Skipped rows rated medium or
-higher (or carrying no recognised rating), or, when every row is rated
-low, says the table above lists them (``known_bugs_issues``). Under
-KNOWN-BUGS with no Bugs Skipped rows, and under FUNCTIONAL, it reads
-"None".
+under status KNOWN-BUGS: one sentence pointing at the Bugs Skipped table,
+which names each bug once -- the known-bugs sentence when any row is rated
+medium or higher (or carries no recognised rating), the low-severity one
+when every row is rated low (``known_bugs_issues``). Under KNOWN-BUGS with
+no Bugs Skipped rows, and under FUNCTIONAL, it reads "None".
 
 Every rendered substance passes through the shared internal-ID scrub
 (``_strip_internal_ids`` in team/scripts/lib/cm/internal_id_scrub.py), so no
@@ -76,8 +88,11 @@ Usage (CLI, consumed by release_notes.sh's cm_release_generate_notes)::
     BUGS_SKIPPED_BLOCK rendered Bugs Skipped table (optional; empty renders
                        "None")
     TASKS_DIR          the project's task-folder directory, read for the
-                       WRITER tickets listed under Documentation (optional;
-                       "none", empty or absent lists none)
+                       WRITER tickets listed under Documentation and for the
+                       DONE tasks whose claims decide which bundled items are
+                       listed (optional; "none", empty, absent or not a
+                       directory lists no WRITER ticket and every bundled
+                       item)
 
     Writes the notes file, prints one indented line naming it, and exits 0.
     Exits 2 with a usage line on stderr when fewer than eight arguments are
@@ -108,8 +123,14 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.cm.claimed_items import (  # noqa: E402
+    derive_shipped_item_ids_from_tasks,
+    item_id_from_filename,
+    newest_attempt_task_dirs,
+)
 from pgai_agent_kanban.cm.read_state_field import read_state_field  # noqa: E402
 from pgai_agent_kanban.cm.release_version import release_version_of  # noqa: E402
+from pgai_agent_kanban.lib.bundle_items import lists_ride_along  # noqa: E402
 from pgai_agent_kanban.lib.defer_posture import severity_rank  # noqa: E402
 from pgai_agent_kanban.task_status import read_section  # noqa: E402
 
@@ -212,10 +233,11 @@ def read_item_category(item_path):
     """Read ## Category field from an item file. Default: 'misc'.
 
     An unreadable file, an absent section, and a section with no value all
-    read as 'misc' (see _category_value).
+    read as 'misc' (see _category_value). A byte that is not UTF-8 reads as
+    U+FFFD.
     """
     try:
-        text = pathlib.Path(item_path).read_text(encoding="utf-8")
+        text = pathlib.Path(item_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "misc"
     return _category_value(text) or "misc"
@@ -473,10 +495,12 @@ def get_item_title(item_path):
       version names nothing, so it gives way to the lead sentence of
       ``## Summary`` or ``## Overview``; failing those, the H1 as found, or
       the file stem when no H1 line is present. Deeper headings ('##',
-      '###', etc.) never match as the H1."""
+      '###', etc.) never match as the H1.
+
+    A byte in the item that is not UTF-8 reads as U+FFFD."""
     filename = pathlib.Path(item_path).name
     try:
-        text = pathlib.Path(item_path).read_text(encoding="utf-8")
+        text = pathlib.Path(item_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return pathlib.Path(item_path).stem
 
@@ -626,10 +650,13 @@ def shipped_documentation(tasks_dir, active_rc):
     """Return one Documentation bullet per WRITER ticket that shipped in
     *active_rc*, in task-folder name order.
 
-    A folder under *tasks_dir* counts when its README.md names ``## Role``
-    WRITER and a ``## Release Version`` equal to *active_rc* (read through
+    A task folder of *active_rc*'s newest attempt under *tasks_dir*, or one
+    the project's archive holds (claimed_items.newest_attempt_task_dirs: its
+    ``## Release Version`` names *active_rc*, read through
     release_version.release_version_of, so ``ai_v1.2.3`` and ``1.2.3`` match
-    ``v1.2.3``), and its status.md reads ``## State`` DONE. The bullet is the
+    ``v1.2.3``, and it is no ticket of an earlier, canceled attempt at the
+    version), counts when its README.md names ``## Role`` WRITER and its
+    status.md reads ``## State`` DONE. The bullet is the
     lead sentence of the README's ``## Goal`` (see _lead_paragraph and
     _lead_sentence), with internal IDs, requirements paths and local
     absolute paths scrubbed. A lead sentence that, scrubbed, names only the
@@ -647,14 +674,12 @@ def shipped_documentation(tasks_dir, active_rc):
     if not root.is_dir():
         return []
     bullets = []
-    for task_dir in sorted(root.iterdir()):
+    for task_dir in newest_attempt_task_dirs(root, wanted):
         readme = task_dir / "README.md"
         status = task_dir / "status.md"
         if not (readme.is_file() and status.is_file()):
             continue
         if _first_word_upper(read_state_field(str(readme), "Role")) != "WRITER":
-            continue
-        if release_version_of(read_state_field(str(readme), "Release Version")) != wanted:
             continue
         if _first_word_upper(read_state_field(str(status), "State")) != "DONE":
             continue
@@ -676,7 +701,7 @@ def shipped_documentation(tasks_dir, active_rc):
 _TABLE_SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 # A cell boundary: a '|' the Bugs Skipped renderer did not escape.
 _TABLE_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
-# The lowest severity rank (defer_posture.severity_rank) Known Issues lists.
+# The lowest severity rank (defer_posture.severity_rank) that is not a low-severity bug.
 _KNOWN_ISSUE_MIN_RANK = severity_rank("medium")
 
 
@@ -698,38 +723,32 @@ def _table_rows(block):
 
 
 def known_bugs_issues(bugs_skipped_block):
-    """Return the Known Issues lines for a KNOWN-BUGS release, built from
-    its rendered Bugs Skipped table, or [] when the table has no rows.
+    """Return the Known Issues lines for a KNOWN-BUGS release, read from its
+    rendered Bugs Skipped table, or [] when the table has no rows.
 
-    Every row rated medium or higher -- or carrying a severity that names no
-    recognised rung, which cannot be shown to be low -- becomes one bullet:
-    its substance, its public ID in bold ahead of it when one is disclosed,
-    and its severity. When every row is rated low, one sentence points at
-    the table instead. Cells come from the table as given; the Bugs Skipped
-    renderer already scrubbed them."""
+    The table already names each skipped bug, so Known Issues points at it
+    with one sentence and repeats no row. A table with any row rated medium
+    or higher -- or carrying a severity that names no recognised rung, which
+    cannot be shown to be low -- gets the known-bugs sentence; a table whose
+    rows are all rated low gets the low-severity one."""
     rows = [row for row in _table_rows(bugs_skipped_block) if row and row[0]]
     if not rows:
         return []
-    bullets = []
-    for row in rows:
-        substance = row[0]
-        public_id = row[1] if len(row) > 1 else ""
-        severity = row[2] if len(row) > 2 else ""
-        rank = severity_rank(severity)
-        if rank is not None and rank < _KNOWN_ISSUE_MIN_RANK:
-            continue
-        rating = f"severity {severity.lower()}" if rank is not None else "severity not rated"
-        if public_id and public_id.lower() != "internal-only":
-            bullets.append(f"- **{public_id}** — {substance} ({rating})")
-        else:
-            bullets.append(f"- {substance} ({rating})")
-    if not bullets:
-        return ["This release ships with low-severity bugs unfixed; the Bugs " "Skipped table above lists them."]
-    return [
-        "This release ships with known bugs that did not block shipping. "
-        "Each is listed under Bugs Skipped above and tracked for a fix in "
-        "a later release:"
-    ] + bullets
+    ranks = [severity_rank(row[2] if len(row) > 2 else "") for row in rows]
+    if any(rank is None or rank >= _KNOWN_ISSUE_MIN_RANK for rank in ranks):
+        return [
+            "This release ships with known bugs that did not block shipping; the Bugs Skipped table above lists them."
+        ]
+    return ["This release ships with low-severity bugs unfixed; the Bugs Skipped table above lists them."]
+
+
+def _claimed_items(tasks_dir, active_rc):
+    """The item identifiers the DONE tasks of *active_rc* under *tasks_dir*
+    claim, or None when there is no tasks folder to read ("none", empty, or
+    not a directory) -- then nothing can say which items shipped."""
+    if not tasks_dir or tasks_dir == "none" or not pathlib.Path(tasks_dir).is_dir():
+        return None
+    return derive_shipped_item_ids_from_tasks(pathlib.Path(tasks_dir), active_rc or "")
 
 
 def collect_sections(bundle_file_arg, repo_root, merge_base, rc_branch, tasks_dir="none", active_rc=""):
@@ -738,6 +757,10 @@ def collect_sections(bundle_file_arg, repo_root, merge_base, rc_branch, tasks_di
     no bundle supplied any item, from the RC branch's commit subjects since
     *merge_base* (a sha, or "none"). Commit subjects that only record RC
     bookkeeping ("Set Active RC...", "Sync release-state...") are left out.
+    With a *tasks_dir*, a bundled item is listed only when a DONE task of
+    *active_rc* claims it; a bundle that lists items never falls back to
+    commit subjects, even when none of them is claimed. A requirement that
+    lists a ride-along bug gets its own bullet ahead of its items.
     Documentation then gains the WRITER tickets under *tasks_dir* that
     shipped in *active_rc* (see shipped_documentation), whichever source
     filled the rest.
@@ -745,14 +768,16 @@ def collect_sections(bundle_file_arg, repo_root, merge_base, rc_branch, tasks_di
     sections = {s: [] for s in SECTION_ORDER}
 
     bundle_used = False
+    claimed = _claimed_items(tasks_dir, active_rc)
 
     if bundle_file_arg != "none":
         bundle_path = pathlib.Path(bundle_file_arg)
         if bundle_path.exists():
-            bundle_text = bundle_path.read_text(encoding="utf-8")
+            bundle_text = bundle_path.read_text(encoding="utf-8", errors="replace")
             # The ## Bundled Items section, read the way lib/bundle_items
-            # parse_bundled_item_paths reads it (a '###' line ends the list).
-            bundled = read_section(bundle_text, "Bundled Items", end_at_subheading=True) or ""
+            # parse_bundled_item_paths reads it (a '###' line ends the list,
+            # and a sample inside a closed code block is not the section).
+            bundled = read_section(bundle_text, "Bundled Items", end_at_subheading=True, closed_fences=True) or ""
             item_paths = []
             for line in bundled.splitlines():
                 m = re.search(r"\(\`([^`]+)\`\)", line)
@@ -760,8 +785,14 @@ def collect_sections(bundle_file_arg, repo_root, merge_base, rc_branch, tasks_di
                     item_paths.append(m.group(1).strip())
             if item_paths:
                 bundle_used = True
+                if lists_ride_along(bundle_text):
+                    # A requirement carrying a ride-along bug: the feature
+                    # the release was made for keeps its own line.
+                    sections[requirement_section(bundle_text)].append(_bullet(get_item_title(bundle_file_arg)))
                 for item_path in item_paths:
                     p = pathlib.Path(item_path)
+                    if claimed is not None and item_id_from_filename(p.name) not in claimed:
+                        continue  # carried or left for the operator: not fixed by this release
                     # A bug report is a bug fix whatever subsystem its Category names.
                     section_name = (
                         "Bug Fixes"
@@ -776,7 +807,7 @@ def collect_sections(bundle_file_arg, repo_root, merge_base, rc_branch, tasks_di
                 # With no Bundled Items section at all it is a requirements
                 # document, and so a feature (requirement_section).
                 bundle_used = True
-                if read_section(bundle_text, "Bundled Items") is None:
+                if read_section(bundle_text, "Bundled Items", closed_fences=True) is None:
                     section_name = requirement_section(bundle_text)
                 else:
                     section_name = CATEGORY_SECTION.get(read_item_category(bundle_file_arg), "Other Changes")
@@ -817,8 +848,9 @@ def render_notes(project_name, active_rc, release_date, status, sections, known_
     section in SECTION_ORDER, each followed by one blank line. A section
     with no bullets reads "None"; Upgrade Notes always reads "None". Known
     Issues follows *status*: the warning and *known_issue_block* for
-    NON-FUNCTIONAL and KNOWN-ISSUE, the open rows of *bugs_skipped_block*
-    for KNOWN-BUGS (see known_bugs_issues), "None" otherwise."""
+    NON-FUNCTIONAL and KNOWN-ISSUE, a sentence pointing at the rows of
+    *bugs_skipped_block* for KNOWN-BUGS (see known_bugs_issues), "None"
+    otherwise."""
     lines_out = []
     lines_out.append(f"# Release Notes: {project_name} {active_rc}")
     lines_out.append("")

@@ -146,6 +146,13 @@ def _effect(before: dict[str, bytes], after: dict[str, bytes], root: pathlib.Pat
     return changed
 
 
+def _refusal_effect(before: dict[str, bytes], after: dict[str, bytes], root: pathlib.Path) -> dict:
+    """The change set of a refusal: _effect() without the project's refusal
+    ledger, the diagnostic record every refusal under --project keeps for that
+    project, which is not a write to the board's state."""
+    return {rel: text for rel, text in _effect(before, after, root).items() if not rel.endswith("/refusal-ledger.md")}
+
+
 # ---------------------------------------------------------------------------
 # CLI and REST invocation against a board
 # ---------------------------------------------------------------------------
@@ -533,7 +540,7 @@ def test_rest_action_refuses_a_malformed_parameter_like_its_cli_twin(
     before = _snapshot(board)
     cli = _run_cli(board, case.script, case.cli_args(board), tmp_path / "cli_tmp")
     assert cli.returncode != 0, f"{case.script} accepted the malformed input {case.cli_args(board)!r}:\n{cli.stdout}"
-    assert _effect(before, _snapshot(board), board) == {}, "the CLI refusal wrote to the board"
+    assert _refusal_effect(before, _snapshot(board), board) == {}, "the CLI refusal wrote to the board"
 
     with _rest_server(board, tmp_path, monkeypatch) as handle:
         status, body = _post_json(f"http://127.0.0.1:{handle.port}{case.rest_route}", case.rest_body)
@@ -548,7 +555,7 @@ def test_rest_action_refuses_a_malformed_parameter_like_its_cli_twin(
                 f"keyed {refusal_key!r} to {sorted(expected)}: {body}"
             )
             rest_triple = None
-    assert _effect(before, _snapshot(board), board) == {}, "the REST refusal wrote to the board"
+    assert _refusal_effect(before, _snapshot(board), board) == {}, "the REST refusal wrote to the board"
 
     if case.error_key is None:
         # Plain-stderr refusal: the whole refusal text is the contract, and

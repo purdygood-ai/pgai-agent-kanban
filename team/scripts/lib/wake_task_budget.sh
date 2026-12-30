@@ -647,7 +647,7 @@ wd_record_branch_resume() {
 # For a requeue the wake makes without a budget stop -- a transient-error
 # retry, a usage-limit pause, a zero-progress requeue -- records resume mode
 # branch (wd_record_branch_resume) only when the task's feature branch holds
-# commits no other branch, tag or the dev tree's HEAD reaches: the
+# commits no other branch, tag or remote-tracking ref reaches: the
 # stale-active sweep's test, ops unmerged_branch_commits. A check that fails
 # keeps the branch too, as that sweep does. No dev tree, no feature branch,
 # or a branch with no commits of its own records nothing, so the next
@@ -656,7 +656,7 @@ wd_record_branch_resume() {
 wd_record_branch_resume_if_committed() {
   local task_id="${1:-}" task_status="${2:-}" _dev_tree _branch="" _unique="" _rc=0
   _dev_tree="${PP_dev_tree_path:-${PGAI_DEV_TREE_PATH:-}}"
-  [[ -n "$task_id" && -n "$_dev_tree" && -d "$_dev_tree/.git" ]] || return 0
+  [[ -n "$task_id" && -n "$_dev_tree" && -e "$_dev_tree/.git" ]] || return 0
   _branch="$(pp_prefix_branch "${_CURRENT_PROJECT:-}" "feature/${task_id}" 2>/dev/null)" || _branch=""
   [[ -n "$_branch" ]] || _branch="feature/${task_id}"
   git -C "$_dev_tree" rev-parse --verify --quiet "refs/heads/${_branch}" >/dev/null 2>&1 || return 0

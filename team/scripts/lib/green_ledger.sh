@@ -20,6 +20,11 @@
 # ---------------
 #   <temp root>/projects/<project>/green-ledger/<rc>/ledger.jsonl
 #
+#   projects/<project> is this install's temp folder for the project
+#   (pgai_project_temp_path_into, temp.sh): projects/<project>@<hash> when
+#   another install sharing the temp root owns projects/<project>, so two
+#   installs never read each other's green results.
+#
 #   <temp root> pgai_temp_dir's answer (team/scripts/lib/temp.sh): the
 #              PGAI_AGENT_KANBAN_TEMP_DIR override when set and not blank,
 #              otherwise the root kanban.cfg [paths] configures.
@@ -193,10 +198,11 @@ green_ledger_path() {
     temp_root="$(pgai_temp_dir 2>/dev/null || true)"
   fi
   [[ -n "$temp_root" ]] || return 1
-  local project="${PGAI_PROJECT_NAME:-pgai-agent-kanban}"
+  local project="${PGAI_PROJECT_NAME:-pgai-agent-kanban}" project_dir
   project="${project//[^A-Za-z0-9._-]/_}"
-  printf '%s/projects/%s/green-ledger/%s/ledger.jsonl' \
-    "$temp_root" "$project" "$(_green_ledger_rc_scope "$project")"
+  pgai_project_temp_path_into project_dir "$temp_root" "$project"
+  printf '%s/green-ledger/%s/ledger.jsonl' \
+    "$project_dir" "$(_green_ledger_rc_scope "$project")"
 }
 
 # ---------------------------------------------------------------------------

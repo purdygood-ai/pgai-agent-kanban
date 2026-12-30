@@ -2,7 +2,7 @@
 # team/scripts/migrate/bug-status-done.sh
 #
 # One-time recovery: promote bug/priority items from "running" to "done" for
-# all items that appeared in any already-shipped requirements bundle.
+# the items an already-shipped requirements bundle listed and its release fixed.
 #
 # Background:
 #   The cm/release.sh success path (Step 16b) promotes bundled items from
@@ -20,10 +20,16 @@
 #   2. For each shipped bundle, parses its ## Bundled Items section to extract
 #      the absolute paths of referenced bug/priority files.
 #   3. For each referenced file that exists AND whose ## Status is "running",
-#      rewrites ## Status to "done".
-#   4. Items whose ## Status is "open", "done", or anything other than "running"
+#      rewrites ## Status to "done" only when a DONE task of the bundle's
+#      version claims it -- the rule the release close applies. The project's
+#      live task folders (projects/<name>/tasks) and its archived ones
+#      (archive/<name>/tasks) both count.
+#   4. A "running" item no such task claims was carried, not fixed: it is left
+#      untouched and reported as "carried (no DONE task claims it)", also when
+#      every bundle is treated as shipped.
+#   5. Items whose ## Status is "open", "done", or anything other than "running"
 #      are left untouched.
-#   5. Items that do NOT appear in any shipped bundle are left untouched.
+#   6. Items that do NOT appear in any shipped bundle are left untouched.
 #
 # Which bundles count as shipped, per project:
 #   - Dev tree readable: only those whose release tag exists. A dev tree with
@@ -137,7 +143,7 @@ for project_dir in "$KANBAN_ROOT/projects"/*/; do
     echo "  WARNING: dev_tree_path not found in project.cfg — cannot check shipped tags." >&2
     echo "  All 'running' items in any bundle will be treated as shipped." >&2
     pp_run_ops pgai_agent_kanban.cm.shipped_bundle_items "${_dry_run_args[@]}" \
-      --treat-all-shipped -- "$requirements_dir"
+      --tasks-dir "${project_dir}tasks" --treat-all-shipped -- "$requirements_dir"
     echo ""
     continue
   fi
@@ -166,12 +172,13 @@ for project_dir in "$KANBAN_ROOT/projects"/*/; do
     fi
   fi
 
-  # Promote the running items of this project's shipped bundles
+  # Promote the running items of this project's shipped bundles that a DONE
+  # task of the bundle's version claims, live or archived
   # (pgai_agent_kanban.cm.shipped_bundle_items.promote_shipped_bundle_items;
   # every ## section is read by pgai_agent_kanban.task_status.read_section).
   # An empty set promotes nothing.
-  pp_run_ops pgai_agent_kanban.cm.shipped_bundle_items "${_dry_run_args[@]}" -- \
-    "$requirements_dir" "${!shipped_tags[@]}"
+  pp_run_ops pgai_agent_kanban.cm.shipped_bundle_items "${_dry_run_args[@]}" \
+    --tasks-dir "${project_dir}tasks" -- "$requirements_dir" "${!shipped_tags[@]}"
 
   echo ""
 done

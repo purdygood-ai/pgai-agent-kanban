@@ -35,9 +35,9 @@ Source Report: <absolute path to artifacts/report.md from that task>
 ## Status
 <!--
 Required field. Discovery's Step 2 bundler filters priority/ files by
-"## Status" with value "open". Files missing this field are invisible to
-the bundler and will never be queued for PM. Always set the value to
-"open" when writing a new priority requirements document.
+"## Status" with value "open"; a file with no status reads as open and
+is bundled too. Always set the value to "open" when writing a new
+priority requirements document.
 -->
 open
 

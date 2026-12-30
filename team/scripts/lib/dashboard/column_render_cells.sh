@@ -26,7 +26,7 @@
 #     CEILINGS_READ is true) MAX_MAJOR, MAX_MINOR, MAX_PATCH,
 #     CEILING_UNREADABLE.
 #   queue mode reads: BACKLOG_FILE, ROWS, WIDTH, TASKS_DIR, QUEUE_PROJ_MAX_ROWS.
-#   Both modes read: USE_COLOR, C_RED/C_YELLOW/C_GREEN/C_WHITE/C_DIM/RESET.
+#   Both modes read: USE_COLOR, C_WHITE/C_DIM/RESET, KANBAN_ROOT.
 #
 # Dependencies: lib/pp_run_ops.sh (sourced below unless the caller already
 # has pp_run_ops) and the pgai_agent_kanban package beside this scripts/
@@ -38,13 +38,16 @@ declare -F pp_run_ops >/dev/null || source "${_COLUMN_RENDER_CELLS_LIB_DIR}/../p
 
 # column_render_palette_args
 #     Prints nothing; fills the caller-visible array _COLUMN_RENDER_PALETTE_ARGS
-#     with the --use-color/--red/... options every column_render mode takes,
-#     built from the driver's USE_COLOR and C_* escapes.
+#     with the --use-color/--white/... options every column_render mode takes,
+#     built from the driver's USE_COLOR and C_* escapes. The running, done and
+#     blocked colours are resolved by the Python renderer from the
+#     PGAI_DASHBOARD_COLOR_* variables and KANBAN_ROOT's kanban.cfg
+#     (--config-root), by the rule the queue pane uses.
 column_render_palette_args() {
     _COLUMN_RENDER_PALETTE_ARGS=(
         "--use-color=${USE_COLOR}"
-        "--red=${C_RED}" "--yellow=${C_YELLOW}" "--green=${C_GREEN}"
         "--white=${C_WHITE}" "--dim=${C_DIM}" "--reset=${RESET}"
+        "--config-root=${KANBAN_ROOT:-}"
     )
 }
 

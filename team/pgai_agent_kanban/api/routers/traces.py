@@ -369,6 +369,14 @@ def get_traces_index(
 # ---------------------------------------------------------------------------
 
 
+def _trace_not_found(trace_id: str, warnings: list[str]) -> JSONResponse:
+    """The 404 of an id the server does not know: ``detail`` names the id, beside the route's warnings."""
+    return JSONResponse(
+        content={"detail": {"error": "trace not found", "id": trace_id}, "warnings": warnings},
+        status_code=404,
+    )
+
+
 @router.get(
     "/traces/{trace_id}",
     summary="Fetch one training trace by opaque id",
@@ -398,7 +406,8 @@ def get_trace_by_id(
 
     - 200 — trace found; markdown body in stdout.
     - 404 — id not in the server's enumeration (includes traversal-shaped ids
-            and fabricated ids).
+            and fabricated ids); the body is
+            ``{"detail": {"error": "trace not found", "id": <id>}, "warnings": [...]}``.
 
     Security:
 
@@ -429,10 +438,7 @@ def get_trace_by_id(
             break
 
     if matched_path is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"error": "trace not found", "id": trace_id},
-        )
+        return _trace_not_found(trace_id, warnings)
 
     # Read the file — the ONLY filesystem read in this handler, using a path
     # constructed entirely from the server's own enumeration.
@@ -440,10 +446,7 @@ def get_trace_by_id(
         content = matched_path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         # Should not happen (file was in the enumeration), but handle gracefully.
-        raise HTTPException(
-            status_code=404,
-            detail={"error": "trace not found", "id": trace_id},
-        )
+        return _trace_not_found(trace_id, warnings)
     except OSError as exc:
         return JSONResponse(
             content={

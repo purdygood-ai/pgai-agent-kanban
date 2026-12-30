@@ -43,6 +43,29 @@ PGAI_OPERATOR_SHELL_PCT=15
 PGAI_OPERATOR_SHELL_MIN_ROWS=3
 
 # ---------------------------------------------------------------------------
+# Pane environment
+# ---------------------------------------------------------------------------
+
+# PGAI_DASHBOARD_PANE_ENV — the tmux arguments every dashboard pane is
+# started with (new-window, split-window, respawn-pane). TERM=tmux-256color
+# carries the Tc flag the truecolor project colours need. It is given to
+# each pane rather than set as default-terminal, which tmux keeps once per
+# server and would hand every other session on it.
+#
+# HISTFILE= (empty, not unset: bash fills an unset HISTFILE in with
+# ~/.bash_history and leaves an empty one alone) starts each pane's shell
+# with no history file, so the lines the dashboard types there are never
+# saved to the user's history. It is given to each pane, never set in the
+# session's environment, so a window or pane the user opens by hand, and
+# every other session, keeps its history. The three shells the user types
+# in start their resident shell without it (lib/operator_shell.sh, the
+# terminal window in create.sh).
+#
+# Consumed by team/scripts/dashboard/create.sh and
+# team/scripts/dashboard/lib/board_window.sh.
+PGAI_DASHBOARD_PANE_ENV=(-e "HISTFILE=" -e "TERM=tmux-256color")
+
+# ---------------------------------------------------------------------------
 # Visibility-aware refresh cadence constants
 # ---------------------------------------------------------------------------
 
@@ -193,12 +216,13 @@ PGAI_ROSTER_BAND_SEPARATOR=" $(printf '\xc2\xb7') "
 # ---------------------------------------------------------------------------
 
 # PGAI_DASHBOARD_TYPED_TAG — the trailing shell comment every command line the
-# dashboard types into a pane (`tmux send-keys ... Enter`) ends with. The pane's
-# shell records a typed line in the operator's shell history exactly as if the
-# operator had typed it; the tag makes each such line recognisably the
-# dashboard's, so one grep on it finds or deletes all of them (a `grep -v` on
-# " <tag>$" over ~/.bash_history drops them all). A comment at the end of a
-# line is inert, so the tagged line runs exactly as the bare one.
+# dashboard types into a pane (`tmux send-keys ... Enter`) ends with. No such
+# line reaches the user's history file: a pane that only shows something has
+# an empty HISTFILE, and a shell the user types in records no line until the
+# dashboard's last one turns history back on. The tag still makes each line
+# recognisably the dashboard's where it shows, as in `history` in a pane that
+# only shows something. A comment at the end of a line is inert, so the
+# tagged line runs exactly as the bare one.
 #
 # Defined here once and appended only by dashboard_typed_line below; no caller
 # spells the string out.

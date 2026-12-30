@@ -62,10 +62,10 @@ directory + fsync + os.replace):
     current record in every field but its timestamp writes nothing.
   - read_latest(ledger_path) — the one reader every consumer should call.
     Returns the current record as a dict, or None when the project has
-    never recorded a refusal. Raises RefusalLedgerError when the file has
-    non-whitespace content that does not parse, or is missing a required
-    field — a malformed ledger refuses rather than silently reporting
-    "never recorded."
+    never recorded a refusal. Raises RefusalLedgerError when the file is
+    not UTF-8 text, has non-whitespace content that does not parse, or is
+    missing a required field — a malformed ledger refuses rather than
+    silently reporting "never recorded."
 
 record_refusal() is the safe, best-effort entry point the shared dual-channel
 emitters (team/scripts/lib/error_contract.sh's pgai_emit_error_contract and
@@ -102,7 +102,10 @@ filesystem at all, by design, not by accident:
     ``refusal_ledger: ...`` line on stderr naming the project and the
     registry, so the skip is visible rather than silent. A root with no
     projects.cfg at all (a single-project or not-yet-registered estate)
-    has no registry to consult and records as before.
+    has no registry to consult: there a project whose ``projects/<project>/``
+    folder exists records as before, and one whose folder does not exist
+    is skipped and narrated the same way, so a mistyped ``--project`` leaves
+    no folder behind either.
 
 Usage (CLI, mirrors pgai_agent_kanban.deep_verify.ledger's CLI shape — the
 bash adapter team/scripts/lib/refusal_ledger.sh invokes this so both
@@ -122,9 +125,11 @@ same record shape):
     above) — there is no CLI flag for it, so a caller (bash or Python)
     never needs to compute or pass it.
 
-    With --kanban-root, 'record' first applies the same registration check
-    record_refusal() applies: when <root>/projects.cfg exists and does not
-    register <project>, it writes nothing, prints one ``refusal_ledger:``
+    With --kanban-root, 'record' first applies the same name resolution and
+    registration check record_refusal() applies: a <project> that is the
+    unambiguous start of one registered name, up to a hyphen, is recorded
+    in that project's ledger under the root; when <root>/projects.cfg exists
+    and does not register <project>, it writes nothing, prints one ``refusal_ledger:``
     narration line on stderr and exits 3 (EXIT_UNREGISTERED_PROJECT), so a
     caller can tell this skip from a write failure (exit 1). Without the
     flag no registration check runs — the raw path-addressed write.
@@ -397,6 +402,7 @@ def read_latest(ledger_path: str) -> dict | None:
     the project has never recorded a refusal (no file, or an empty one).
 
     Raises RefusalLedgerError when:
+      - the file holds bytes that are not UTF-8 text (malformed), or
       - the file has non-whitespace content but no recognizable
         '## Refusal: ...' header (malformed), or
       - the record is missing any of its six original required fields (a
@@ -413,8 +419,14 @@ def read_latest(ledger_path: str) -> dict | None:
     """
     if not os.path.isfile(ledger_path):
         return None
-    with open(ledger_path, encoding="utf-8") as handle:
-        text = handle.read()
+    try:
+        with open(ledger_path, encoding="utf-8") as handle:
+            text = handle.read()
+    except UnicodeDecodeError as exc:
+        raise RefusalLedgerError(
+            f"refusal_ledger: {ledger_path} holds bytes that are not UTF-8 text "
+            f"(at byte {exc.start}) -- the file is malformed"
+        ) from exc
     if not text.strip():
         return None
 
@@ -500,8 +512,33 @@ def _colon_legacy_names(registry: str) -> set[str] | None:
     return names
 
 
-#: Exit status of the 'record' CLI when --kanban-root names a root whose
-#: projects.cfg does not register the project: nothing was written. Distinct
+def registered_project_name(kanban_root: str, project: str) -> str:
+    """Return the registered project *project* names under *kanban_root*.
+
+    The rule is ``pp_resolve_project_name``'s: an exact registered name is
+    itself; otherwise a name that is the start of exactly one registered
+    name, up to a hyphen (``my`` for ``my-app``), is that project. Anything
+    else -- no projects.cfg, an unreadable one, no match, or a prefix that
+    fits two names -- comes back unchanged, and unregistered_project_narration()
+    then decides whether it may be written.
+    """
+    from pgai_agent_kanban.lib.ini import IniError, projects_registry
+
+    registry = os.path.join(kanban_root, "projects.cfg")
+    if not os.path.isfile(registry):
+        return project
+    try:
+        names = {entry.name for entry in projects_registry(kanban_root)}
+    except (IniError, OSError, UnicodeDecodeError):
+        names = _colon_legacy_names(registry) or set()
+    if project in names:
+        return project
+    matches = [name for name in names if name.startswith(f"{project}-")]
+    return matches[0] if len(matches) == 1 else project
+
+
+#: Exit status of the 'record' CLI when --kanban-root names a root that does
+#: not vouch for the project (unregistered_project_narration): nothing was written. Distinct
 #: from 1 (a write failure) so the bash adapter can forward the narration
 #: for this case alone and stay silent for every other failure.
 EXIT_UNREGISTERED_PROJECT = 3
@@ -512,10 +549,12 @@ def unregistered_project_narration(kanban_root: str, project: str) -> str | None
     or None when the write may proceed.
 
     The write may proceed when ``<kanban_root>/projects.cfg`` registers
-    *project* (an ``[project:<name>]`` section), and when there is no
-    projects.cfg at all -- a root with no registry (a single-project estate,
-    a bare test sandbox) has nothing to check against and records as it
-    always has.
+    *project* (an ``[project:<name>]`` section). A root with no projects.cfg
+    at all (a single-project estate, a bare test sandbox) has no registry to
+    check against, so there the project's own folder vouches for the name:
+    the write proceeds when ``projects/<project>/`` already exists and is
+    refused when it does not, so a mistyped ``--project`` never creates the
+    folder for a project that is not there.
 
     The write is refused when projects.cfg exists and does not register
     *project* (read as INI, or in the deprecated colon format the bash
@@ -536,7 +575,16 @@ def unregistered_project_narration(kanban_root: str, project: str) -> str | None
 
     registry = os.path.join(kanban_root, "projects.cfg")
     if not os.path.isfile(registry):
-        return None
+        folder = os.path.join(kanban_root, "projects", project)
+        if os.path.isdir(folder):
+            return None
+        # CENSUS-ANCHOR: refusal-ledger-unregistered-project-03
+        return (
+            f"refusal_ledger: not recording this refusal for project '{project}': "
+            f"{folder} does not exist and {kanban_root} has no projects.cfg to register it, "
+            "so nothing was written and no folder was created. If it is a real project, "
+            f"register it with: scripts/add-project.sh --project {project}"
+        )
     try:
         names = {entry.name for entry in projects_registry(kanban_root)}
     except (IniError, OSError, UnicodeDecodeError) as exc:
@@ -586,7 +634,9 @@ def record_refusal(
     team/scripts/lib/project_paths.sh's pp_require_project_context). When
     neither is set, returns False immediately without touching the
     filesystem or attempting to resolve a kanban root at all — a
-    project-less refusal must not guess.
+    project-less refusal must not guess. A name that is the unambiguous
+    start of one registered name, up to a hyphen, is recorded for that
+    project (registered_project_name()).
 
     Resolves *kanban_root* from the argument, then
     pgai_agent_kanban.env.resolve_kanban_root() (reads
@@ -602,12 +652,13 @@ def record_refusal(
     does not already exist as a directory, this returns False without
     touching the filesystem at all -- a refusal recorded from a guard that
     fires precisely because the root is absent must not fabricate the very
-    precondition the guard is refusing on. Directories beneath an
-    already-existing root (projects/<project>/) are still created
-    normally.
+    precondition the guard is refusing on. The folder of a project the
+    root's projects.cfg registers (projects/<project>/) is still created
+    beneath an already-existing root.
 
     Never creates a folder for an unregistered project: when the root's
-    projects.cfg exists and does not register *project*, this prints the
+    projects.cfg exists and does not register *project*, or the root has
+    no projects.cfg and no projects/<project>/ folder, this prints the
     one-line ``unregistered_project_narration()`` to stderr and returns
     False without touching the filesystem. That line is the only output
     this function ever produces; it reaches stderr after the caller's own
@@ -637,6 +688,7 @@ def record_refusal(
         if not os.path.isdir(kanban_root):
             return False
 
+        resolved_project = registered_project_name(kanban_root, resolved_project)
         narration = unregistered_project_narration(kanban_root, resolved_project)
         if narration is not None:
             print(narration, file=sys.stderr)
@@ -696,7 +748,8 @@ def main() -> int:
     when there is none); ``latest-fields LEDGER`` prints it as
     latest_field_lines() renders it. Exit codes: 0 done; 1 a ledger error (named on
     stderr); 2 usage error (argparse); 3 (``EXIT_UNREGISTERED_PROJECT``)
-    ``--kanban-root`` exists and does not register PROJECT, so nothing was
+    ``--kanban-root``'s projects.cfg does not register PROJECT, or the root
+    has no projects.cfg and no projects/PROJECT/ folder, so nothing was
     written.
     """
     import argparse
@@ -717,9 +770,12 @@ def main() -> int:
         "--kanban-root",
         default=None,
         help=(
-            "Kanban root whose projects.cfg must register <project> before "
-            "anything is written. When it exists and does not, nothing is "
-            "written, one narration line goes to stderr, and the exit status "
+            "Kanban root whose projects.cfg must register <project> (or, on a "
+            "root with no projects.cfg, whose projects/<project>/ folder must "
+            "exist) before anything is written; a <project> that is the start "
+            "of exactly one registered name, up to a hyphen, is written to that "
+            "project's ledger under the root. Otherwise nothing is written, one "
+            "narration line goes to stderr, and the exit status "
             f"is {EXIT_UNREGISTERED_PROJECT}. Omit for a raw path-addressed write."
         ),
     )
@@ -753,6 +809,10 @@ def main() -> int:
     try:
         if args.command == "record":
             if args.kanban_root is not None:
+                project = registered_project_name(args.kanban_root, args.project)
+                if project != args.project:
+                    args.project = project
+                    args.ledger_path = ledger_path_for_project(args.kanban_root, project)
                 narration = unregistered_project_narration(args.kanban_root, args.project)
                 if narration is not None:
                     print(narration, file=sys.stderr)

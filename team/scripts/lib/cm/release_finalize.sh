@@ -219,7 +219,9 @@ cm_release_finalize() {
     # Every pre-tag stop has passed: the close marker, then the tag.
     cm_release_close_marker_write
     _tag_rc=0
-    git -C "$REPO_ROOT" tag "$RELEASE_TAG" || _tag_rc=$?
+    # --no-sign: the lightweight tag whatever tag.gpgSign says (it would make
+    # an annotated tag and open an editor for its message).
+    git -C "$REPO_ROOT" tag --no-sign "$RELEASE_TAG" || _tag_rc=$?
     if [[ $_tag_rc -ne 0 ]]; then
       cm_release_close_marker_remove
       echo "" >&2

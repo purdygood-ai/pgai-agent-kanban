@@ -357,7 +357,7 @@ def one_key_posture(kanban_root: str | pathlib.Path, project: str, *, kanban_val
 
 def _planned_write(path: pathlib.Path, value: str, reason: str, project: str = "") -> CfgWrite:
     """Plan ``[release] ship_posture = value`` in *path*; raises OSError when it cannot be read."""
-    original = path.read_text(encoding="utf-8") if path.exists() else ""
+    original = ini.read_text_as_written(path) if path.exists() else ""
     text = ini.set_line_value(original, SECTION, KEY, value)
     if original and not original.endswith("\n") and text.endswith("\n"):
         text = text[:-1]

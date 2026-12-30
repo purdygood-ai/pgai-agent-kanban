@@ -5,8 +5,8 @@ Read one release-state field the way the release-state readers do, keeping
 an absent heading, an empty field and a value apart.
 
 The section comes from ``pgai_agent_kanban.task_status.read_section`` with
-the release-state reading (``exact_heading`` and ``comments``, as
-``cm/read_state_field`` reads it) and the value from
+the release-state reading (``exact_heading``, ``comments`` and
+``closed_fences``, as ``cm/read_state_field`` reads it) and the value from
 ``task_status.first_value_line``. Tests use it to assert what a written
 release-state.md holds without folding the three cases into ``none`` the
 way ``read_state_field`` does.
@@ -38,5 +38,5 @@ def release_state_section_value(path: str | os.PathLike[str], heading: str) -> s
     p = pathlib.Path(path)
     if not p.exists():
         return None
-    body = read_section(p.read_text(encoding="utf-8"), heading, exact_heading=True, comments=True)
+    body = read_section(p.read_text(encoding="utf-8"), heading, exact_heading=True, comments=True, closed_fences=True)
     return None if body is None else first_value_line(body)

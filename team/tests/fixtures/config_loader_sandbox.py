@@ -38,9 +38,8 @@ names).
 
 RECAPTURING THE GOLDENS
 -----------------------
-The checked-in goldens describe the loader before it read each file in one
-pass; a change that must not alter what the loader exports or says is
-compared against them unchanged. Rewrite them only for a change that
+The checked-in goldens describe this tree's loader; a change that must not
+alter what the loader exports or says is compared against them unchanged. Rewrite them only for a change that
 deliberately alters that:
 
     cd team && python3 -m tests.fixtures.config_loader_sandbox --write-goldens DIR
@@ -155,7 +154,7 @@ ENV_WINS = {
     "PGAI_DISCOVERY_REJECT_THRESHOLD": "62",
     "PGAI_DASHBOARD_STATUS_MAX_WIDTH": "63",
     "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": "64",
-    "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "env-redraw",
+    "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "false",
     "PGAI_DASHBOARD_SLOW_REFRESH_SECONDS": "65",
     "PGAI_DASHBOARD_FULL_REPAINT_SECONDS": "66",
     "PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS": "67",
@@ -164,7 +163,7 @@ ENV_WINS = {
     "MAX_TASKS_PER_WAKE": "101",
     "MAX_RUNTIME_SECONDS": "102",
     "PAUSE_BETWEEN_TASKS": "103",
-    "STOP_ON_BLOCKED": "env-stop-on-blocked",
+    "STOP_ON_BLOCKED": "false",
     "STOP_FILE": "{sandbox}/env-stop",
     "PM_MAX_TASKS": "104",
     "MAX_TASK_SECONDS": "105",
@@ -218,10 +217,6 @@ CASES: dict[str, Case] = {
     "edge-lf": _case("load", EDGE_CFG),
     "edge-crlf": _case("load", EDGE_CFG, crlf=True),
     "env-wins": _case("load", EDGE_CFG, ENV_WINS),
-    "warning-thinking-and-prompt-files": _case(
-        "load", _PROVIDERS + "llm_thinking_enabled = flase\nprompt_files = maybe\n"
-    ),
-    "warning-thinking-without-a-project": _case("load", _PROVIDERS + "llm_thinking_enabled = yes\n", project=False),
     "warning-effort-unvalidated": _case("load", "[providers]\nactive = nolib\nllm_effort = whatever\n"),
     "warning-no-python-dev-tree-and-default": _case(
         "load", _PROVIDERS + '[paths]\ndev_tree_path = "/opt/example/tree"\n', failing_python=True
@@ -242,6 +237,13 @@ CASES: dict[str, Case] = {
     "refusal-deferred-bug-level": _case("load", _PROVIDERS + "[release]\ndeferred_bug_level = critical\n"),
     "refusal-defer-piggyback": _case("load", _PROVIDERS + "[release]\ndefer_piggyback = maybe\n"),
     "refusal-deep-verify": _case("load", _PROVIDERS + "[release]\ndeep_verify = daily\n"),
+    "refusal-providers-thinking": _case("load", _PROVIDERS + "llm_thinking_enabled = flase\n"),
+    "refusal-providers-prompt-files": _case("load", _PROVIDERS + "prompt_files = maybe\n"),
+    "refusal-providers-stack-in-system-prompt": _case(
+        "load", _PROVIDERS + "stack_in_system_prompt = yes\n", project=False
+    ),
+    "refusal-dashboard-redraw-cfg": _case("load", _PROVIDERS + "[dashboard]\nredraw_on_change = on\n"),
+    "refusal-dashboard-redraw-env": _case("load", _PROVIDERS, {"PGAI_DASHBOARD_REDRAW_ON_CHANGE": "env-redraw"}),
     "refusal-runaway-threshold": _case("load", _PROVIDERS + "[overwatch]\nrunaway_reason_repeats = 3x\n"),
     "refusal-effort-cfg": _case("load", _PROVIDERS + "llm_effort = extreme\n"),
     "refusal-effort-env": _case("load", _PROVIDERS, {"PGAI_CODER_EFFORT": "bogus"}),

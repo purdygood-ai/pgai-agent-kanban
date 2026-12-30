@@ -45,7 +45,9 @@
 #   - The file is shell-sourced — any syntax error fails the wake firing
 #     loud, through the shared dual-channel error contract, rather than
 #     silently continuing with a half-sourced file.
-#     Test edits with: bash -n $PGAI_AGENT_KANBAN_ROOT_PATH/claude-env
+#     Test edits with (prints the numbers of broken lines, never their
+#     text, which may hold a value):
+#     bash -n $PGAI_AGENT_KANBAN_ROOT_PATH/claude-env 2>&1 | grep -o 'line [0-9][0-9]*'
 #   - Sourcing order is fixed: shell-env first (it establishes
 #     PGAI_AGENT_KANBAN_ROOT_PATH and the virtualenv), claude-env second. A
 #     value set in both files resolves to whatever claude-env sets, because
@@ -100,3 +102,16 @@
 # (max_task_seconds + kill_grace_seconds) * 1000 — 5430000 at the shipped
 # kanban.cfg values (5400 + 30) — and the CLI's own default is 600000.
 # export BASH_MAX_TIMEOUT_MS="5430000"
+
+
+# --- Private model server address ---
+# ANTHROPIC_BASE_URL is the address the installed Claude CLI sends its API
+# requests to in place of Anthropic's own API: set it to point the CLI at a
+# model server or gateway of your own. Pair it with ANTHROPIC_AUTH_TOKEN in
+# secrets (see secrets_example) — the address is CLI tuning and lives here,
+# the token is a credential and lives there. Verified against the 2.1.296
+# CLI: that binary reads the variable and names it in its own release notes
+# and messages; its `claude --help` does not list it.
+# Read by: the installed Claude CLI. The kanban itself does not read it.
+# Default: unset; the CLI then uses https://api.anthropic.com.
+# export ANTHROPIC_BASE_URL="https://models.example.com"

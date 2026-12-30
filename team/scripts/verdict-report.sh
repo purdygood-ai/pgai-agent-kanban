@@ -175,7 +175,7 @@
 #                                        "campaign file"
 #         active_rc=<none|vX.Y.Z>
 #
-#     kind=pending_bundle  -- one per pending (## Status != done)
+#     kind=pending_bundle  -- one per pending (## Status not done or wont-do)
 #       *-bugfix-bundle-*.md or *-priority-bundle-*.md file under the
 #       project's requirements/ directory, its ## Status read through
 #       lib/md_fields.py (the same list why.sh --details' posture section
@@ -291,8 +291,8 @@ if argparse_has details && [[ -z "${_vr_project}" ]]; then
     # named there is nothing for it to resolve against.
     pgai_emit_error_contract \
         "verdict_report.details_requires_project" \
-        "verdict-report.sh: --details has no project named -- the diagnostic pane is always per-project." \
-        "Set \$PGAI_PROJECT_NAME to a project registered in projects.cfg, or pass --project directly, e.g. $(printf '%q' "${KANBAN_ROOT}/scripts/verdict-report.sh") --project pgai-agent-kanban --details."
+        "verdict-report.sh: --details has no project named -- the diagnostic pane is always per-project. Pass --project or set \$PGAI_PROJECT_NAME.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project reads "" "$(_pp_shell_quote "${KANBAN_ROOT}/scripts/verdict-report.sh")" --project '{project}' --details)"
     # CENSUS-ANCHOR: verdict-report-details-requires-project-01
     exit 1
 fi

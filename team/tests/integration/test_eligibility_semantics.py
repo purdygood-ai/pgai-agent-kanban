@@ -886,8 +886,11 @@ class TestSemverEligibilityRegression:
         above the last release and within the ceilings, is listed with it);
         auto asks for the next patch; a different dotted version is refused
         while the file is not yet handed to PM and read as written once it
-        is (an auto file's resolved patch); a name version at or below the
-        last release is not listed.
+        is (an auto file's resolved patch); a section written as a version
+        without three numbers is refused the same way, the name part empty
+        for a name carrying no version, and read as naming none once the file
+        is handed to PM; a name version at or below the last release is not
+        listed.
         """
         root = _build_release_project_root(tmp_path)
         req_dir = root / "projects" / "rel_proj" / "requirements"
@@ -898,6 +901,9 @@ class TestSemverEligibilityRegression:
             "v0.2.5-absent.md": ("open", ""),
             "v0.4.0-asks-next.md": ("open", "## Target Version\nauto\n\n"),
             "v0.5.0-mismatch.md": ("open", "## Target Version\nv0.6.0\n\n"),
+            "v0.6.0-short.md": ("open", "## Target Version\nv0.4\n\n"),
+            "BUG-0007-short.md": ("open", "## Target Version\n1.2.3.4\n\n"),
+            "v0.8.0-short-running.md": ("running", "## Target Version\nv0.4\n\n"),
             "v0.7.0-resolved.md": ("running", "## Target Version\nv0.1.1\n\n"),
             "v0.1.0-shipped.md": ("open", "## Target Version\nvX.Y.Z\n\n"),
         }
@@ -925,7 +931,10 @@ class TestSemverEligibilityRegression:
             "v0.2.0-empty.md:from-name:v0.2.0",
             "v0.2.5-absent.md:from-name:v0.2.5",
             "v0.3.0-big-feature.md:from-name:v0.3.0",
+            "v0.8.0-short-running.md:from-name:v0.8.0",
+            "BUG-0007-short.md:version-mismatch:1.2.3.4:",
             "v0.5.0-mismatch.md:version-mismatch:v0.6.0:v0.5.0",
+            "v0.6.0-short.md:version-mismatch:v0.4:v0.6.0",
             "v0.4.0-asks-next.md:auto",
         ], result.stderr
 

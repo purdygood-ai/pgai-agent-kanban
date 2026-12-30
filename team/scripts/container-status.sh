@@ -48,7 +48,8 @@
 #   0  the container runs with a live scheduler
 #   3  it does not: absent, stopped, or running without a scheduler
 #   1  error: the kanban root is missing; the engine is not on PATH; the
-#      engine's state query or process listing failed; or the report could
+#      engine's state query or process listing failed; the container of
+#      that name was started for another kanban root; or the report could
 #      not be assembled
 #   2  usage error (unknown option, missing value)
 
@@ -108,7 +109,8 @@ docker_exe (docker by default, podman when configured).
 
 Exit codes: 0 running with a live scheduler; 3 absent, stopped, or running
 without a scheduler; 1 error (kanban root missing, engine missing, an
-engine query failed, or the report could not be assembled); 2 usage error.
+engine query failed, a container of another kanban root's, or the report
+could not be assembled); 2 usage error.
 EOF
 )"
 
@@ -136,6 +138,18 @@ _refuse_engine() {
     # BLOCK-WORTHY: verification unable to run -- the engine cannot be read.
     pgai_emit_error_contract "container_status.engine_failed" "${message}" "${3}"
     # CENSUS-ANCHOR: container-status-engine-failed-01
+    exit 1
+}
+
+# _refuse_other_root OTHER_ROOT
+# Container ${NAME} was started for another kanban root that exists on
+# this host (lib/container_common.sh calls this): it is that install's
+# container, so this one leaves it as it is.
+_refuse_other_root() {
+    # BLOCK-WORTHY: invariant by design -- reporting another install's container as this root's would be a false status.
+    pgai_emit_error_contract "container_status.container_of_another_root" \
+        "$(container_other_root_message "$1")" "$(container_other_root_remedy)"
+    # CENSUS-ANCHOR: container-status-other-root-01
     exit 1
 }
 
@@ -187,6 +201,17 @@ _CFG="${_KANBAN_ROOT}/kanban.cfg"
 if [[ -z "${NAME}" ]]; then
     NAME="$(read_ini "${_CFG}" docker container_name "${_DEFAULT_NAME}" 2>/dev/null || true)"
     NAME="${NAME:-${_DEFAULT_NAME}}"
+fi
+
+# --- The python3 check, on its own ahead of the status report: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never an engine error of this script's own around it. ---
+if ! pp_python_check "${_MODULE}"; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the status report runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and no engine was asked.
+    # CENSUS-ANCHOR: container-status-python-too-old-01
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------

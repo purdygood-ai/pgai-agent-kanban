@@ -251,14 +251,17 @@ def _relation_line(label: str, hits: list[dict[str, Any]]) -> str:
     """``  callers: name file:line, ...``, at most :data:`RELATION_LIMIT` hits, or ``(none)``."""
     if not hits:
         return f"  {label}: (none)"
-    shown = ", ".join(f"{hit['qualified_name']} {hit['file']}:{hit['line']}" for hit in hits[:RELATION_LIMIT])
+    shown = ", ".join(
+        f"{repomap.one_line(hit['qualified_name'])} {repomap.one_line(hit['file'])}:{hit['line']}"
+        for hit in hits[:RELATION_LIMIT]
+    )
     more = len(hits) - RELATION_LIMIT
     return f"  {label}: {shown}" + (f", and {more} more" if more > 0 else "")
 
 
 def _docs_line(mentions: list[dict[str, Any]]) -> str:
     """``  docs: doc:line, ...``, each distinct location once in the given order, at most :data:`RELATION_LIMIT`."""
-    places = list(dict.fromkeys(f"{mention['doc']}:{mention['line']}" for mention in mentions))
+    places = list(dict.fromkeys(f"{repomap.one_line(mention['doc'])}:{mention['line']}" for mention in mentions))
     more = len(places) - RELATION_LIMIT
     return "  docs: " + ", ".join(places[:RELATION_LIMIT]) + (f", and {more} more" if more > 0 else "")
 
@@ -279,7 +282,7 @@ def _not_indexed_line(not_indexed: list[dict[str, Any]]) -> list[str]:
     """``not indexed: name (kind), ...`` as a one-line list, or no line when every name is indexed."""
     if not not_indexed:
         return []
-    return ["not indexed: " + ", ".join(f"{item['name']} ({item['kind']})" for item in not_indexed)]
+    return ["not indexed: " + ", ".join(f"{repomap.one_line(item['name'])} ({item['kind']})" for item in not_indexed)]
 
 
 def _kept(graph: query._Graph, nodes: list[Node], room: int) -> list[dict[str, Any]]:

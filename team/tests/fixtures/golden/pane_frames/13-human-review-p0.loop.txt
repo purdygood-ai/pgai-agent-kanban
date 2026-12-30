@@ -1,4 +1,3 @@
 [H[2J[3J[1;1H[0;31m[1m✋ PENDING APPROVALS[0m[K
 ────────────────────────────────────────────────────────────────────[K
-  [2mno approvals pending.[0m[K
-[J
+  [2mno approvals pending.[0m[K[J

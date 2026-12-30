@@ -10,7 +10,8 @@
 #      Default tier on Enter / no-TTY / timeout = small (see NOTE below).
 #   2. Loads the corresponding template from team/templates/install/crontab-{tier}.example.
 #   3. Substitutes the __KANBAN_ROOT__, __PYTHON_PATH__ and __CLAUDE_PATH__
-#      placeholders. __PYTHON_PATH__ is the folder of the python3 this script
+#      placeholders, leaving out the template's "Manual install" comment
+#      (a recipe for the template's reader). __PYTHON_PATH__ is the folder of the python3 this script
 #      finds on its own PATH, when that python3 is 3.12+; it leads the crontab
 #      PATH line, so every cron job -- the wake, overwatch-sweep.sh and the
 #      cleanup scripts alike -- runs that interpreter. Run this script with
@@ -478,11 +479,31 @@ fi
 _RESOLVED_TEMPLATE="$(pgai_mktemp crontab_resolved)"
 trap 'rm -f "$_RESOLVED_TEMPLATE"' EXIT
 
-if ! sed -e "s|__KANBAN_ROOT__|${KANBAN_ROOT_ABS}|g" \
+# _drop_manual_install_recipe — print a template without its "Manual install"
+# comment: the comment lines from "# Manual install:" through the one ending
+# in "| crontab -", plus one bare "#" line right after it. The recipe is for
+# someone reading the template; substituted, it would tell the reader to
+# replace the real root with a sample path. Only comment lines are dropped:
+# a non-comment line ends the recipe early and is printed.
+_drop_manual_install_recipe() {
+  awk '
+    state == 0 && /^#[[:space:]]*Manual install:/ { state = 1; next }
+    state == 1 {
+      if ($0 !~ /^#/) { state = 0; print; next }
+      if ($0 ~ /\|[[:space:]]*crontab[[:space:]]+-[[:space:]]*$/) { state = 2 }
+      next
+    }
+    state == 2 { state = 0; if ($0 ~ /^#[[:space:]]*$/) next }
+    { print }
+  ' "$1"
+}
+
+if ! _drop_manual_install_recipe "$TIER_TEMPLATE" \
+   | sed -e "s|__KANBAN_ROOT__|${KANBAN_ROOT_ABS}|g" \
          -e "s|__PYTHON_PATH__:|${_PYTHON_PATH_PREFIX}|g" \
          -e "s|__PYTHON_PATH__|${PYTHON_DIR}|g" \
          -e "s|__CLAUDE_PATH__|${CLAUDE_DIR}|g" \
-     "$TIER_TEMPLATE" > "$_RESOLVED_TEMPLATE"; then
+     > "$_RESOLVED_TEMPLATE"; then
   die "Failed to substitute placeholders in template: $TIER_TEMPLATE"
 fi
 

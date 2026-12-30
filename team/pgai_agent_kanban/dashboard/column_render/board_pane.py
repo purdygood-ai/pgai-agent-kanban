@@ -16,6 +16,8 @@ column path (``column_render_board_serve.sh``):
     -------------------------------------  ------------------------------------------
     column_render_config_color_mode        lib.metrics.color_enabled
     column_render_config_ansi (ansi_code)  lib.palette.ansi_code
+    (the working/done/blocked colours)     lib.palette.dashboard_color_names, as the
+                                           column_render command line reads them
     (the needs-operator colour)            lib.palette.resolve_semantic_color, as the
                                            column_render command line reads it
     column_render_config_max_rows          ops.projects.dashboard_default_max_rows
@@ -60,7 +62,7 @@ import re
 from collections.abc import Mapping
 
 from pgai_agent_kanban.dashboard.column_render import board_gather
-from pgai_agent_kanban.dashboard.column_render.cells import NEEDS_OPERATOR_PALETTE_KEY, Palette
+from pgai_agent_kanban.dashboard.column_render.cells import NEEDS_OPERATOR_PALETTE_KEY, STATUS_COLOR_ROLES, Palette
 from pgai_agent_kanban.dashboard.column_render.multi import (
     DEFAULT_STATUS_GLYPH,
     Layout,
@@ -68,7 +70,7 @@ from pgai_agent_kanban.dashboard.column_render.multi import (
 )
 from pgai_agent_kanban.lib import ini
 from pgai_agent_kanban.lib.metrics import color_enabled
-from pgai_agent_kanban.lib.palette import ansi_code, resolve_semantic_color
+from pgai_agent_kanban.lib.palette import ansi_code, dashboard_color_names, resolve_semantic_color
 from pgai_agent_kanban.ops.projects import dashboard_default_max_rows
 
 __all__ = [
@@ -171,9 +173,15 @@ def resolve_pane_settings(
     env = os.environ if environ is None else environ
     kanban_cfg = pathlib.Path(kanban_root) / "kanban.cfg"
     use_color = color_enabled(False, env)
+    status = dashboard_color_names(kanban_root, env, STATUS_COLOR_ROLES)
     palette = Palette(
         use_color,
-        *(ansi_code(name, use_color) for name in ("red", "yellow", "green", "white", "dim", "reset")),
+        blocked=ansi_code(status["blocked"], use_color),
+        working=ansi_code(status["working"], use_color),
+        done=ansi_code(status["done"], use_color),
+        white=ansi_code("white", use_color),
+        dim=ansi_code("dim", use_color),
+        reset=ansi_code("reset", use_color),
         needs_operator=resolve_semantic_color(NEEDS_OPERATOR_PALETTE_KEY, use_color),
     )
     glyph_deferred_bug, glyph_defer_warning = read_deferral_glyphs()

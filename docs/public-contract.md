@@ -12,17 +12,22 @@ and validated by filename:
 
 | Kind | Pattern | Notes |
 |---|---|---|
-| Bug | `BUG-NNNN[-YYYYMMDD]-slug.md` | NNNN is exactly four digits; the date segment is optional |
+| Bug | `BUG-NNNN[-YYYYMMDD]-slug.md` | NNNN is the number zero-padded to four digits: exactly four digits below 10000, five or six digits with no leading zero up to 999999; the date segment is optional |
 | Priority | `PRIORITY-NNNN[-YYYYMMDD]-slug.md` | same rules as bugs |
 | Requirements | `vX.Y.Z-slug.md` | the version is the target version |
 
 A requirements file's name carries its target version. Its
 `## Target Version` may repeat that version, be empty or absent, or keep the
 template's `vX.Y.Z` placeholder; all of these take the name's version. Only
-`auto` or `next-patch` asks for the next free patch instead. A section naming
-any other version is refused under `requirements.target_version_mismatch`,
-naming both versions: `intake.sh` exits 2 and writes nothing, and discovery
-queues nothing for such a file already in `requirements/`.
+`auto` or `next-patch` asks for the next free patch instead; discovery then
+renames the file to the version it chose (`<version>-<slug>.md`, or
+`<version>-<whole name in lower case>.md` for a name carrying no version) and
+writes that version into the section before PM starts. A section naming
+any other version, or written as a version without exactly three numbers
+(`v0.4`, `1.2.3.4`) on a semver project, is refused under
+`requirements.target_version_mismatch`, naming the values: `intake.sh` exits 2
+and writes nothing, and discovery queues nothing for such a file already in
+`requirements/`.
 
 The internal `# BUG-NNNN...` / `# PRIORITY-NNNN...` heading must match the
 filename's ID. Malformed files are quarantined to the project's
@@ -66,8 +71,10 @@ filename's ID. Malformed files are quarantined to the project's
 - Task IDs: `<AGENT>-YYYYMMDD-NNN-slug`.
 - Workflow types are plugins under `$KANBAN_ROOT/workflows/<name>/`. The
   framework ships `release` (git RC lifecycle, tags on main), `document`
-  (versioned deliverables published to `projects/<name>/artifacts/`), and
-  `testing-only` (label-versioned, read-only, report finalize). Operators
+  (versioned deliverables published to `projects/<name>/artifacts/`),
+  `testing-only` (label-versioned, read-only, report finalize), and
+  `feature` (a shared branch the work merges into, report finalize, no
+  release candidate or tag). Operators
   may add their own — see the workflows-dir contract below.
 - Git contract: working agents' role files forbid push, pull, and fetch,
   and a `git` shim on their PATH catches mistakes (it is not a security
@@ -89,7 +96,7 @@ plugins live in. Two contract guarantees apply within a major version.
   does not need to be backed up, git-tracked, or re-installed after an
   upgrade.
 - **Naming rule.** A custom plugin whose name matches a shipped plugin
-  (`release`, `document`, `testing-only`) is silently overwritten by the
+  (`release`, `document`, `testing-only`, `feature`) is silently overwritten by the
   upgrade's overlay copy. The generator (`create_new_workflow`) refuses
   these names to prevent the collision at authoring time. Operators
   authoring custom types should use org-prefixed names (e.g.

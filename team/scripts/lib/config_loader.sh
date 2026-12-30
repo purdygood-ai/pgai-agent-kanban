@@ -76,30 +76,24 @@
 #   ai_auth_mode            OPTIONAL  oauth
 #   active                  OPTIONAL  claude
 #   available               OPTIONAL  claude codex
-#   llm_thinking_enabled    OPTIONAL  true  (true|false; checked once by
-#                                            load_config: any other value
-#                                            draws one WARNING and one
-#                                            operator inbox entry and reads
-#                                            as true. Read by
+#   llm_thinking_enabled    OPTIONAL  true  (true|false; absent or empty
+#                                            reads as true. load_config
+#                                            refuses any other value. Read by
 #                                            team/scripts/lib/provider_claude.sh
 #                                            and provider_codex.sh through
 #                                            config_llm_thinking_enabled;
 #                                            controls the provider's
 #                                            extended-thinking options)
 #   prompt_files            OPTIONAL  true  (true|false; absent or empty
-#                                            reads as true. Checked by
-#                                            load_config, once per process:
-#                                            any other value draws one
-#                                            WARNING and reads as true. Read
+#                                            reads as true. load_config
+#                                            refuses any other value. Read
 #                                            through config_prompt_files_enabled;
 #                                            true delivers the dispatch prompt
 #                                            as files the role agent reads,
 #                                            false delivers it in argv)
 #   stack_in_system_prompt  OPTIONAL  false (true|false; absent or empty
-#                                            reads as false. Checked by
-#                                            load_config, once per process:
-#                                            any other value draws one
-#                                            WARNING and reads as false. Read
+#                                            reads as false. load_config
+#                                            refuses any other value. Read
 #                                            through
 #                                            config_stack_in_system_prompt_enabled;
 #                                            true puts the role's governance
@@ -190,7 +184,8 @@
 #                                         config_export_tunables, environment
 #                                         first; seconds create.sh waits with
 #                                         no further pane reporting armed)
-#   redraw_on_change        OPTIONAL  true  (true|false; exported as
+#   redraw_on_change        OPTIONAL  true  (true|false; load_config
+#                                         refuses any other value; exported as
 #                                         PGAI_DASHBOARD_REDRAW_ON_CHANGE by
 #                                         config_export_tunables, environment
 #                                         first; whether a pane loop skips a
@@ -293,11 +288,11 @@
 #                                             the shipped value above is the
 #                                             current re-baselined ceiling,
 #                                             not a load-time fallback.)
-#   budget_bytes_tester     OPTIONAL  135168
+#   budget_bytes_tester     OPTIONAL  143360
 #   budget_bytes_po         OPTIONAL  81920
 #   budget_bytes_pm         OPTIONAL  102400
 #   budget_bytes_writer     OPTIONAL  86016
-#   budget_bytes_cm         OPTIONAL  118784
+#   budget_bytes_cm         OPTIONAL  126976
 #   budget_bytes_overwatch  OPTIONAL  102400
 #
 # [wake]
@@ -412,12 +407,17 @@
 #                                           picks its own model (not a
 #                                           load-time fallback).
 #   pm, coder, writer, tester, cm, po    — per-role overrides
+#   summary                               — the model of each one-line
+#                                           summary project-summary.sh
+#                                           --llm makes; empty means
+#                                           default (config_summary_model)
 # [models.codex]    — all OPTIONAL, default "" unless a line names a shipped value
 #   default                               — shipped value "gpt-6.1-sol";
 #                                           fallback model for any unset role,
 #                                           shipped and read when absent the
 #                                           same way as the claude default.
 #   pm, coder, writer, tester, cm, po    — per-role overrides
+#   summary                               — as [models.claude] summary
 #
 # [cleanup]  — resolved for team/scripts/cleanup/cleanup.sh and
 #              cleanup_logs.sh by config_cleanup_tunables (environment
@@ -618,13 +618,14 @@
 #                                         wd_cm_scripted_key_enabled in
 #                                         team/scripts/lib/wake_cm_scripted.sh;
 #                                         a project.cfg line has no effect.
-#                                         true|false: true lets
+#                                         Exactly true|false: true lets
 #                                         wd_prepare_task mark a CM open-rc
 #                                         or release task as a scripted
 #                                         operation. Absent or empty reads
-#                                         as false; any other value reads
-#                                         as false with one warning per
-#                                         wake batch.)
+#                                         as false; any other value (True,
+#                                         on, yes) is refused once per wake
+#                                         batch, naming the value and the
+#                                         file, and reads as false.)
 #
 # [locks]  — the second section shared by kanban.cfg (framework-wide
 #            default) and a project's own project.cfg (per-project
@@ -829,12 +830,14 @@
 #                                         team/pgai_agent_kanban/codegraph/
 #                                         census.py, project.cfg first,
 #                                         then this kanban.cfg value, then
-#                                         true. true|false, case ignored:
+#                                         true. Exactly true|false:
 #                                         whether a build reads the
 #                                         project's doc files; false skips
 #                                         the doc pass. Any other value
-#                                         warns once naming the key and the
-#                                         file and the default is used —
+#                                         (True, on, yes) is refused with
+#                                         one warning naming the key, the
+#                                         value and the file, and the
+#                                         default is used —
 #                                         the graph's state is unaffected.)
 #   doc_paths               OPTIONAL  *.md  (NOT read/validated by
 #                                         load_config() below — read by
@@ -942,7 +945,8 @@
 #                                              warn.)
 #
 # [install]  — install and upgrade settings. Kanban-wide only. NOT read by
-#              load_config() below; the crontab step reads it.
+#              load_config() below; the crontab step, install-pseudocron.sh
+#              and upgrade.sh read it.
 #   crontab_backups_keep    OPTIONAL  10     (whole number of 1 or more —
 #                                              how many crontab backups in
 #                                              $HOME the crontab step keeps.
@@ -953,6 +957,29 @@
 #                                              and the crontab is left
 #                                              unchanged. Absent or blank =
 #                                              10.)
+#   pseudocron_backups_keep OPTIONAL  10     (whole number of 1 or more —
+#                                              how many pseudocron.cfg
+#                                              backups in $HOME
+#                                              install-pseudocron.sh keeps,
+#                                              counted apart from the
+#                                              crontab backups. Read by
+#                                              team/scripts/lib/safe_overwrite.sh
+#                                              via read_ini; an invalid
+#                                              value is refused dual-channel
+#                                              and pseudocron.cfg is left
+#                                              unchanged. Absent or blank =
+#                                              10.)
+#   upgrade_backups_keep    OPTIONAL  3      (whole number of 1 or more —
+#                                              how many pre-upgrade backup
+#                                              tarballs of this root in
+#                                              $HOME upgrade.sh keeps after
+#                                              the VERSION stamp. Read by
+#                                              team/scripts/lib/safe_overwrite.sh
+#                                              via read_ini; an invalid
+#                                              value is refused dual-channel,
+#                                              no tarball is deleted and
+#                                              the upgrade still finishes.
+#                                              Absent or blank = 3.)
 
 # ---------------------------------------------------------------------------
 # Bootstrap: the path helpers (path_builtins.sh), from this file's own
@@ -1012,9 +1039,9 @@ if ! command -v pgai_temp_dir >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# Bootstrap: the operator inbox writer (operator_inbox_notice), for the one
-# entry an invalid [providers] llm_thinking_enabled leaves. Guarded against
-# double-sourcing in its own file.
+# Bootstrap: the operator inbox writer (operator_inbox_notice,
+# operator_inbox_project), loaded with this file so a script that sources the
+# loader has it. Guarded against double-sourcing in its own file.
 # ---------------------------------------------------------------------------
 # shellcheck source=operator_inbox_notice.sh
 source "${_CONFIG_LOADER_SOURCE_DIR}/operator_inbox_notice.sh"
@@ -1074,9 +1101,10 @@ _CONFIG_LOADER_KNOWN_KEYS=(
     wake:fetch_every_pass
     models.claude:default models.claude:pm models.claude:coder
     models.claude:writer models.claude:tester models.claude:cm
-    models.claude:po
+    models.claude:po models.claude:summary
     models.codex:default models.codex:pm models.codex:coder
     models.codex:writer models.codex:tester models.codex:cm models.codex:po
+    models.codex:summary
     cleanup:retention_days cleanup:trivial_log_bytes cleanup:trivial_log_hours
     cleanup:task_retention_days cleanup:scratch_max_days
     cleanup:cron_log_max_bytes cleanup:cron_log_keep cleanup:batch_log_keep
@@ -1102,7 +1130,8 @@ _CONFIG_LOADER_KNOWN_KEYS=(
     codegraph:doc_links codegraph:doc_paths codegraph:doc_exclude
     testing:workers testing:coverage testing:pre_merge_affected_cap
     testing:detached_wait_seconds testing:live_temp_check
-    install:crontab_backups_keep
+    install:crontab_backups_keep install:pseudocron_backups_keep
+    install:upgrade_backups_keep
 )
 
 # ---------------------------------------------------------------------------
@@ -1267,7 +1296,8 @@ _config_loader_note_retired_key() {
 # Walk every section header and key=value line in <cfg> and write one
 # stderr WARNING per section, and per key under a known section, that the
 # Key Registry does not list — naming the nearest known section or key so
-# a misspelling is a one-line fix. Keys under an unknown section are
+# a misspelling is a one-line fix. A key the file repeats in one section
+# is warned about once. Keys under an unknown section are
 # covered by that section's own warning and are not repeated. A key in
 # _CONFIG_LOADER_RETIRED_KEYS draws one NOTE instead (however many times
 # the file repeats it), naming deletion as the remedy rather than a rename.
@@ -1280,7 +1310,7 @@ _config_loader_note_retired_key() {
 _config_loader_warn_unknown_entries() {
     local cfg="$1"
     local -A known_keys=() known_sections=() warned_sections=()
-    local -A retired_keys=() noted_retired=()
+    local -A retired_keys=() noted_retired=() warned_keys=()
     local entry section key nearest
     local -a candidates
 
@@ -1309,8 +1339,9 @@ _config_loader_warn_unknown_entries() {
         section="${line%%$'\t'*}"
         key="${line#*$'\t'}"
         [[ -n "$key" && "$line" == *$'\t'* ]] || continue
+        [[ -n "${warned_keys[${section}:${key}]:-}" ]] && continue
         if [[ -z "$section" ]]; then
-
+            warned_keys[":${key}"]=1
             echo "config_loader: load_config: WARNING: key '${key}' in ${cfg} sits above the first section header, belongs to no section, and is ignored." >&2
             continue
         fi
@@ -1323,6 +1354,7 @@ _config_loader_warn_unknown_entries() {
             fi
             continue
         fi
+        warned_keys["${section}:${key}"]=1
         candidates=()
         for entry in "${_CONFIG_LOADER_KNOWN_KEYS[@]}"; do
             [[ "${entry%%:*}" == "$section" ]] && candidates+=("${entry#*:}")
@@ -1614,6 +1646,77 @@ _config_loader_export_wake_boolean() {
 }
 
 # ---------------------------------------------------------------------------
+# _config_loader_boolean_into <var> <cfg> <section> <key> <default> [env_name]
+#
+# Sets <var> to [<section>] <key> as a boolean: <env_name>'s value when
+# <env_name> is given and set non-empty in the environment, else the key's
+# value in <cfg>, else <default> (a blank value reads as absent). Only true
+# and false are accepted; any other value ('on', 'yes', 'True', a typo) is
+# refused dual-channel naming the key, the value and where it came from,
+# with a remedy that sets the key's default, and <var> is left unset.
+# Validates only; the caller exports whatever it needs.
+# ---------------------------------------------------------------------------
+_config_loader_boolean_into() {
+    local _clb_var="$1" cfg="$2" section="$3" key="$4" default="$5" env_name="${6:-}"
+    local _clb_value source remedy
+
+    if [[ -n "$env_name" && -n "${!env_name:-}" ]]; then
+        _clb_value="${!env_name}"
+        source="environment variable ${env_name}"
+        remedy="export ${env_name}=${default}"
+    else
+        read_ini_into _clb_value "$cfg" "$section" "$key" ""
+        [[ -n "$_clb_value" ]] || _clb_value="$default"
+        source="[${section}] ${key} in ${cfg}"
+        remedy=""
+    fi
+
+    case "$_clb_value" in
+        true|false) ;;
+        *)
+            # The file's remedy is built only here, on a refusal.
+            [[ -n "$remedy" ]] || remedy="$(_config_loader_section_remedy "$cfg" "$section" "$key" "$default")"
+            # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by
+            # design, the boolean-strictness rule every boolean of kanban.cfg
+            # follows. A value that is neither true nor false cannot be
+            # resolved silently into a setting nobody asked for.
+            pgai_emit_error_contract \
+                "config_loader.${section}.not_a_boolean" \
+                "config_loader: load_config: ${source} is '${_clb_value}', which is not an accepted value; [${section}] ${key} must be true or false ('on', 'off', 'yes' and 'no' are not accepted spellings)." \
+                "${remedy}"
+            # CENSUS-ANCHOR: config-loader-boolean-01
+            return 1
+            ;;
+    esac
+
+    printf -v "$_clb_var" '%s' "$_clb_value"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _config_loader_section_remedy <cfg> <section> <key> <value>
+#
+# Prints the remedy of a refused key: one sed command that sets <key> to
+# <value> inside the [<section>] section of <cfg> alone, so a same-named key
+# in another section is left as it is. Called only on a refusal, never on a
+# load that passes.
+# ---------------------------------------------------------------------------
+_config_loader_section_remedy() {
+    local cfg="$1" section="$2" key="$3" value="$4"
+    printf '%s' "sed -i '/^[[:space:]]*\\[${section}\\][[:space:]]*\$/,/^[[:space:]]*\\[/ s/^[[:space:]]*${key}[[:space:]]*=.*/${key} = ${value}/' \"${cfg}\""
+}
+
+# ---------------------------------------------------------------------------
+# _config_loader_release_remedy <cfg> <key> <value>
+#
+# Prints the remedy of a refused [release] key (_config_loader_section_remedy
+# for the [release] section).
+# ---------------------------------------------------------------------------
+_config_loader_release_remedy() {
+    _config_loader_section_remedy "$1" release "$2" "$3"
+}
+
+# ---------------------------------------------------------------------------
 # _config_loader_check_runaway_threshold <cfg> <key> <default>
 #
 # Refuses an [overwatch] runaway_* threshold in <cfg> that is present and
@@ -1851,7 +1954,7 @@ resolve_role_effort() {
 
     if [[ -n "$env_value" ]]; then
         local env_remedy="unset ${env_var}"
-        [[ -n "$example" ]] && env_remedy+=", or set it to a level ${provider} accepts: export ${env_var}=${example}"
+        [[ -n "$example" ]] && env_remedy="export ${env_var}=${example}"
         _config_loader_check_effort "$env_value" "$env_var" "$provider" "$env_remedy" || return 1
         printf '%s|%s\n' "$env_value" "${env_var} env"
         return 0
@@ -1878,14 +1981,13 @@ resolve_role_effort() {
     printf '|\n'
     return 0
 }
-
 # ---------------------------------------------------------------------------
 # config_llm_thinking_enabled
 #
 # Prints "false" when [providers] llm_thinking_enabled in the cfg the most
 # recent load_config read is exactly false, else "true": an absent key and
-# an invalid value both read as the default true. Silent -- load_config
-# already narrated an invalid value (_config_loader_check_llm_thinking).
+# an empty value read as the default true. load_config refuses any value
+# other than true or false (_config_loader_check_provider_booleans).
 # ---------------------------------------------------------------------------
 config_llm_thinking_enabled() {
     if [[ "$(config_get providers llm_thinking_enabled "true")" == "false" ]]; then
@@ -1899,11 +2001,11 @@ config_llm_thinking_enabled() {
 # config_prompt_files_enabled
 #
 # Prints "false" when [providers] prompt_files in the cfg the most recent
-# load_config read is exactly false, else "true": an absent key, an empty
-# value and an invalid value all read as the default true. true means the
-# dispatch prompt is delivered as files the role agent reads; false means
-# it is delivered in argv. Silent -- load_config already narrated an
-# invalid value (_config_loader_check_prompt_files).
+# load_config read is exactly false, else "true": an absent key and an empty
+# value read as the default true. true means the dispatch prompt is
+# delivered as files the role agent reads; false means it is delivered in
+# argv. load_config refuses any value other than true or false
+# (_config_loader_check_provider_booleans).
 # ---------------------------------------------------------------------------
 config_prompt_files_enabled() {
     if [[ "$(config_get providers prompt_files "true")" == "false" ]]; then
@@ -1914,48 +2016,15 @@ config_prompt_files_enabled() {
 }
 
 # ---------------------------------------------------------------------------
-# _CONFIG_LOADER_PROMPT_FILES_WARNED — set once _config_loader_check_prompt_files
-# has warned in this process, so a wake batch (one process, one or more
-# load_config calls) logs the invalid-value WARNING exactly once.
-# ---------------------------------------------------------------------------
-_CONFIG_LOADER_PROMPT_FILES_WARNED=""
-
-# ---------------------------------------------------------------------------
-# _config_loader_check_prompt_files <cfg>
-#
-# Checks [providers] prompt_files at config load. true, false, an empty
-# value and an absent key pass silently. Any other value draws one WARNING
-# on stderr naming the key, the value, the accepted values and a runnable
-# fix, the first time this process meets it; later loads stay silent.
-# Dispatch then uses the default true (config_prompt_files_enabled). Never
-# fails the load and leaves no operator inbox entry: the default keeps every
-# dispatch working, so the warning is the whole record.
-# ---------------------------------------------------------------------------
-_config_loader_check_prompt_files() {
-    local cfg="$1" value
-    read_ini_into value "$cfg" providers prompt_files "true"
-    [[ -z "$value" || "$value" == "true" || "$value" == "false" ]] && return 0
-    [[ -n "$_CONFIG_LOADER_PROMPT_FILES_WARNED" ]] && return 0
-    _CONFIG_LOADER_PROMPT_FILES_WARNED=1
-    # Not a refusal: read as the default, an unrecognised value carries no
-    # runtime-failure risk, so it warns once and the load continues.
-    local cfg_q fix
-    cfg_q="$(printf '%q' "$cfg")"
-    fix="sed -i 's/^[[:space:]]*prompt_files[[:space:]]*=.*/prompt_files = true/' ${cfg_q}"
-    echo "config_loader: load_config: WARNING: [providers] prompt_files = '${value}' in ${cfg} is not an accepted value (accepted: true|false); using the default true. Set it with: ${fix}" >&2
-    return 0
-}
-
-# ---------------------------------------------------------------------------
 # config_stack_in_system_prompt_enabled
 #
 # Prints "true" when [providers] stack_in_system_prompt in the cfg the most
-# recent load_config read is exactly true, else "false": an absent key, an
-# empty value and an invalid value all read as the default false. true asks
-# the provider to put the role's governance stack in the role agent's
-# system prompt instead of having the agent read the files; the Codex
-# provider ignores it. Silent -- load_config already narrated an invalid
-# value (_config_loader_check_stack_in_system_prompt).
+# recent load_config read is exactly true, else "false": an absent key and
+# an empty value read as the default false. true asks the provider to put
+# the role's governance stack in the role agent's system prompt instead of
+# having the agent read the files; the Codex provider ignores it.
+# load_config refuses any value other than true or false
+# (_config_loader_check_provider_booleans).
 # ---------------------------------------------------------------------------
 config_stack_in_system_prompt_enabled() {
     if [[ "$(config_get providers stack_in_system_prompt "false")" == "true" ]]; then
@@ -1966,92 +2035,19 @@ config_stack_in_system_prompt_enabled() {
 }
 
 # ---------------------------------------------------------------------------
-# _CONFIG_LOADER_STACK_IN_SYSTEM_PROMPT_WARNED — set once
-# _config_loader_check_stack_in_system_prompt has warned in this process, so
-# a wake batch (one process, one or more load_config calls) logs the
-# invalid-value WARNING exactly once.
-# ---------------------------------------------------------------------------
-_CONFIG_LOADER_STACK_IN_SYSTEM_PROMPT_WARNED=""
-
-# ---------------------------------------------------------------------------
-# _config_loader_check_stack_in_system_prompt <cfg>
+# _config_loader_check_provider_booleans <cfg>
 #
-# Checks [providers] stack_in_system_prompt at config load. true, false, an
-# empty value and an absent key pass silently. Any other value draws one
-# WARNING on stderr naming the key, the value, the accepted values and a
-# runnable fix, the first time this process meets it; later loads stay
-# silent. Dispatch then uses the default false
-# (config_stack_in_system_prompt_enabled). Never fails the load and leaves
-# no operator inbox entry: the default keeps every dispatch working, so the
-# warning is the whole record.
+# Checks the [providers] booleans at config load: llm_thinking_enabled
+# (default true), prompt_files (default true) and stack_in_system_prompt
+# (default false). true, false, an empty value and an absent key pass; any
+# other value is refused by _config_loader_boolean_into and the load stops.
+# Validates only; the accessors above read the keys when they are needed.
 # ---------------------------------------------------------------------------
-_config_loader_check_stack_in_system_prompt() {
-    local cfg="$1" value
-    read_ini_into value "$cfg" providers stack_in_system_prompt "false"
-    [[ -z "$value" || "$value" == "true" || "$value" == "false" ]] && return 0
-    [[ -n "$_CONFIG_LOADER_STACK_IN_SYSTEM_PROMPT_WARNED" ]] && return 0
-    _CONFIG_LOADER_STACK_IN_SYSTEM_PROMPT_WARNED=1
-    # Not a refusal: read as the default, an unrecognised value carries no
-    # runtime-failure risk, so it warns once and the load continues.
-    local cfg_q fix
-    cfg_q="$(printf '%q' "$cfg")"
-    fix="sed -i 's/^[[:space:]]*stack_in_system_prompt[[:space:]]*=.*/stack_in_system_prompt = false/' ${cfg_q}"
-    echo "config_loader: load_config: WARNING: [providers] stack_in_system_prompt = '${value}' in ${cfg} is not an accepted value (accepted: true|false); using the default false. Set it with: ${fix}" >&2
-    return 0
-}
-
-# ---------------------------------------------------------------------------
-# _config_loader_inbox_project <kanban_root>
-#
-# Prints the project whose operator inbox holds a kanban.cfg question: the
-# project the caller is working (PGAI_PROJECT_NAME, else
-# PGAI_WAKE_BATCH_PROJECT) when its directory exists under
-# <kanban_root>/projects, else the first such directory by name whose name
-# is a project name. Prints nothing when there is none.
-# ---------------------------------------------------------------------------
-_config_loader_inbox_project() {
-    operator_inbox_project "$1"
-}
-
-# ---------------------------------------------------------------------------
-# _config_loader_check_llm_thinking <cfg>
-#
-# Checks [providers] llm_thinking_enabled once, at config load. true, false
-# and an absent key pass silently. Any other value draws one WARNING on
-# stderr naming the key, the value and the accepted values, and one
-# operator inbox entry (operator_inbox_notice, written --once: a later load
-# meeting the same value leaves the one open entry) in the inbox of the
-# project _config_loader_inbox_project picks under the cfg's own
-# directory; dispatch then uses the default true
-# (config_llm_thinking_enabled). Never fails the load: refusing would stop
-# every agent over one switch.
-# ---------------------------------------------------------------------------
-_config_loader_check_llm_thinking() {
-    local cfg="$1" value
-    read_ini_into value "$cfg" providers llm_thinking_enabled "true"
-    [[ "$value" == "true" || "$value" == "false" ]] && return 0
-    # Not a refusal: once it reads as the default an unrecognised value
-    # carries no runtime-failure risk, so it warns and parks a question.
-    local cfg_q fix
-    cfg_q="$(printf '%q' "$cfg")"
-    fix="sed -i 's/^[[:space:]]*llm_thinking_enabled[[:space:]]*=.*/llm_thinking_enabled = true/' ${cfg_q}"
-    echo "config_loader: load_config: WARNING: [providers] llm_thinking_enabled = '${value}' in ${cfg} is not an accepted value (accepted: true|false); using the default true. Set it with: ${fix}" >&2
-    local root project entry
-    path_abs_dir_into root "$cfg" 2>/dev/null || root=""
-    project=""
-    [[ -n "$root" ]] && project="$(_config_loader_inbox_project "$root")"
-    if [[ -z "$project" ]]; then
-        echo "config_loader: load_config: no project directory under ${root:-the directory of ${cfg}}/projects to hold an operator inbox entry for [providers] llm_thinking_enabled; the warning above is the only record." >&2
-        return 0
-    fi
-    if entry="$(operator_inbox_notice "$root" "$project" "kanban.cfg" \
-        "kanban.cfg [providers] llm_thinking_enabled is '${value}', which is neither true nor false. Should extended thinking stay on (true) or be turned off (false)?" \
-        "Every agent dispatch uses the default true (extended thinking on); no task is held or charged for it." \
-        "Set the key to true or false in ${cfg}, for example: ${fix} Then close this entry: $(printf '%q' "${root}/scripts/inbox.sh") --project ${project} close --id followed by this entry's INBOX ID.")"; then
-        echo "config_loader: load_config: operator inbox entry ${entry} in project ${project} records the [providers] llm_thinking_enabled value." >&2
-    else
-        echo "config_loader: load_config: the operator inbox entry for [providers] llm_thinking_enabled was not written: ${entry}" >&2
-    fi
+_config_loader_check_provider_booleans() {
+    local cfg="$1" _clpb_value
+    _config_loader_boolean_into _clpb_value "$cfg" providers llm_thinking_enabled true || return 1
+    _config_loader_boolean_into _clpb_value "$cfg" providers prompt_files true || return 1
+    _config_loader_boolean_into _clpb_value "$cfg" providers stack_in_system_prompt false || return 1
     return 0
 }
 
@@ -2165,10 +2161,17 @@ load_config() {
     # (whitespace-trimmed, blank = unset); otherwise the [paths] pair of the
     # cfg this function was handed, a key absent or blank taking its registry
     # default (tmp_root /tmp, tmp_subdir pgai_kanban_tmp); otherwise the
-    # wrapper's last resort. pgai_temp_dir creates the directory and never
-    # returns empty or '/'.
+    # wrapper's last resort. pgai_temp_dir creates the directory (mode 0700)
+    # and never returns '/'. When it refuses the root (another user's
+    # folder; its one stderr line says so) the export is empty and the
+    # refused folder is kept, unexported, in PGAI_TEMP_ROOT_REFUSED for the
+    # wake's preflight to name (wake_common.sh, _wake_temp_root_preflight).
     local _temp_dir
-    _temp_dir="$(pgai_temp_dir "$cfg")"
+    if ! _temp_dir="$(pgai_temp_dir "$cfg")"; then
+        _temp_dir=""
+        PGAI_TEMP_ROOT_REFUSED="$(_pgai_temp_trim "${PGAI_AGENT_KANBAN_TEMP_DIR:-}")"
+        [[ -n "$PGAI_TEMP_ROOT_REFUSED" ]] || PGAI_TEMP_ROOT_REFUSED="$(pgai_configured_temp_root "$cfg")"
+    fi
     export PGAI_AGENT_KANBAN_TEMP_DIR="$_temp_dir"
 
     # Export TMPDIR so that mktemp and other tools that respect TMPDIR
@@ -2180,20 +2183,20 @@ load_config() {
     # [providers] ai_auth_mode → AI_AUTH_MODE
     _config_loader_env_first AI_AUTH_MODE "$cfg" providers ai_auth_mode oauth
 
-    # [providers] llm_thinking_enabled — checked here, once per load; an
-    # invalid value warns, parks one inbox question and reads as true.
-    _config_loader_check_llm_thinking "$cfg"
-
-    # [providers] prompt_files — checked here; an invalid value warns once
-    # per process (so once per wake batch) and reads as true.
-    _config_loader_check_prompt_files "$cfg"
-
-    # [providers] stack_in_system_prompt — checked here; an invalid value
-    # warns once per process (so once per wake batch) and reads as false.
-    _config_loader_check_stack_in_system_prompt "$cfg"
+    # [providers] llm_thinking_enabled, prompt_files and stack_in_system_prompt
+    # — true|false only, refused otherwise (_config_loader_check_provider_booleans).
+    _config_loader_check_provider_booleans "$cfg" || return 1
 
     # [chain] pm_mode → PGAI_KANBAN_PM_MODE
     config_export_pm_mode "$cfg"
+
+    # [dashboard] redraw_on_change → PGAI_DASHBOARD_REDRAW_ON_CHANGE
+    # true|false only, refused otherwise (environment first; an empty value
+    # reads as true). Exported here, so config_export_tunables keeps it.
+    local _redraw_on_change
+    _config_loader_boolean_into _redraw_on_change "$cfg" dashboard redraw_on_change true \
+        PGAI_DASHBOARD_REDRAW_ON_CHANGE || return 1
+    export PGAI_DASHBOARD_REDRAW_ON_CHANGE="$_redraw_on_change"
 
     # [discovery], [dashboard] and [release] tunables → PGAI_* (environment first)
     config_export_tunables "$cfg"
@@ -2243,7 +2246,8 @@ load_config() {
     # false (default): a task that ends BLOCKED parks only itself -- its
     # dependants stay WAITING and the batch dispatches the next independent
     # task. true: the project's batch stops after the BLOCKED task.
-    _config_loader_env_first STOP_ON_BLOCKED "$cfg" wake stop_on_blocked false
+    # true|false only, refused otherwise (_config_loader_export_wake_boolean).
+    _config_loader_export_wake_boolean "$cfg" stop_on_blocked STOP_ON_BLOCKED false || return 1
 
     # [wake] stop_file → STOP_FILE, and its source → STOP_FILE_SOURCE
     # Resolved by config_wake_stop_file, the one resolver the temp purge
@@ -2468,7 +2472,7 @@ load_config() {
             pgai_emit_error_contract \
                 "config_loader.release.invalid_deferred_bugs" \
                 "config_loader: load_config: [release] deferred_bugs='${_rel_deferred_bugs}' in ${cfg} is not an accepted value." \
-                "Set [release] deferred_bugs to 'true' or 'false' in ${cfg} (accepted: true|false; 'on'/'off' are not accepted spellings)."
+                "$(_config_loader_release_remedy "$cfg" deferred_bugs false)"
             # CENSUS-ANCHOR: config-loader-deferred-bugs-01
             return 1
             ;;
@@ -2490,7 +2494,7 @@ load_config() {
             pgai_emit_error_contract \
                 "config_loader.release.invalid_deferred_bug_level" \
                 "config_loader: load_config: [release] deferred_bug_level='${_rel_deferred_bug_level}' in ${cfg} is not an accepted value." \
-                "Set [release] deferred_bug_level to one of low|medium|high in ${cfg}."
+                "$(_config_loader_release_remedy "$cfg" deferred_bug_level low)"
             # CENSUS-ANCHOR: config-loader-deferred-bug-level-01
             return 1
             ;;
@@ -2511,7 +2515,7 @@ load_config() {
             pgai_emit_error_contract \
                 "config_loader.release.invalid_defer_piggyback" \
                 "config_loader: load_config: [release] defer_piggyback='${_rel_defer_piggyback}' in ${cfg} is not an accepted value." \
-                "Set [release] defer_piggyback to 'true' or 'false' in ${cfg} (accepted: true|false; 'on'/'off' are not accepted spellings)."
+                "$(_config_loader_release_remedy "$cfg" defer_piggyback true)"
             # CENSUS-ANCHOR: config-loader-defer-piggyback-01
             return 1
             ;;
@@ -2539,7 +2543,7 @@ load_config() {
             pgai_emit_error_contract \
                 "config_loader.release.invalid_deep_verify" \
                 "config_loader: load_config: [release] deep_verify='${_rel_deep_verify}' in ${cfg} is not an accepted value." \
-                "Set [release] deep_verify to one of weekly|off (or true|false) in ${cfg}."
+                "$(_config_loader_release_remedy "$cfg" deep_verify weekly)"
             # CENSUS-ANCHOR: config-loader-deep-verify-01
             return 1
             ;;
@@ -2717,7 +2721,9 @@ config_export_pm_mode() {
 # <kanban.cfg> defaults to the file the most recent load_config recorded,
 # else $KANBAN_ROOT/kanban.cfg (then $PGAI_AGENT_KANBAN_ROOT_PATH's); a file
 # that does not exist resolves every key to its default. Values are passed
-# through as written; each consumer validates its own. Always returns 0.
+# through as written; each consumer validates its own (load_config refuses a
+# redraw_on_change other than true or false before it calls this). Always
+# returns 0.
 # <kanban.cfg> is read through one load scope (ini_parser.sh) open for this
 # call alone, so a later read in the same shell sees an edit to the file.
 # ---------------------------------------------------------------------------
@@ -2872,6 +2878,49 @@ config_get() {
     fi
 
     read_ini "$_CONFIG_LOADER_CFG_PATH" "$section" "$key" "$default"
+}
+
+# ---------------------------------------------------------------------------
+# config_use_file <cfg>
+#
+# Points config_get, and the accessors that read through it
+# (config_llm_thinking_enabled, config_summary_model), at <cfg> without
+# loading it: nothing is validated, exported or narrated. For a child
+# process whose parent already ran load_config on the same file
+# (lib/summary_model_call.sh, started by project-summary.sh --llm), so the
+# file is checked and its warnings printed once per run, not once per call.
+# ---------------------------------------------------------------------------
+config_use_file() {
+    _CONFIG_LOADER_CFG_PATH="${1:-}"
+}
+
+# ---------------------------------------------------------------------------
+# config_summary_model
+#
+# Prints "<model>|<source>": the model project-summary.sh --llm runs each
+# one-line summary on, for the active provider, from the cfg the most recent
+# load_config (or config_use_file) named. [models.<provider>] summary when it
+# is set, else [models.<provider>] default, else an empty model with the
+# source "provider CLI default for summary" -- no model option is passed and
+# the CLI chooses. No environment variable overrides it.
+# ---------------------------------------------------------------------------
+config_summary_model() {
+    local _sm_provider _sm_section _sm_model=""
+    _sm_provider="$(_config_loader_active_provider)"
+    _sm_section="models.${_sm_provider}"
+    if [[ -n "$_CONFIG_LOADER_CFG_PATH" ]]; then
+        read_ini_into _sm_model "$_CONFIG_LOADER_CFG_PATH" "$_sm_section" summary ""
+        if [[ -n "$_sm_model" ]]; then
+            printf '%s|%s\n' "$_sm_model" "[${_sm_section}] summary"
+            return 0
+        fi
+        read_ini_into _sm_model "$_CONFIG_LOADER_CFG_PATH" "$_sm_section" default ""
+        if [[ -n "$_sm_model" ]]; then
+            printf '%s|%s\n' "$_sm_model" "[${_sm_section}] default"
+            return 0
+        fi
+    fi
+    printf '|%s\n' "provider CLI default for summary"
 }
 
 # ---------------------------------------------------------------------------

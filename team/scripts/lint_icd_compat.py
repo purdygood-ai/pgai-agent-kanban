@@ -7,10 +7,12 @@ superset of every ICD version listed in docs/api/baselines/SUPPORTED.
 
 Compatible-superset means all four rules hold for each supported baseline:
   a. Every baseline path+method exists in the current ICD.
-  b. No baseline response field has been removed (object properties compared
-     recursively where schemas are declared via $ref or inline).
-  c. No request field that was optional in the baseline became required, and
-     no new required request field was added on a baseline endpoint.
+  b. No baseline response field has been removed (object properties, and the
+     rows of arrays, compared recursively where schemas are declared via $ref
+     or inline).
+  c. No request field or parameter that was optional in the baseline became
+     required, and no new required request field or parameter was added on a
+     baseline endpoint.
   d. All baseline enum values are still present.
 
 An empty SUPPORTED manifest is a lint error (fail-loud) — support status must
@@ -280,7 +282,8 @@ def _check_response_fields(
 ) -> list[str]:
     """Assert no baseline response field has been removed.
 
-    Compares object properties recursively where schemas are declared.
+    Compares object properties, and the rows of arrays, recursively where
+    schemas are declared.
     Properties that appear in the baseline but not in the current schema
     are violations.
 
@@ -332,8 +335,14 @@ def _compare_properties(
     b_doc: dict[str, Any],
     c_doc: dict[str, Any],
     context: str,
+    seen: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Recursively compare object properties between baseline and current schema.
+
+    Goes into the properties of an object and into the ``items`` of an array
+    alike, so a field the rows of a list (or a list of lists) lost is reported.
+    A ``$ref`` already followed on the way down is not followed again, so a
+    schema that refers to itself ends the walk.
 
     Args:
         b_schema: Baseline schema object.
@@ -341,10 +350,31 @@ def _compare_properties(
         b_doc:    Full baseline document (for $ref resolution).
         c_doc:    Full current document (for $ref resolution).
         context:  Human-readable context string for error messages.
+        seen:     Baseline ``$ref`` targets already followed on this path.
 
     Returns:
         List of violation strings.
     """
+    b_ref = b_schema.get("$ref")
+    if b_ref:
+        if b_ref in seen:
+            return []
+        seen = seen | {b_ref}
+    b_schema = _unwrap_schema(b_schema, b_doc)
+    c_schema = _unwrap_schema(c_schema, c_doc)
+
+    b_items = b_schema.get("items")
+    if isinstance(b_items, dict):
+        c_items = c_schema.get("items")
+        return _compare_properties(
+            b_items,
+            c_items if isinstance(c_items, dict) else {},
+            b_doc,
+            c_doc,
+            context=f"the rows of {context}",
+            seen=seen,
+        )
+
     violations: list[str] = []
     b_props = _get_properties(b_schema)
     c_props = _get_properties(c_schema)
@@ -358,19 +388,17 @@ def _compare_properties(
             violations.append(f"  field '{field_name}' removed from {context}; {_POLICY_MSG}")
             continue
 
-        # Recurse into nested objects.
-        b_sub = _unwrap_schema(b_field_schema, b_doc)
-        c_sub = _unwrap_schema(c_props[field_name], c_doc)
-        if b_sub.get("type") == "object" or b_sub.get("properties"):
-            violations.extend(
-                _compare_properties(
-                    b_sub,
-                    c_sub,
-                    b_doc,
-                    c_doc,
-                    context=f"field '{field_name}' in {context}",
-                )
+        # Recurse into nested objects and lists.
+        violations.extend(
+            _compare_properties(
+                b_field_schema,
+                c_props[field_name],
+                b_doc,
+                c_doc,
+                context=f"field '{field_name}' in {context}",
+                seen=seen,
             )
+        )
     return violations
 
 
@@ -385,6 +413,7 @@ def _check_request_fields(
       - A field that was optional in the baseline must not be required in the current ICD.
       - A field not present at all in the baseline must not be required in the current ICD
         on a baseline endpoint.
+      - The same two rules hold for the operation's parameters.
 
     Args:
         baseline_doc:     Parsed baseline ICD.
@@ -436,7 +465,7 @@ def _check_request_fields(
                         f"(not present in baseline v{baseline_version}); {_POLICY_MSG}"
                     )
 
-            # Also check path parameters for new required ones.
+            # Parameters: a new required one, or one that was optional and became required.
             b_params = {
                 p["name"]: p for p in (baseline_op.get("parameters") or []) if isinstance(p, dict) and "name" in p
             }
@@ -444,11 +473,18 @@ def _check_request_fields(
                 p["name"]: p for p in (current_op.get("parameters") or []) if isinstance(p, dict) and "name" in p
             }
             for pname, cparam in c_params.items():
-                if pname not in b_params and cparam.get("required", False):
+                if not cparam.get("required", False):
+                    continue
+                if pname not in b_params:
                     violations.append(
                         f"  new required parameter '{pname}' added to "
                         f"{method.upper()} {path} "
                         f"(not present in baseline v{baseline_version}); {_POLICY_MSG}"
+                    )
+                elif not b_params[pname].get("required", False):
+                    violations.append(
+                        f"  parameter '{pname}' on {method.upper()} {path} was optional in "
+                        f"baseline v{baseline_version} but is now required; {_POLICY_MSG}"
                     )
 
     return violations

@@ -147,9 +147,10 @@
 #   already empty.
 #
 #   CLEANUP_ON_EXIT_PRE_HOOK (optional): when a caller sets this variable to
-#   the name of a function defined in its own scope, cleanup_on_exit calls
-#   that function (passing the exit code it will exit with as $1, 128+N on
-#   a named signal) before reaping jobs — a failure in the hook is swallowed
+#   the name of a function defined in its own scope, cleanup_on_exit clears
+#   it and calls that function once (passing the exit code it will exit with
+#   as $1, 128+N on a named signal; the EXIT trap a signal trap's `exit`
+#   re-enters does not call it again) before reaping jobs — a failure in the hook is swallowed
 #   (`|| true`) so it never masks the script's real exit code. This is how a script guarantees some obligation
 #   (e.g. flushing an accumulated findings file) runs on EVERY exit path —
 #   a normal fall-through, an early `exit N`, or a `set -e` abort — without
@@ -302,7 +303,11 @@ cleanup_on_exit() {
     "$usage_hook" "$exit_code" || true
   fi
   if [[ -n "${CLEANUP_ON_EXIT_PRE_HOOK:-}" ]]; then
-    "$CLEANUP_ON_EXIT_PRE_HOOK" "$exit_code" || true
+    local pre_hook="$CLEANUP_ON_EXIT_PRE_HOOK"
+    # Cleared first: the EXIT trap re-enters after a signal trap's `exit`,
+    # and the hook runs once per run.
+    CLEANUP_ON_EXIT_PRE_HOOK=""
+    "$pre_hook" "$exit_code" || true
   fi
   jobs -p 2>/dev/null | xargs -r kill 2>/dev/null || true
   wait 2>/dev/null || true

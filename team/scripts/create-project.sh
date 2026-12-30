@@ -77,11 +77,17 @@
 #
 # Typical operator workflow:
 #   1. create-project.sh --project <name> [--workflow-type ...] [--max-minor ...]
-#   2. $EDITOR projects/<name>/project.cfg   (set dev_tree_path, git_repo_url)
+#   2. $EDITOR projects/<name>/project.cfg   (set dev_tree_path, git_repo_url;
+#      a project without a remote leaves git_repo_url empty)
 #   3. $EDITOR projects/<name>/README.md     (fill in the project's runners, lints and contracts)
 #      What each field controls and what to write: <kanban root>/docs/OPERATIONS.md, "The project README"
-#   4. Drop requirements docs in projects/<name>/requirements/
-#   5. Chain runs immediately; adjust ceilings as needed:
+#   4. Create the chain's base branch <prefix>main once, one of:
+#      with a remote:    init-project-git-repo.sh --project <name>   (creates and pushes it)
+#      without a remote: set push_to_remote = false in project.cfg, then
+#                        git -C <dev tree> branch <prefix>main
+#      With --git-repo given the printed steps name only the first; without it, both.
+#   5. Drop requirements docs in projects/<name>/requirements/
+#   6. Chain runs immediately; adjust ceilings as needed:
 #      set-version-ceiling.sh --project <name> --minor N  # raise or lower per project
 #
 # This is idempotent in spirit: if the project directory already exists,

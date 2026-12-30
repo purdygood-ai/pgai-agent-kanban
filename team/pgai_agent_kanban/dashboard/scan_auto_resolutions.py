@@ -90,8 +90,8 @@ from pgai_agent_kanban.overwatch.resolution_matrix import (  # noqa: E402
 def _iter_project_names(kanban_root: pathlib.Path):
     """Yield project names registered under kanban_root/projects/.
 
-    Mirrors the discovery style in scan_human_approvals._iter_projects,
-    but ledger_path_for_project() always assumes the multi-project
+    Every folder under projects/, alphabetically, hidden ones skipped;
+    ledger_path_for_project() always assumes the multi-project
     "projects/<name>/auto-resolutions.md" layout (see ledger.py), so there
     is no single-project fallback here — a project with no `projects/`
     directory has no ledger to read.

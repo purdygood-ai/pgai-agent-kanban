@@ -155,12 +155,13 @@ _rs_project_raw="$(operator_args_project)"
 if [[ -z "${_rs_project_raw}" ]]; then
     # BLOCK-WORTHY (docs/blocking-site-census.md): with no project named there
     # is no bug ledger to resolve, and guessing one could stamp the wrong
-    # project's bugs.
-    _rs_example="$(printf '%q' "${KANBAN_ROOT}/scripts/restamp-fixed-in.sh") --project pgai-agent-kanban --version v1.4.0 BUG-0101"  # example invocation
+    # project's bugs. Stamping writes, so with several projects registered
+    # the remedy is --help rather than a stamp aimed at one of them.
     pgai_emit_error_contract \
         "fixed_in_restamp.project_required" \
-        "restamp-fixed-in.sh: no project named -- the bug ledger to stamp is always one project's." \
-        "${_rs_example}"
+        "restamp-fixed-in.sh: no project named -- the bug ledger to stamp is always one project's.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project writes "" "$(_pp_shell_quote "${KANBAN_ROOT}/scripts/restamp-fixed-in.sh")" \
+            --project '{project}' --version v1.4.0 BUG-0101)"  # example invocation
     # CENSUS-ANCHOR: restamp-fixed-in-project-required-01
     exit 2
 fi

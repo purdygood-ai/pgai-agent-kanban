@@ -26,8 +26,16 @@ Commands (``python3 -m pgai_agent_kanban.discovery.items <command> ...``):
       pgai_agent_kanban.lib.bundle_items) -- with a ``skipping <name>:
       carried ...`` stderr line, since the discovery pass converts it to
       ``needs-operator`` (pgai_agent_kanban.discovery.carried) rather than
-      bundling it again; and a ``running`` item a live bundle lists,
-      silently. The scan itself writes no item file. A name
+      bundling it again; a ``running`` item a live bundle lists,
+      silently; and an ``open`` item an ``open`` requirement above the
+      last release lists as a ride-along, with a ``skipping <name>: listed
+      as a ride-along ...`` stderr line, since that requirement's plan
+      tickets it (pgai_agent_kanban.lib.bundle_items.ride_along_holders);
+      it is offered again once no such requirement lists it. The status is the first word of ``## Status`` as
+      lib.terminal_states.canonical_state reads it (``wont-do, see x``
+      is closed). A file that cannot be read is left out with a
+      ``skipping <name>: cannot be read (<reason>)`` stderr line; a DIR
+      that cannot be listed still raises. The scan itself writes no item file. A name
       that does not match is reported on stderr as
       ``ERROR: rejecting <name>: <reason>`` and, when REJECTED_FILE is
       given, appended there as ``<name>\\t<reason>``. The backlog cache is
@@ -50,7 +58,7 @@ Commands (``python3 -m pgai_agent_kanban.discovery.items <command> ...``):
       overwritten.
   suggest-name NAME ID_PREFIX DIR
       Print a name the ledger gate accepts for the rejected NAME:
-      ``<PREFIX>-NNNN-<slug>.md``, keeping NAME's own four-digit number or
+      ``<PREFIX>-NNNN-<slug>.md``, keeping NAME's own ledger number or
       else taking DIR's next free one
       (pgai_agent_kanban.lib.ledger_filename_contract.suggest_valid_name).
   locate-quarantined PROJECT_ROOT REJECTED_DIR NAME
@@ -133,10 +141,12 @@ from pgai_agent_kanban.lib.bug_filing import load_bug_scanner  # noqa: E402
 from pgai_agent_kanban.lib.ledger_filename_contract import (  # noqa: E402
     build_remedy as _ledger_build_remedy,
     ledger_filename_re as _ledger_filename_re,
+    ledger_sort_key as _ledger_sort_key,
     suggest_valid_name as _ledger_suggest_valid_name,
 )
 from pgai_agent_kanban.lib.terminal_states import (  # noqa: E402
     NEEDS_OPERATOR_STATE,
+    RUNNING_STATE,
     TERMINAL_STATES,
     canonical_state,
 )
@@ -159,7 +169,7 @@ __all__ = [
 # accepted in addition to PRIORITY- names when the prefix is "PRIORITY-".
 _PATH_C_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-bugfix-\S+\.md$", re.IGNORECASE)
 
-# BUG- and PRIORITY- are siblings: both use the exact-4-digit,
+# BUG- and PRIORITY- are siblings: both use the number-field,
 # date-optional-AFTER-the-number form from ledger_filename_contract. Any
 # other prefix falls back to the historical loose pattern.
 _LEDGER_PREFIXES = {"BUG-", "PRIORITY-"}
@@ -184,6 +194,7 @@ def scan_unhandled_items(
     listings = bundle_items.bundle_listings(requirements_dir)
     carried = bundle_items.carried_names_from(listings)
     listed = frozenset(listings)
+    holders = bundle_items.ride_along_holders(requirements_dir)
 
     if id_prefix.upper() in _LEDGER_PREFIXES:
         canonical_re = _ledger_filename_re(id_prefix)
@@ -196,12 +207,11 @@ def scan_unhandled_items(
     rejected_fh = open(rejected_file, "w", encoding="utf-8") if rejected_file else None
     results: list[str] = []
     try:
-        for entry in sorted(dir_path.iterdir()):
+        # Offered in ledger-number order (e.g. BUG-9999 before BUG-10000).
+        for entry in sorted(dir_path.iterdir(), key=lambda p: _ledger_sort_key(p.name)):
             if not entry.is_file() or not entry.name.endswith(".md"):
                 continue
             if entry.name == "README.md":
-                continue
-            if "templates" in entry.parts or "rejected" in entry.parts:
                 continue
 
             is_path_c = path_c_re_active is not None and path_c_re_active.match(entry.name)
@@ -229,21 +239,29 @@ def scan_unhandled_items(
             # it again), or no bundle lists it at all, which means its
             # bundle left requirements/ while it was unfinished (orphaned:
             # offered again).
-            text = entry.read_text(encoding="utf-8", errors="replace")
-            status_tokens = section_value(text, "Status").split()
+            # The state is the first word as canonical_state reads it, so
+            # "wont-do, superseded" is closed and "running, again" in flight.
+            # A file that cannot be read is named and passed over.
+            try:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                print(f"skipping {entry.name}: cannot be read ({exc.strerror or exc})", file=err)
+                continue
+            status_tokens = section_value(text, "Status", closed_fences=True).split()
             if status_tokens:
-                status = status_tokens[0].lower()
-                if canonical_state(status) in TERMINAL_STATES:
-                    print(f"skipping {entry.name}: terminal state '{status}'", file=err)
+                word = status_tokens[0].lower()
+                status = canonical_state(word)
+                if status in TERMINAL_STATES:
+                    print(f"skipping {entry.name}: terminal state '{word}'", file=err)
                     continue
-                if canonical_state(status) == NEEDS_OPERATOR_STATE:
+                if status == NEEDS_OPERATOR_STATE:
                     print(
-                        f"skipping {entry.name}: '{status}' (waiting on an operator-inbox answer,"
+                        f"skipping {entry.name}: '{word}' (waiting on an operator-inbox answer,"
                         " which sets it back to open)",
                         file=err,
                     )
                     continue
-                if status == "running":
+                if status == RUNNING_STATE:
                     if bundle_items.is_carried(status, entry.name, carried):
                         print(
                             f"skipping {entry.name}: carried -- every bundle listing it closed with"
@@ -261,6 +279,15 @@ def scan_unhandled_items(
                         )
                     else:
                         continue
+            # An open requirement that lists the item as a ride-along will
+            # ticket it in its own plan; bundling it too would ticket it twice.
+            if entry.name in holders:
+                print(
+                    f"skipping {entry.name}: listed as a ride-along by the open requirement"
+                    f" {holders[entry.name]}, whose plan tickets it",
+                    file=err,
+                )
+                continue
             results.append(str(entry.resolve()))
     finally:
         if rejected_fh is not None:
@@ -358,7 +385,7 @@ def _carries_known_issue(line: str) -> bool:
         text = pathlib.Path(line.split("\t", 1)[0]).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return bool(read_section(text, "Known Issue Carry Forward"))
+    return bool(read_section(text, "Known Issue Carry Forward", closed_fences=True))
 
 
 def order_bundle_items(files_raw: str) -> list[str]:

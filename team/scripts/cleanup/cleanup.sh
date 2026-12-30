@@ -51,8 +51,19 @@
 #      (purge_log_archives, lib/purge-helpers.sh)
 #   5. Archive briefs older than N days from PGAI_BRIEFS_DIR
 #   6. Temp purge of PGAI_AGENT_KANBAN_TEMP_DIR (framework temp space), per
-#      project and by age (lib/temp_purge.sh, temp_purge_sweep): each
-#      registered project's subtree (PP_TEMP_DIR, default
+#      project and by age (lib/temp_purge.sh, temp_purge_sweep). First it
+#      ends the private tmux servers killed test runs left running: a
+#      server on a pgai-test-<pid>-<hex> socket whose <pid> is no live
+#      process, in the user's tmux directory ($TMUX_TMPDIR/tmux-<uid>, /tmp
+#      when unset) or a per-test tmux directory (tmx-*/tmux-<uid> under
+#      /tmp/pgai_kanban_tmp, or PGAI_TEST_TMUX_ROOT), is ended and its
+#      socket removed once older than the age rule (default 1 day). A
+#      server's age is the age of its socket file's modification time,
+#      which tmux sets when the server starts. A younger one, one whose
+#      <pid> is live and any server under another name are kept; each
+#      server ended (or, with --dry-run, that would be) is named in the
+#      log; this runs whatever lock is held, and its failure never changes
+#      the exit status. Then each registered project's subtree (PP_TEMP_DIR, default
 #      <temp root>/projects/<name>) is swept unless that project's chain
 #      lock (locks/repo-wake-<id>.lock) is held, which skips that subtree
 #      alone; the install-wide entries are swept only when no lock under
@@ -144,7 +155,8 @@
 #                     project registered in projects.cfg
 #   --dry-run         Preview actions without making any changes
 #   --trivial-only    Run only the trivial-log purge (Step 0) and exit
-#   --temp-only       Run only the framework temp-dir purge (Step 6) and exit
+#   --temp-only       Run only the framework temp-dir purge (Step 6, leftover
+#                     test tmux servers included) and exit
 #   --kanban-root DIR Kanban root to act on (--kanban-root=DIR too), anywhere
 #                     on the command line; it wins over the root variables.
 #                     lib/env_bootstrap.sh resolves it; the parser below only
@@ -304,7 +316,8 @@ Options:
                     project registered in projects.cfg -- see below
   --dry-run         Preview actions without making any changes
   --trivial-only    Run only the trivial-log purge (Step 0) and exit
-  --temp-only       Run only the framework temp-dir purge (Step 6) and exit
+  --temp-only       Run only the framework temp-dir purge (Step 6, leftover
+                    test tmux servers included) and exit
   --kanban-root DIR Kanban root to act on, anywhere on the command line
                     (default: \$PGAI_AGENT_KANBAN_ROOT_PATH, else this
                     install's shell-env)
@@ -335,7 +348,15 @@ What a full run does (per project):
           the kanban-wide logs/cleanup-*.log and logs/purge-*.log older than
           the log retention (default 30 days)
   Step 5  move briefs older than the log retention into the briefs archive
-  Step 6  temp purge, per project and by age: each registered project's
+  Step 6  temp purge, per project and by age. First it ends each private
+          tmux server a killed test run left running -- one on a
+          pgai-test-<pid>-<hex> socket whose <pid> is no live process --
+          once older than the age rule (default 1 day), and removes its
+          socket; a server's age is the age of its socket file's
+          modification time, which tmux sets when the server starts. A
+          younger one, one whose <pid> is live and any server under another
+          name are kept; each server ended (with --dry-run: that would be)
+          is named in the output. Then each registered project's
           temp subtree is swept unless that project's chain lock is held
           (that subtree alone is skipped); the install-wide entries are
           swept only when no lock under locks/ is held. A listed temp name
@@ -1322,7 +1343,8 @@ log "briefs archived: $BRIEFS_ARCHIVED"
 # ---------------------------------------------------------------------------
 # Step 6: temp purge, per project and by age
 # ---------------------------------------------------------------------------
-# The sweep --temp-only runs (run_temp_sweep above): each registered
+# The sweep --temp-only runs (run_temp_sweep above): the leftover test tmux
+# servers older than the age rule, then each registered
 # project's subtree unless its chain lock is held, then the install-wide
 # entries unless a lock under locks/ is held, each planned by
 # pgai_agent_kanban.cleanup.temp_plan and carried out by temp_purge_remove.

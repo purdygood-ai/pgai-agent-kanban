@@ -232,6 +232,7 @@ PROJECT_NAME={_PROJECT}
 REPO_ROOT={self.repo}
 MAIN_BRANCH={_MAIN}
 RC_BRANCH={_RC_BRANCH}
+RC_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$RC_BRANCH" || true)"
 ACTIVE_RC={_VERSION}
 RELEASE_STATE={self.release_state}
 PROJECT_HOOKS_DIR={self.root / 'hooks'}

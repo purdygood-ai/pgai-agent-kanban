@@ -12,7 +12,9 @@
 # file names a dev_tree_path. An inherited PGAI_DEV_TREE_PATH is never
 # consulted. The resolver answers "push" for an absent push_to_remote key;
 # push-watchdog.sh and check-orphan-rc-branches.sh act on that answer, while
-# check-push-lag.sh pushes only on an explicit push_to_remote = true.
+# check-push-lag.sh pushes only on an explicit push_to_remote = true. A
+# push_to_remote that is neither true nor false is refused and answers
+# "no-push".
 #
 # Source this file to get pp_push_decision:
 #   source "$(dirname "${BASH_SOURCE[0]}")/push_decision.sh"
@@ -26,9 +28,17 @@
 #                          dev-tree-path | resolver
 #     PP_PUSH_STATUS_LINE  "" when resolved, else the one line to log:
 #                          "skipped-unresolved-project: project '<name>': ..."
+#     PP_PUSH_REFUSAL      "" unless push_to_remote was refused, then the
+#                          refusal's message (naming the key, the value and
+#                          the file), for a caller that reports it again
 #   A site pushes only when PP_PUSH_DECISION is "push". "no-push" is the
-#   push_to_remote = false posture (staged by design). "unresolved" means
-#   push nothing, contact no remote, and log PP_PUSH_STATUS_LINE.
+#   push_to_remote = false posture (staged by design), and also the answer
+#   for a push_to_remote that is neither true nor false ('True', 'on', 'yes'),
+#   whose refusal (push_decision.push_to_remote.not_a_boolean, naming the
+#   value and the file, with a runnable remedy that writes
+#   push_to_remote = false) is printed on stderr and kept in PP_PUSH_REFUSAL.
+#   "unresolved" means push nothing, contact no remote, and log
+#   PP_PUSH_STATUS_LINE.
 #
 #   Fails closed: when KANBAN_ROOT is unset or the resolver cannot run or
 #   answers with something unrecognised, the decision is "unresolved" with
@@ -36,12 +46,17 @@
 #
 # pp_push_lag_setting <cfg_file>
 #   Prints the config's [project] push_to_remote as check-push-lag.sh acts on
-#   it: lower-cased, double quotes and whitespace removed, or "unset" when
-#   the file or key is absent, the value is blank, or the config reader
-#   (_pp_read_cfg_key, project_paths.sh) is not loaded. The push-lag check
-#   pushes a lagging main or tag only when this prints "true"; the release
-#   reads the same answer before it says whether a push the remote refused
-#   is retried (cm_release_push_lag_retry, cm/release_resolve.sh).
+#   it: as written, with double quotes and whitespace removed (letter case
+#   kept), or "unset" when the file or key is absent, the value is blank, or
+#   the config reader (_pp_read_cfg_key, project_paths.sh) is not loaded. A
+#   value that is present and neither true nor false ('True', 'on', 'yes')
+#   is also refused dual-channel on stderr, naming the value and the file;
+#   its remedy writes push_to_remote = false, the answer the check acted on,
+#   and its message names push_to_remote = true as the value that pushes.
+#   Always returns 0. The push-lag check pushes a lagging main or tag only
+#   when this prints "true"; the release reads the same answer before it
+#   says whether a push the remote refused is retried
+#   (cm_release_push_lag_retry, cm/release_resolve.sh).
 
 # The path helpers (path_builtins.sh), from this file's own directory --
 # BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
@@ -55,6 +70,10 @@ path_dirname_into _PP_PUSH_DECISION_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     source "${_PP_PUSH_DECISION_LIB_DIR}/pp_run_ops.sh"
 fi
+# shellcheck source=error_contract.sh
+if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+    source "${_PP_PUSH_DECISION_LIB_DIR}/error_contract.sh"
+fi
 unset _PP_PUSH_DECISION_LIB_DIR
 
 pp_push_decision() {
@@ -64,6 +83,7 @@ pp_push_decision() {
     PP_PUSH_DEV_TREE=""
     PP_PUSH_CFG_FILE=""
     PP_PUSH_MISSING="resolver"
+    PP_PUSH_REFUSAL=""
     PP_PUSH_STATUS_LINE="skipped-unresolved-project: project '${_ppd_project}': missing resolver: the push-decision resolver did not answer; nothing pushed and no remote contacted"
 
     if [[ -z "${KANBAN_ROOT:-}" ]]; then
@@ -80,6 +100,7 @@ pp_push_decision() {
     fi
 
     local _ppd_decision="" _ppd_dev_tree="" _ppd_cfg="" _ppd_missing="" _ppd_line=""
+    local _ppd_error="" _ppd_message="" _ppd_remedy=""
     local _ppd_row _ppd_key _ppd_val
     while IFS= read -r _ppd_row; do
         # Split on the first '=' only; a value may itself contain '='.
@@ -91,11 +112,21 @@ pp_push_decision() {
             cfg_file)    _ppd_cfg="${_ppd_val}" ;;
             missing)     _ppd_missing="${_ppd_val}" ;;
             status_line) _ppd_line="${_ppd_val}" ;;
+            error)       _ppd_error="${_ppd_val}" ;;
+            message)     _ppd_message="${_ppd_val}" ;;
+            remedy)      _ppd_remedy="${_ppd_val}" ;;
         esac
     done <<< "${_ppd_out}"
 
     case "${_ppd_decision}" in
         push|no-push)
+            # The resolver's own stderr is not shown, so a push_to_remote
+            # it refused is printed again here, from its answer.
+            if [[ -n "${_ppd_error}" ]]; then
+                pgai_emit_error_contract "${_ppd_error}" "${_ppd_message}" "${_ppd_remedy}" || true
+                _ppd_decision="no-push"
+                PP_PUSH_REFUSAL="${_ppd_message}"
+            fi
             PP_PUSH_DECISION="${_ppd_decision}"
             PP_PUSH_DEV_TREE="${_ppd_dev_tree}"
             PP_PUSH_CFG_FILE="${_ppd_cfg}"
@@ -120,6 +151,22 @@ pp_push_lag_setting() {
         _ppls_raw="$(_pp_read_cfg_key "${_ppls_cfg}" project push_to_remote "")"
     fi
     _ppls_raw="${_ppls_raw//\"/}"
-    _ppls_raw="$(tr '[:upper:]' '[:lower:]' <<< "${_ppls_raw}" | tr -d '[:space:]')"
+    _ppls_raw="${_ppls_raw//[[:space:]]/}"
+    case "${_ppls_raw}" in
+        ''|true|false) ;;
+        *)
+            # CONVERT (docs/blocking-site-census.md): a value that is neither
+            # true nor false makes the push-lag check push nothing; the pass
+            # goes on and the refusal names the value so the operator can
+            # set the key to the spelling it means. The remedy writes the
+            # answer the check acted on, never the wider one that pushes.
+            # CENSUS-ANCHOR: push-decision-lag-setting-01
+            pgai_emit_error_contract \
+                "push_decision.push_to_remote.not_a_boolean" \
+                "pp_push_lag_setting: [project] push_to_remote in ${_ppls_cfg} is '${_ppls_raw}', which is not an accepted value; it must be true or false ('True', 'on' and 'yes' are not accepted spellings), so the push-lag check pushes nothing for this project. To push, write push_to_remote = true instead." \
+                "sed -i 's/^[[:space:]]*push_to_remote[[:space:]]*=.*/push_to_remote = false/' \"${_ppls_cfg}\"" \
+                || true
+            ;;
+    esac
     printf '%s\n' "${_ppls_raw:-unset}"
 }

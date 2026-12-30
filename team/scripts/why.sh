@@ -97,9 +97,11 @@
 #                           ceiling holds with the ceiling, its value, the
 #                           refused version and the fix).
 #   3   RUNNING (stalled)   the active task has been WORKING past
-#                           STALL_THRESHOLD_MINUTES (ops/verdict.py) --
-#                           the one case where the verdict WORD stays
-#                           RUNNING but the exit code is not the healthy 0.
+#                           STALL_THRESHOLD_MINUTES (ops/verdict.py), or
+#                           reads WORKING while its agent process has
+#                           exited -- the one case where the verdict WORD
+#                           stays RUNNING but the exit code is not the
+#                           healthy 0.
 #   4   BLOCKED             no task is WORKING; a task is BLOCKED. The
 #                           remedy is the task-status.sh command that
 #                           returns it to BACKLOG with --needs-human no.
@@ -107,8 +109,15 @@
 #                           HALT at the kanban root, is present; or the
 #                           operator stop file ([wake] stop_file, default
 #                           <kanban root>/STOP) is; or the active provider
-#                           is paused at its usage limit. The line names
-#                           each stop and its remedy.
+#                           is paused at its usage limit; or the project
+#                           is held for a missing dev tree (its workflow
+#                           needs a repository and project.cfg sets no
+#                           usable [project] dev_tree_path); or the temp
+#                           root a wake would use is unusable, or every
+#                           wake refuses to start on a kanban.cfg setting
+#                           or the secrets file, either of which holds
+#                           every project. The line names each stop and
+#                           its remedy.
 #   6   STUCK-LOCK          no task is WORKING or BLOCKED, but work is
 #                           queued (BACKLOG/WAITING) and this project's own
 #                           lock is stale (past the reaper's own age
@@ -305,8 +314,8 @@ if argparse_has details; then
     # named there is nothing for it to resolve against.
     pgai_emit_error_contract \
         "why.details_requires_project" \
-        "why.sh: --details has no project named -- the deferral posture is always per-project." \
-        "Set \$PGAI_PROJECT_NAME to a project registered in projects.cfg, or pass --project directly, e.g. $(printf '%q' "${KANBAN_ROOT}/scripts/why.sh") --project pgai-agent-kanban --details."
+        "why.sh: --details has no project named -- the deferral posture is always per-project. Pass --project or set \$PGAI_PROJECT_NAME.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project reads "" "$(_pp_shell_quote "${KANBAN_ROOT}/scripts/why.sh")" --project '{project}' --details)"
     # CENSUS-ANCHOR: why-details-requires-project-01
     exit 1
 fi

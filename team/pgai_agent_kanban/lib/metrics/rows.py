@@ -11,7 +11,11 @@ with. One source, two formats.
 
 Row field reference (shared shape for both endpoints):
     version         str   — RC version string, e.g. "v1.5.0"
-    tasks           int   — tasks_total from history.csv (omitted when absent or zero)
+    tasks           int   — metrics rows: tasks_total from history.csv, a 0 included
+                            (omitted only when absent; an empty cell reads as absent);
+                            cost rows: the number of entries in the RC usage file's
+                            ``tasks`` list, an uncaptured task included (omitted when the list
+                            is empty or absent)
     wall_seconds    float — wall_time_minutes * 60 (omitted when field is empty in CSV)
     blocked_seconds float — blocked_minutes * 60, metrics_rows_for_project only: the
                             costs endpoint does not read history.csv so this field never
@@ -272,10 +276,11 @@ def _row_from_rc_data(data: dict[str, Any]) -> dict[str, Any] | None:
 
     totals = data.get("totals") or {}
 
-    tasks_raw = totals.get("tasks") or data.get("tasks_count")
-    tasks = _parse_int(tasks_raw)
-    if tasks is not None and tasks > 0:
-        row["tasks"] = tasks
+    # The aggregator lists every task it counted, uncaptured ones included,
+    # in the top-level "tasks" array; an empty list leaves the field out.
+    task_entries = data.get("tasks")
+    if isinstance(task_entries, list) and task_entries:
+        row["tasks"] = len(task_entries)
 
     tokens_in = _parse_int(totals.get("input_tokens"))
     if tokens_in is not None:

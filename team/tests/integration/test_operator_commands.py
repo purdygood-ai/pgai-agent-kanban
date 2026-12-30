@@ -12,6 +12,8 @@ Commands covered:
   halt        — create per-project HALT file; idempotent; blocks discovery
   halt-global — create kanban-root HALT file; blocks all projects
   unhalt-global — remove kanban-root HALT file; resumes all projects
+  halt-global / unhalt-global on a python3 older than 3.12 — the guard's refusal is
+                the only error; a real sentinel failure keeps its own error key
   intake      — deposit a staged file into the correct intake directory; routes by prefix
 
 Each test asserts both:
@@ -1443,6 +1445,130 @@ class TestHaltGlobalCommand:
 
 
 # ---------------------------------------------------------------------------
+# Tests: halt-global.sh and unhalt-global.sh print one error contract
+# ---------------------------------------------------------------------------
+
+
+def _old_python3_bin(folder: pathlib.Path, log: pathlib.Path) -> pathlib.Path:
+    """A folder whose python3 answers --version with 3.9.18, logs every call to *log*, and runs nothing else."""
+    folder.mkdir(parents=True, exist_ok=True)
+    stub = folder / "python3"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        'if [[ "${1:-}" == "--version" ]]; then echo "Python 3.9.18"; exit 0; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return folder
+
+
+def _error_lines(result: subprocess.CompletedProcess) -> list[str]:
+    """The error-contract ``error:`` lines in a run's combined output."""
+    return [line for line in (result.stdout + result.stderr).splitlines() if line.startswith("error:")]
+
+
+_GLOBAL_HALT_VERBS = [
+    pytest.param(_HALT_GLOBAL_SCRIPT, False, "halt_global.sentinel_create_failed", id="halt-global"),
+    pytest.param(_UNHALT_GLOBAL_SCRIPT, True, "unhalt_global.sentinel_remove_failed", id="unhalt-global"),
+]
+
+
+class TestHaltUnhaltGlobalErrorContract:
+    """On a python3 older than 3.12 the guard's refusal is the only error either
+    verb prints; a real sentinel write or removal failure keeps its own key."""
+
+    @pytest.mark.parametrize("script, halt_present, sentinel_key", _GLOBAL_HALT_VERBS)
+    def test_older_python3_prints_the_guard_refusal_as_the_only_error(
+        self,
+        two_project_root: pathlib.Path,
+        tmp_path: pathlib.Path,
+        script: pathlib.Path,
+        halt_present: bool,
+        sentinel_key: str,
+    ) -> None:
+        root = two_project_root
+        if halt_present:
+            (root / "HALT").write_text("", encoding="utf-8")
+        log = tmp_path / "python39.log"
+        old_bin = _old_python3_bin(tmp_path / "old-bin", log)
+
+        result = _run_operator(
+            script, [], root, extra_env={"PATH": f"{old_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+        )
+
+        output = f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert result.returncode != 0, output
+        assert _error_lines(result) == ["error:   python_version_guard.too_old"], output
+        assert sentinel_key not in result.stdout + result.stderr, output
+        assert (root / "HALT").exists() is halt_present, f"the global HALT changed under an old python3\n{output}"
+        assert set(log.read_text(encoding="utf-8").splitlines()) == {"--version"}, output
+
+    @pytest.mark.parametrize("script, halt_present, sentinel_key", _GLOBAL_HALT_VERBS)
+    def test_sentinel_failure_on_a_supported_python3_keeps_its_own_error(
+        self,
+        two_project_root: pathlib.Path,
+        script: pathlib.Path,
+        halt_present: bool,
+        sentinel_key: str,
+    ) -> None:
+        root = two_project_root
+        if halt_present:
+            (root / "HALT").write_text("", encoding="utf-8")
+        # A read-only root: HALT can be neither created nor removed in it.
+        root.chmod(0o555)
+        try:
+            result = _run_operator(script, [], root)
+        finally:
+            root.chmod(0o755)
+
+        output = f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert result.returncode == 1, output
+        assert _error_lines(result) == [f"error:   {sentinel_key}"], output
+        assert (root / "HALT").exists() is halt_present, output
+
+
+_RC_VERBS = [
+    pytest.param(_SCRIPTS_DIR / "unwind-rc.sh", ["--project", "project-a", "--key", "v1.2.3"], id="unwind-rc"),
+    pytest.param(_SCRIPTS_DIR / "ship-rc.sh", ["--project", "project-a", "--key", "v1.2.3"], id="ship-rc"),
+    pytest.param(
+        _SCRIPTS_DIR / "cm" / "cancel-rc.sh", ["--project", "project-a", "--key", "v1.2.3", "--yes"], id="cancel-rc"
+    ),
+]
+
+
+class TestRcVerbsOlderPython3ErrorContract:
+    """On a python3 older than 3.12 the RC verbs print the guard's refusal once,
+    before the global dev-tree lookup or their own Python step can repeat it."""
+
+    @pytest.mark.parametrize("script, args", _RC_VERBS)
+    def test_older_python3_prints_the_guard_refusal_once_as_the_only_error(
+        self,
+        two_project_root: pathlib.Path,
+        tmp_path: pathlib.Path,
+        script: pathlib.Path,
+        args: list[str],
+    ) -> None:
+        root = two_project_root
+        release_state = root / "projects" / "project-a" / "release-state.md"
+        before = release_state.read_text(encoding="utf-8") if release_state.exists() else None
+        log = tmp_path / "python39.log"
+        old_bin = _old_python3_bin(tmp_path / "old-bin", log)
+
+        result = _run_operator(
+            script, args, root, extra_env={"PATH": f"{old_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+        )
+
+        output = f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert result.returncode != 0, output
+        assert _error_lines(result) == ["error:   python_version_guard.too_old"], output
+        after = release_state.read_text(encoding="utf-8") if release_state.exists() else None
+        assert after == before, f"release-state.md changed under an old python3\n{output}"
+        assert set(log.read_text(encoding="utf-8").splitlines()) == {"--version"}, output
+
+
+# ---------------------------------------------------------------------------
 # Tests: intake command
 # ---------------------------------------------------------------------------
 
@@ -2088,7 +2214,9 @@ def _active_manifest_verbs() -> list[tuple[str, str]]:
     return [(v.name, v.script) for v in load_manifest().values() if v.status == "active" and v.script]
 
 
-def _run_unrooted(script: str, argv: list[str], tmp_path: pathlib.Path) -> subprocess.CompletedProcess:
+def _run_unrooted(
+    script: str, argv: list[str], tmp_path: pathlib.Path, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     """Run a dev-tree verb with no root variable exported and no shell-env beside it."""
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
@@ -2098,6 +2226,7 @@ def _run_unrooted(script: str, argv: list[str], tmp_path: pathlib.Path) -> subpr
         "HOME": str(home),
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "PGAI_AGENT_KANBAN_TEMP_DIR": str(temp_root),
+        **(extra_env or {}),
     }
     return subprocess.run(
         ["bash", str(_TEAM_DIR / script), *argv],
@@ -2147,3 +2276,50 @@ class TestKanbanRootOptionOnEveryVerb:
         result = _run_unrooted(script, ["--help"], tmp_path)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "--kanban-root" in result.stdout + result.stderr, f"{script} --help does not list --kanban-root"
+
+
+def _free_port() -> int:
+    """A TCP port nothing listens on, so api-server.sh status probes an idle port."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+# Scripts outside the verb manifest that take --kanban-root through the shared
+# start-up, with arguments that stop at the script's own checks against the
+# scratch root before anything outside it changes.
+_ROOT_FLAG_OTHER_SCRIPTS: dict[str, list[str]] = {
+    "scripts/cm/release.sh": ["--project", "project-a", "--decide-only"],
+    "scripts/cm/open-rc.sh": ["--project", "project-a", "not-a-version"],
+    "scripts/api-server.sh": ["status"],
+}
+
+
+class TestKanbanRootOptionOnReleaseAndServerScripts:
+    """release.sh, open-rc.sh and api-server.sh take --kanban-root first or last, and list it in --help."""
+
+    @pytest.mark.parametrize("form", ["separate-first", "separate-last", "joined-first", "joined-last"])
+    @pytest.mark.parametrize("script", sorted(_ROOT_FLAG_OTHER_SCRIPTS))
+    def test_script_accepts_the_root_option_first_or_last(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, script: str, form: str
+    ) -> None:
+        args = _ROOT_FLAG_OTHER_SCRIPTS[script]
+        option = ["--kanban-root", str(two_project_root)] if form.startswith("separate") else [
+            f"--kanban-root={two_project_root}"
+        ]
+        argv = [*option, *args] if form.endswith("first") else [*args, *option]
+        result = _run_unrooted(script, argv, tmp_path, {"PGAI_API_PORT": str(_free_port())})
+        output = result.stdout + result.stderr
+        assert _ROOT_FLAG_REFUSED_RE.search(output) is None, f"{script} {' '.join(argv)} refused the root option:\n{output}"
+        assert "kanban_root.needs_directory" not in output, output
+        if script == "scripts/api-server.sh":
+            assert result.returncode == 1 and result.stdout.strip() == "not running", output
+
+    @pytest.mark.parametrize("script", sorted(_ROOT_FLAG_OTHER_SCRIPTS))
+    def test_script_help_lists_the_root_option(self, tmp_path: pathlib.Path, script: str) -> None:
+        result = _run_unrooted(script, ["--help"], tmp_path)
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, output
+        assert "--kanban-root DIR" in output, f"{script} --help does not list --kanban-root DIR"

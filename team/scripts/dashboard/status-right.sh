@@ -21,7 +21,7 @@
 # name, never a generic placeholder). A draining row's event token is
 # rendered through dashboard_halt_describe_event (lib/halt_scope.sh) — the
 # one shared "until vX.Y.Z" describer for a version-pinned token.
-#   Global:      $KANBAN_ROOT/HALT and $KANBAN_ROOT/HALT-AFTER
+#   Global:      $KANBAN_ROOT/HALT (a root HALT-AFTER is ignored)
 #   Per-project: $KANBAN_ROOT/projects/<name>/HALT and HALT-AFTER (every
 #                registered project, not just one)
 #   A scope whose probe failed renders its own "HALT <scope>: unknown"
@@ -35,13 +35,13 @@
 #   Rich mode (color-capable terminal):
 #     Normal:   📝 <ver>  🟢 PM:auto  HALT:off  📅 <day> <time>
 #     Halted:   📝 <ver>  🟢 PM:auto  <red>🛑 HALT GLOBAL<reset>  📅 <day> <time>
-#     Draining: 📝 <ver>  🟢 PM:auto  <yellow>⚠️ HALT-AFTER GLOBAL until vX.Y.Z<reset>  📅 <day> <time>
+#     Draining: 📝 <ver>  🟢 PM:auto  <yellow>⚠️ HALT-AFTER <proj> until vX.Y.Z<reset>  📅 <day> <time>
 #     Pending:  📝 <ver>  🟢 PM:auto  HALT:off  <yellow>✋ APPROVAL(n)<reset>  📅 <day> <time>
 #     Simultaneous: 📝 <ver>  🟢 PM:auto  <red>🛑 HALT GLOBAL<reset>  <yellow>⚠️ HALT-AFTER <proj> until vX.Y.Z<reset>  ✋ DEFER GLOBAL <=low (n waiting)  📅 <day> <time>
 #   NO_COLOR / TERM=dumb (byte-identical to pre-glyph baseline):
 #     Normal:   <ver>  PM:auto  HALT:off  <day> <time>
 #     Halted:   <ver>  PM:auto  [HALT GLOBAL]  <day> <time>
-#     Draining: <ver>  PM:auto  [HALT-AFTER:GLOBAL until vX.Y.Z]  <day> <time>
+#     Draining: <ver>  PM:auto  [HALT-AFTER:<proj> until vX.Y.Z]  <day> <time>
 #     Pending:  <ver>  PM:auto  HALT:off  [APPROVAL(n)]  <day> <time>
 #   Every HALT/HALT-AFTER/APPROVAL/DEFER segment is independently optional
 #   and may appear in ANY combination simultaneously. Segment order (fixed):

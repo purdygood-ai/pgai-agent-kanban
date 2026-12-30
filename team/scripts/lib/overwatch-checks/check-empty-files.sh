@@ -211,14 +211,17 @@ _cef_do_prune() {
 
 # ---------------------------------------------------------------------------
 # _cef_file_bug <project_name> <bugs_dir> <orphan_list>
-# File a brief bug report listing the orphaned files, deposited through
-# intake (overwatch_deposit_bug): intake claims its number, and a report
-# under the same day's slug while that day's bug is still live is refused
-# as the same defect and filed no second time.
+# File one bug report naming every file this sweep set aside, deposited
+# through intake (overwatch_deposit_bug), which claims its number. The slug
+# carries the sweep's UTC date and time and ends in a word
+# (auto-empty-files-YYYYMMDD-HHMMSS-sweep), so a bug an earlier sweep filed
+# and that is still open never stands in for this sweep's files: a renamed
+# file is never found again, so the files are always new ones.
 # <orphan_list> is a newline-separated list of original file paths.
-# Returns 0 when a bug names the files (filed now, or already filed) or the
-# list is empty; 1 when nothing was filed (bugs/ missing, intake refused or
-# failed), so the caller undoes the renames.
+# Returns 0 when the bug was filed or the list is empty; 1 when no bug names
+# the files (bugs/ missing, intake refused or failed, or intake answered
+# "already filed" for a bug that does not list them), so the caller undoes
+# the renames and the next sweep finds the files again.
 # ---------------------------------------------------------------------------
 _cef_file_bug() {
     local project_name="$1"
@@ -231,7 +234,8 @@ _cef_file_bug() {
         return 1
     fi
 
-    local slug="auto-empty-files-$(date +%Y%m%d)"
+    local slug
+    slug="auto-empty-files-$(date -u +%Y%m%d-%H%M%S)-sweep"
 
     # Build the file list for the report
     local file_list=""
@@ -244,6 +248,8 @@ _cef_file_bug() {
     local bug_file="" deposit_rc=0
     bug_file="$(overwatch_deposit_bug check-empty-files "${project_name}" "${slug}" \
         "Empty files detected and quarantined" <<EOF
+**Severity:** low
+
 ## Status
 open
 
@@ -264,7 +270,8 @@ EOF
 
     case "${deposit_rc}" in
         0) echo "check-empty-files: filed bug report at ${bug_file}" >&2 ;;
-        2) echo "check-empty-files: already filed as ${bug_file}; not filed again" >&2 ;;
+        2) echo "check-empty-files: intake answered already filed as ${bug_file}, which does not name this sweep's files; bug report not filed" >&2
+           return 1 ;;
         *) echo "check-empty-files: bug report not filed (see the intake message above)" >&2
            return 1 ;;
     esac

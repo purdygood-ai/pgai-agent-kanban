@@ -187,8 +187,16 @@ def read_level(project_cfg: pathlib.Path | None) -> IntegrationLevel:
 
 
 def read_project_level(project_root: pathlib.Path | str) -> IntegrationLevel:
-    """Read the level for the project at *project_root* (project.cfg, else PROJECT.cfg)."""
-    return read_level(project_cfg_file(pathlib.Path(project_root)))
+    """Read the level for the project at *project_root* (project.cfg, else PROJECT.cfg).
+
+    A folder that cannot be searched for its config file reads as an
+    unreadable one: the default level, with one warning naming the folder.
+    """
+    try:
+        project_cfg = project_cfg_file(pathlib.Path(project_root))
+    except OSError:
+        return IntegrationLevel(DEFAULT_LEVEL, FORM_UNREADABLE, "", str(project_root))
+    return read_level(project_cfg)
 
 
 _USAGE = "usage: python3 -m pgai_agent_kanban.lib.integration_level read PROJECT_ROOT"

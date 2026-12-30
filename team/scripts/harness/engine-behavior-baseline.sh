@@ -229,6 +229,33 @@ if [[ -z "$TARGET_DIR" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Live names — every child command that is given a fixture root starts with
+# each of them removed, so an inherited path of the live install (the
+# invoking agent's or operator's own) can never outrank that root. The names
+# are the one list in pgai_agent_kanban/lib/sandbox_env.py; this file keeps no
+# copy. A list that cannot be read refuses before any fixture is built: a
+# child started with a partial list would act on the live install.
+# ---------------------------------------------------------------------------
+_SANDBOX_ENV_PY="${TEAM_DIR}/pgai_agent_kanban/lib/sandbox_env.py"
+LIVE_NAME_UNSETS=()
+while IFS= read -r _live_name; do
+  [[ -n "$_live_name" ]] && LIVE_NAME_UNSETS+=(-u "$_live_name")
+done < <(python3 -I "$_SANDBOX_ENV_PY" live-names 2>/dev/null || true)
+unset _live_name
+if [[ "${#LIVE_NAME_UNSETS[@]}" -eq 0 ]]; then
+  # shellcheck source=../lib/error_contract.sh
+  source "${SCRIPT_DIR}/../lib/error_contract.sh"
+  # BLOCK-WORTHY: without the live names no child can be started clear of the
+  # live install; nothing was captured or compared. Exit 2 is this harness's
+  # capture-failure code.
+  pgai_emit_error_contract "engine-behavior-baseline.live-names-unreadable" \
+    "engine-behavior-baseline.sh could not read the live names from ${_SANDBOX_ENV_PY}; nothing was captured or compared." \
+    "python3 -I '${_SANDBOX_ENV_PY}' live-names"
+  # CENSUS-ANCHOR: engine-behavior-baseline-live-names-unreadable-01
+  exit 2
+fi
+
+# ---------------------------------------------------------------------------
 # Normalization — scrub volatile fields only (see header comment).
 #
 # Delegates to lib/normalize_baseline_text.py rather than an inline heredoc:
@@ -294,6 +321,7 @@ EOF
   # never in the checkout or a live install the harness runs from.
   local raw
   raw="$(
+    env "${LIVE_NAME_UNSETS[@]}" \
     PGAI_AGENT_KANBAN_ROOT_PATH="${root}" \
     NO_COLOR=1 \
     TERM=dumb \
@@ -420,8 +448,7 @@ EOF
   local raw rc
   set +e
   raw="$(
-    env -u PGAI_TASKS_DIR -u PGAI_QUEUE_DIR -u PGAI_RELEASE_STATE_PATH \
-        -u PGAI_REQUIREMENTS_DIR -u PGAI_DEV_TREE_PATH \
+    env "${LIVE_NAME_UNSETS[@]}" \
       PGAI_AGENT_KANBAN_ROOT_PATH="${root}" \
       PGAI_PROJECT_ROOT="${proj}" \
       PGAI_PROJECT_NAME="harness-fixture" \
@@ -530,7 +557,7 @@ EOF
 
   set +e
   open_out="$(
-    env -u PGAI_DEV_TREE_PATH \
+    env "${LIVE_NAME_UNSETS[@]}" \
       PGAI_AGENT_KANBAN_ROOT_PATH="${root}" \
       KANBAN_ROOT="${root}" \
       TEAM_ROOT="${root}" \
@@ -556,7 +583,7 @@ EOF
 
   set +e
   release_out="$(
-    env -u PGAI_DEV_TREE_PATH \
+    env "${LIVE_NAME_UNSETS[@]}" \
       PGAI_AGENT_KANBAN_ROOT_PATH="${root}" \
       KANBAN_ROOT="${root}" \
       TEAM_ROOT="${root}" \

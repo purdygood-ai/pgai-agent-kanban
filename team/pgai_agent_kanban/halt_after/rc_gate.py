@@ -40,11 +40,10 @@ CLI is reached, removes a latch at any scope with no HALT-AFTER, so a
 sentinel removed by hand never leaves a latch for a later arm of the same
 token.  Otherwise the latch is removed only by promote() succeeding.
 
-A sentinel at the kanban root stops every project, so it is judged on every
-project projects.cfg leaves enabled (plus the project it is evaluated for):
-its drain through drain.check_fleet_drain, and the gate stays shut while any
-of those projects has an RC open. A project-scope sentinel is judged on its
-own project alone, exactly as before.
+HALT-AFTER is for one project: a sentinel is judged on its own project
+alone. Asked about a sentinel for another directory (one at the kanban root
+evaluated for a project), evaluate() judges nothing and answers NOT_DRAINED
+with the warning that the file is ignored (sentinel.root_sentinel_warning).
 
 A satisfied, ungated drain promotes through promote.promote_unless_halted:
 when a HALT is already in place (another writer's, or a concurrent
@@ -75,10 +74,10 @@ import logging
 import pathlib
 
 from pgai_agent_kanban.cm.read_state_field import read_state_field
-from pgai_agent_kanban.lib import ini
 
-from .drain import check_drain, check_fleet_drain
+from .drain import check_drain
 from .promote import promote_unless_halted
+from .sentinel import root_sentinel_warning
 from .token import parse_token
 
 logger = logging.getLogger(__name__)
@@ -168,52 +167,6 @@ def _same_path(left: pathlib.Path, right: pathlib.Path) -> bool:
     return left.resolve(strict=False) == right.resolve(strict=False)
 
 
-def scope_project_roots(
-    scope_root: str | pathlib.Path,
-    release_state_root: str | pathlib.Path,
-) -> list[pathlib.Path] | None:
-    """The project roots a sentinel at *scope_root* is judged on.
-
-    A project-scope sentinel -- *scope_root* is the directory holding the
-    release-state.md it is judged against -- is judged on that one project.
-    A sentinel at a kanban root evaluated for one of its projects
-    (*release_state_root* is another directory) stops every project, so it
-    is judged on every project ``<scope_root>/projects.cfg`` leaves enabled,
-    in registry order, plus *release_state_root* when the registry does not
-    list it.
-
-    Returns None when projects.cfg exists but cannot be read: with the
-    projects unknown, a root sentinel cannot be judged (the reason is
-    logged).
-    """
-    scope_root = pathlib.Path(scope_root)
-    release_state_root = pathlib.Path(release_state_root)
-    if _same_path(scope_root, release_state_root):
-        return [release_state_root]
-    try:
-        entries = ini.projects_registry(scope_root)
-    except (ini.IniError, ini.ProjectNameRuleError, UnicodeDecodeError, OSError) as exc:
-        logger.warning(
-            "rc_gate: cannot read the project registry %s: %s -- the root HALT-AFTER is not judged this evaluation",
-            scope_root / "projects.cfg",
-            exc,
-        )
-        return None
-    roots = [
-        scope_root / "projects" / entry.name
-        for entry in entries
-        if ini.parse_project_enabled(entry.options.get("enabled"))[0]
-    ]
-    if not any(_same_path(root, release_state_root) for root in roots):
-        roots.append(release_state_root)
-    return roots
-
-
-def _rc_open_in_any(project_roots: list[pathlib.Path]) -> bool:
-    """True when any of *project_roots* has an RC in flight (see rc_is_open)."""
-    return any(rc_is_open(root) for root in project_roots)
-
-
 def _read_latch(latch_path: pathlib.Path) -> str | None:
     """The latched token, "" for an empty latch, or None when there is no latch."""
     try:
@@ -234,11 +187,11 @@ def evaluate(
                             HALT-AFTER sentinel, the HALT file, and the
                             rc-gate latch file all live.
         release_state_root: Filesystem path to the project directory
-                            containing release-state.md. The same path as
-                            *project_root* for a project-scope sentinel; the
-                            project being evaluated for a root-scope one,
-                            which is then judged on every enabled project
-                            (see scope_project_roots).
+                            containing release-state.md: the same directory
+                            as *project_root*. Any other directory means a
+                            sentinel outside its project (one at the kanban
+                            root), which is ignored: NOT_DRAINED, with the
+                            warning.
         event:              The canonical token parsed from the HALT-AFTER
                             file's contents (token.parse_token's output).
                             Ignored when a latch from an earlier evaluation
@@ -253,8 +206,7 @@ def evaluate(
         An RcGateResult naming what happened and which event it concerns.
 
     Raises:
-        ValueError: propagated from check_drain or check_fleet_drain for an
-                    unsupported token
+        ValueError: propagated from check_drain for an unsupported token
                     (only when no latch is present -- a latched call never
                     re-derives the condition, so it never re-raises this).
     """
@@ -262,16 +214,9 @@ def evaluate(
     release_state_root = pathlib.Path(release_state_root)
     latch_path = _latch_path(project_root)
 
-    project_roots = scope_project_roots(project_root, release_state_root)
-    if project_roots is None:
-        return RcGateResult(RcGateOutcome.NOT_DRAINED, event)
     if not _same_path(project_root, release_state_root):
-        logger.info(
-            "rc_gate.evaluate: root-scope HALT-AFTER at %s judged on %d enabled project(s): %s",
-            project_root,
-            len(project_roots),
-            ", ".join(root.name for root in project_roots),
-        )
+        logger.warning("%s", root_sentinel_warning(project_root))
+        return RcGateResult(RcGateOutcome.NOT_DRAINED, event)
 
     latch = _read_latch(latch_path)
     if latch is not None:
@@ -285,8 +230,8 @@ def evaluate(
                 current_token if current_token is not None else "nothing",
             )
             clear_latch(project_root)
-            return _evaluate_unlatched(project_root, release_state_root, event, project_roots)
-        if _rc_open_in_any(project_roots):
+            return _evaluate_unlatched(project_root, event)
+        if rc_is_open(project_root):
             logger.info(
                 "rc_gate.evaluate: drain already latched for event=%r; " "RC still open — promotion stays deferred",
                 latched_event,
@@ -310,29 +255,19 @@ def evaluate(
             )
         return RcGateResult(RcGateOutcome.PROMOTED, latched_event)
 
-    return _evaluate_unlatched(project_root, release_state_root, event, project_roots)
+    return _evaluate_unlatched(project_root, event)
 
 
-def _evaluate_unlatched(
-    project_root: pathlib.Path,
-    release_state_root: pathlib.Path,
-    event: str,
-    project_roots: list[pathlib.Path],
-) -> RcGateResult:
-    """evaluate() with no (valid) latch on disk: derive the drain afresh.
+def _evaluate_unlatched(project_root: pathlib.Path, event: str) -> RcGateResult:
+    """evaluate() with no (valid) latch on disk: derive the drain afresh through check_drain.
 
-    A project-scope sentinel goes through check_drain (which may capture a
-    bare ``rc``); a root-scope one through check_fleet_drain.
+    check_drain may capture a bare ``rc`` as the version in flight.
     """
     latch_path = _latch_path(project_root)
-    if _same_path(project_root, release_state_root):
-        drained = check_drain(event, project_root, release_state_root)
-    else:
-        drained = check_fleet_drain(event, project_roots)
-    if not drained:
+    if not check_drain(event, project_root, project_root):
         return RcGateResult(RcGateOutcome.NOT_DRAINED, event)
 
-    if _rc_open_in_any(project_roots):
+    if rc_is_open(project_root):
         logger.info(
             "rc_gate.evaluate: drain satisfied for event=%r but Active RC is "
             "open — deferring promotion to RC close and latching the result",

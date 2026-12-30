@@ -28,7 +28,7 @@ Command line
     section             the separate call it reproduces
     ==================  ==================================================
     pending             ``ops scan_queue QUEUE TASKS_ROOT ID_PATTERN 1 ' B=,BACKLOG'``
-    waiting             ``ops scan_queue QUEUE TASKS_ROOT ID_PATTERN 0 'W=*' ' []=WAITING'``
+    waiting             ``ops scan_queue QUEUE TASKS_ROOT ID_PATTERN 0 'W=,WAITING,BACKLOG,WORKING' ' []=WAITING'``
     blocked             ``ops scan_queue QUEUE TASKS_ROOT ID_PATTERN 0 'B=BLOCKED'``
     active              ``ops scan_queue QUEUE TASKS_ROOT ID_PATTERN 0 'A=*' 'BW []=DONE,WONT-DO'``
     malformed-pending   ``lib.queue_task_id_scan -- QUEUE ' B' ID_PATTERN``
@@ -56,7 +56,7 @@ Command line
 
     Example:
         python3 -m pgai_agent_kanban.lib.queue_scan snapshot \\
-            tasks/queues/coder_backlog.md tasks '^[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$'
+            tasks/queues/coder_backlog.md tasks '^(CLAUDE-)?[A-Z]+-[0-9]{8}-([0-9]{3}|[1-9][0-9]{3,5})-[a-z0-9-]+$'
 
 Public API:
     CANONICAL_MARKERS                               the five queue markers, in state order
@@ -136,6 +136,11 @@ def bracket_marker(content: str) -> str:
 _QUEUE_LINE_RE = re.compile(r"^\s*-?\s*\[([^\]\n]*)\]\s+(\S+)(?:\s+.*)?$")
 
 
+#: A State body that is BLOCKED with a remark after it: the word, then a
+#: character that is no letter, digit or hyphen.
+_BLOCKED_WITH_REMARK = re.compile(r"BLOCKED(?:[^\w-]|_)")
+
+
 def _task_state_body(status_file: Path) -> tuple[str, bool]:
     """Return the ``## State`` body of *status_file* and whether it names a task state.
 
@@ -149,7 +154,9 @@ def _task_state_body(status_file: Path) -> tuple[str, bool]:
     :func:`pgai_agent_kanban.lib.md_sections.section_value` (first line,
     bold unwrapped) -- is one of the six task states.  ``BACKLOG
     (requeued)`` reads False; ``**BLOCKED**`` reads True, though its body
-    is not ``BLOCKED``.
+    is not ``BLOCKED``.  A ``BLOCKED`` with a remark after it (``BLOCKED:
+    why``, ``BLOCKED (why)``) reads as ``("BLOCKED", True)``; a longer word
+    such as ``BLOCKEDISH`` does not.
 
     Raises:
         IoError: The file exists but cannot be read (an OS error, or bytes
@@ -163,6 +170,8 @@ def _task_state_body(status_file: Path) -> tuple[str, bool]:
     except (OSError, UnicodeDecodeError) as exc:
         raise IoError(f"scan_queue: cannot read {status_file}: {exc}") from exc
     body = (read_section_uncommented(text, "State") or "").upper()
+    if _BLOCKED_WITH_REMARK.match(body):
+        return "BLOCKED", True
     return body, section_value(text, "State").upper() in CANONICAL_STATES
 
 
@@ -178,6 +187,22 @@ def _narrate_unreadable_status(key: str, status_file: Path, exc: IoError) -> Non
         f"scan_queue: WARNING: skipped {key}: cannot read {status_file} ({reason}); "
         "the other tasks are still scanned. To bring the task back, rewrite the "
         "file as valid UTF-8 (iconv -f utf-8 -t utf-8 -c drops the invalid bytes)",
+        file=sys.stderr,
+    )
+
+
+def _narrate_missing_folder(key: str, task_dir: Path) -> None:
+    """Name a queue line :func:`scan_queue` left out because its task has no folder.
+
+    One stderr line: the key, the folder that is not there, and how to take
+    the line away. The wake's log captures it, so the line is named on every
+    firing until it is removed, while the tasks behind it are still served.
+    """
+    project = task_dir.parent.parent.name
+    print(
+        f"scan_queue: WARNING: skipped {key}: its queue line names no task folder ({task_dir} does not exist); "
+        f"the other tasks are still scanned. When the task was deleted, finish the delete to take the line "
+        f"away: delete.sh --project {project} --key {key} --force",
         file=sys.stderr,
     )
 
@@ -257,6 +282,14 @@ def scan_queue(
     never empties a whole queue's scan.  A rule whose states are ``None``
     never reads status.md, so such a task is still selected by it.
 
+    A line a rule would select for an empty state whose key has no folder
+    under *tasks_root* at all (a delete that moved the folder and stopped
+    before it removed the line) is left out and named in one stderr line,
+    so it never holds up the lines behind it.  A folder that is there but
+    has no status.md, or an empty one, is still selected, so the wake
+    blocks it.  The folder is tested only for a line whose status.md gave
+    no state; a line with a readable state costs no extra test.
+
     Raises:
         IoError: the queue file cannot be read.
     """
@@ -289,6 +322,9 @@ def scan_queue(
                     unreadable.append(status_file)
                 continue
             if state not in states and (is_task_state or "" not in states):
+                continue
+            if not state and not status_file.parent.is_dir():
+                _narrate_missing_folder(key, status_file.parent)
                 continue
         found.append(key)
         if limit and len(found) >= limit:
@@ -348,7 +384,7 @@ def ops_cli_main(argv: list[str] | None = None) -> int:
 #: ``ops scan_queue``; a ``malformed`` section's is the id gate's marker class.
 SNAPSHOT_SECTIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("pending", "scan", ("1", " B=,BACKLOG")),
-    ("waiting", "scan", ("0", "W=*", " []=WAITING")),
+    ("waiting", "scan", ("0", "W=,WAITING,BACKLOG,WORKING", " []=WAITING")),
     ("blocked", "scan", ("0", "B=BLOCKED")),
     ("active", "scan", ("0", "A=*", "BW []=DONE,WONT-DO")),
     ("malformed-pending", "malformed", (" B",)),
@@ -359,7 +395,7 @@ SNAPSHOT_SECTIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 _SNAPSHOT_USAGE = (
     "queue_scan: usage: snapshot QUEUE TASKS_ROOT ID_PATTERN, e.g. python3 -m pgai_agent_kanban.lib.queue_scan "
-    "snapshot tasks/queues/coder_backlog.md tasks '^[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$'"
+    "snapshot tasks/queues/coder_backlog.md tasks '^(CLAUDE-)?[A-Z]+-[0-9]{8}-([0-9]{3}|[1-9][0-9]{3,5})-[a-z0-9-]+$'"
 )
 
 

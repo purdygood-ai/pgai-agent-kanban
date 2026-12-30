@@ -49,7 +49,7 @@ import shlex
 import stat
 from pathlib import Path
 
-from tests.fixtures.binary_guard import narrate_binary_skip
+from tests.fixtures.real_command import real_command
 
 # Git subcommands forbidden anywhere under team/scripts/dashboard/.
 NETWORK_CAPABLE_VERBS: tuple[str, ...] = (
@@ -59,58 +59,6 @@ NETWORK_CAPABLE_VERBS: tuple[str, ...] = (
     "push",
     "clone",
 )
-
-# A byte string present in team/scripts/wake/git-guard/git (the "CM is the
-# ONLY toucher of any remote" shim -- team/scripts/lib/git_boundary_guard.sh)
-# and nowhere in a real git binary. Every non-CM wake dispatch puts that
-# shim's directory ahead of the real git on PATH, so a plain
-# shutil.which("git")-style lookup run from inside such a dispatch resolves
-# the shim, not the real binary -- see _resolve_unshimmed_git for why this
-# stub cannot use one.
-_GIT_BOUNDARY_GUARD_SHIM_MARKER = b"PGAI_GIT_GUARD_DEPTH"
-
-
-def _resolve_unshimmed_git(label: str) -> str:
-    """Return the first git-guard-shim-free ``git`` found on ``PATH``.
-
-    ``require_binary("git", ...)`` (a plain PATH lookup) is the wrong tool
-    here specifically because this fixture is itself a second PATH-shadowing
-    "git" stand-in: when the git-boundary-guard shim (see the module-level
-    marker above) is ahead of the real binary on PATH -- true for every
-    non-CM wake dispatch -- a plain lookup resolves the SHIM as "the real
-    git", and this stub's generated script then hands every non-network
-    verb straight back to that shim. The shim's own real-git resolution, in
-    turn, walks the SAME PATH this stub was built from and can rediscover
-    this stub ahead of any genuine git install -- a two-process exec cycle
-    (stub -> shim -> stub -> ...) that never reaches a real git process and
-    never terminates on its own, because each hop replaces the process
-    image (exec) rather than forking one.
-
-    This walks PATH by hand instead, skipping every executable named "git"
-    whose content carries the shim's marker string (real git binaries are
-    ELF executables well past a megabyte; this shim is a shell script a
-    few KiB long, so reading a candidate whole before deciding is cheap
-    for the one case that needs the check and never reached for the
-    other), and returns the first remaining candidate's real
-    (symlink-resolved) path. Falls through to require_binary()'s narrated
-    skip (identical wording and behavior to every other guarded binary in
-    this test estate) only when PATH carries no unshimmed "git" at all.
-    """
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = os.path.join(entry, "git") if entry else "git"
-        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
-            continue
-        try:
-            with open(candidate, "rb") as fh:
-                content = fh.read()
-        except OSError:
-            continue
-        if _GIT_BOUNDARY_GUARD_SHIM_MARKER in content:
-            continue
-        return os.path.realpath(candidate)
-
-    narrate_binary_skip("git", label)
-    raise AssertionError("unreachable: narrate_binary_skip() always raises")  # pragma: no cover
 
 
 def install_git_network_stub(
@@ -164,10 +112,12 @@ def install_git_network_stub(
 
     Skips (via the shared availability guard)
     ------------------------------------------
-    When no unshimmed ``git`` binary is on the current ``PATH`` to delegate
-    to (see _resolve_unshimmed_git). Without a real git to fall back on,
-    every ordinary (non-network) git call the dashboard makes would also
-    break, producing false-positive test failures that have nothing to do
+    When no ``git`` answers to delegate to. The stub hands over to git's
+    own binary (``real_command("git")``), never to the first ``git`` on
+    ``PATH``: in a wake that is the git-boundary guard, which would look git
+    up on PATH again, find this stub, and hand back to it forever. Without a
+    real git to fall back on, every ordinary (non-network) git call the
+    dashboard makes would also break, producing false-positive test failures that have nothing to do
     with what the caller is actually checking -- absent means a narrated
     skip here, consistent with every other guarded binary in this test
     estate, never a raised exception.
@@ -178,7 +128,7 @@ def install_git_network_stub(
             f"succeed_verbs/hang_verbs {unknown} are not network-capable verbs; "
             f"choose from {list(NETWORK_CAPABLE_VERBS)}"
         )
-    real_git = _resolve_unshimmed_git("git-network-stub")
+    real_git = real_command("git")
 
     bin_dir.mkdir(parents=True, exist_ok=True)
     stub_path = bin_dir / "git"

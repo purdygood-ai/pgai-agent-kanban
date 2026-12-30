@@ -177,7 +177,7 @@ _build_fixture() {
     mkdir -p \
         "${E2E_PROJECT_ROOT}/bugs" \
         "${E2E_PROJECT_ROOT}/priority" \
-        "${E2E_PROJECT_ROOT}/tasks/queues/claude" \
+        "${E2E_PROJECT_ROOT}/tasks/queues" \
         "${E2E_PROJECT_ROOT}/overwatch/backups" \
         "${E2E_KANBAN_ROOT}/locks"
 
@@ -262,7 +262,7 @@ cooldown_until: none
 evidence: none
 resume: fresh
 EOF
-    cat > "${E2E_PROJECT_ROOT}/tasks/queues/claude/coder_backlog.md" <<EOF
+    cat > "${E2E_PROJECT_ROOT}/tasks/queues/coder_backlog.md" <<EOF
 # CODER Backlog
 
 - [B] ${bt_task_id}
@@ -292,7 +292,7 @@ open
 
 Content added after initial bundling.
 PEOF
-    cat > "${E2E_PROJECT_ROOT}/tasks/queues/claude/priority_backlog.md" <<'PBEOF'
+    cat > "${E2E_PROJECT_ROOT}/tasks/queues/priority_backlog.md" <<'PBEOF'
 # Priority Backlog
 
 - [x] PRIORITY-TEST-DRIFT
@@ -544,7 +544,7 @@ _assert_file_absent "live/fix-3/tester-orphan-gone" \
 
 # Fix 4: cache marker reset from [x] to [ ]
 _assert_file_contains "live/fix-4/cache-marker-reset" \
-    "${E2E_PROJECT_ROOT}/tasks/queues/claude/priority_backlog.md" \
+    "${E2E_PROJECT_ROOT}/tasks/queues/priority_backlog.md" \
     '\[ \]\s+PRIORITY-TEST-DRIFT'
 
 # Fix 5: PM task marked WONT-DO

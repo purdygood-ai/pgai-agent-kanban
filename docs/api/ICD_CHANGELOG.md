@@ -48,6 +48,143 @@ objects of two adjacent baselines.
 
 ---
 
+## 1.47.0
+
+Minor bump over 1.46.1: one additive response field on `GET /providers`. No
+route was added or removed, no response field was removed or renamed, and no
+request field was added or made required.
+
+### Existing routes extended (additive)
+
+- **`GET /providers`** — each entry of `providers` gains `tool_state`:
+  `found`, `missing` or `unknown`. `unknown` means the wake environment could
+  not be loaded (a syntax error in `claude-env` or `secrets`, or the script
+  that loads it not finishing in time), so no CLI was looked for; `installed`
+  is then `false`, `login.state` is `unknown` and one `warnings` entry says
+  why. `installed` stays a boolean and is `true` exactly when `tool_state` is
+  `found`. Census row: `provider-status`.
+
+## 1.46.1
+
+Description-only patch bump over 1.46.0.
+**`GET /providers`** now lists `key-provider` among the values of
+`login.state`: a Codex provider whose configuration file selects a
+`[model_providers.<id>]` table with an `env_key` has no Codex login, its
+`login.method` is `null`, and it is `ready` (so `ok` can be `true`) when the
+variable `env_key` names is set and non-empty in the wake environment. No
+route was added or removed, no request or response field was added, removed,
+renamed or made required, and no response schema changed. A client pinned on
+1.46.0 has no new surface to extend.
+
+## 1.46.0
+
+Minor bump over 1.45.3: one additive response field on five refusals, and one
+on the `GET /verdicts` posture. No route was added or removed, no response
+field was removed, and no request field was added or made required.
+
+### Existing routes extended (additive)
+
+- **`GET /projects/{project}/tasks/{key}/readme`** — the `404` body
+  (`error: "task readme not found"`) and the `422` body (`error: "invalid path
+  parameter"`) gain `warnings`, one entry per unknown query parameter, as every
+  other object answer carries. Exempt from the verb census.
+- **`GET /traces/{trace_id}`** — both `404` bodies (`detail: {error: "trace not
+  found", id}`) gain `warnings`. Exempt from the verb census.
+- **`GET /verdicts`** — with `details=true`, the `500` for a deferral posture
+  that does not resolve gains `warnings` beside `detail`. Census row: `why`.
+- **`GET /verdicts`** — with `details=true`, `posture` gains
+  `halt_after_event`, present only when `halt_state` is `halted` and the
+  project's own HALT-AFTER is pending beside the HALT: its token, `""` when
+  it cannot be read. Census row: `why`.
+
+### Statuses and descriptions
+
+- **`GET /projects/{name}/codegraph/callers`** and
+  **`GET /projects/{name}/codegraph/tests-for`** — a symbol no indexed file
+  defines answers `outcome: not_indexed`, with the call sites (or tests) the
+  graph knows of it in `hits`; it no longer answers `answered`. The status code
+  stays `200`.
+- **`GET /board`** and **`GET /projects/{name}`** — `halt_text` names every
+  stop the project is under: `"HALT, HALT-AFTER <event>"` is also the text of
+  a project with its own HALT and HALT-AFTER. A HALT-AFTER at the kanban root
+  is ignored and no longer reported.
+
+## 1.45.3
+
+Description-only patch bump over 1.45.2.
+**`GET /projects/{name}`** now lists `feature` among the workflow plugins its
+`workflow_type` field may name, beside `release`, `document` and
+`testing-only`. No route was added or removed, no request or response field
+was added, removed, renamed or made required, and no response schema changed.
+A client pinned on 1.45.2 has no new surface to extend.
+
+## 1.45.2
+
+Description-only patch bump over 1.45.1.
+**`POST /operations/reset`** and its `ResetBody` now state that
+`discard_branch` also deletes the saved uncommitted-work patches in the
+task's `artifacts/block-evidence/` (`dirty*.patch*`, `untracked*.txt*`) with
+the rest of `artifacts/`, which a reset without it keeps. No route was added
+or removed, no request or response field was added, removed, renamed or made
+required, and no response schema changed. A client pinned on 1.45.1 has no
+new surface to extend.
+
+## 1.45.1
+
+Description-only patch bump over 1.45.0.
+**`POST /operations/create-project`** and its `CreateProjectBody` now state
+that a `git_remote` that is not a valid git remote name (`my remote`,
+`my/remote`) is refused `422` under `create_project.git_remote_invalid`, as
+well as one holding a newline or other control character.
+**`POST /operations/add-project`** now states that "nothing to do" needs the
+same priority and the same (or no) `color`, and that a new `priority` or
+`color` updates a registered project in place. No route was added or removed,
+no request or response field was added, removed, renamed or made required,
+and no response schema changed. A client pinned on 1.45.0 has no new surface
+to extend.
+
+## 1.45.0
+
+Minor bump over 1.44.0: one additive response field. No route was added or
+removed, no response field was removed, and no request field was added or
+made required.
+
+### Existing routes extended (additive)
+
+- **`GET /providers`** (`ProvidersResponse`, `ProviderEntry`) — each
+  provider gains the response field `paused_until`: the `resumes_at` of its
+  usage-limit pause while that pause is in force, else `null`. Census row:
+  `provider-status`.
+
+### Statuses and descriptions
+
+- **`GET /providers`** — a provider whose usage-limit pause is in force is
+  not `ready`, so the active provider's pause makes `ok` `false`.
+
+## 1.44.0
+
+Minor bump over 1.43.1: one additive response field. No route was added or
+removed, no response field was removed, and no request field was added or
+made required.
+
+### Existing routes extended (additive)
+
+- **`GET /providers`** (`ProvidersResponse`, new `ProvidersScheduler`) —
+  gains the response field `scheduler`, the object behind the text report's
+  `scheduler:` line: `kind` (`crontab`, `bundled scheduler` or `none`),
+  `running` and `pid` (bundled scheduler only, else `null`),
+  `last_fired_at` and `last_fired_age_seconds` (the last `fired` line of
+  `logs/pseudocron.log`, `null` when there is none), `path_read` and
+  `reason`. Census row: `provider-status`.
+
+### Statuses and descriptions
+
+- **`GET /providers`** — no scheduler set up, and a bundled scheduler set
+  up and not running, are now stated in `scheduler` and no longer appear in
+  `warnings`; a scheduler `PATH` that cannot be read because the root's
+  `shell-env` fails to apply is still a warning. `scheduler_path.found` is
+  `null` exactly as before when the `PATH` was not read.
+
 ## 1.43.1
 
 Description-only patch bump over 1.43.0. **`POST /operations/deep-verify`**

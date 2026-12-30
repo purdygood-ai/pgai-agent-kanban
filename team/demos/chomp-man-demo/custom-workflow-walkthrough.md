@@ -62,7 +62,7 @@ your reference if a hook is unclear:
 `$PGAI_AGENT_KANBAN_ROOT_PATH/workflows/testing-only/workflow.sh`.
 
 The name matters. The upgrade script refreshes the shipped plugins
-(`release`, `document`, `testing-only`) in place. The generator refuses those
+(`release`, `document`, `testing-only`, `feature`) in place. The generator refuses those
 names, and any other name survives an upgrade untouched.
 
 ---

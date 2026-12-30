@@ -59,6 +59,32 @@
 # marker, detection, reset, backup, log lines and exit status are as
 # described above.
 #
+# A hand-opened RC with nothing planned is the second condition, beside the
+# tagged one: Active RC names a version that has no tag, RC Opened By Task
+# reads "cm/open-rc.sh (manual)" (what cm/open-rc.sh writes when run with no
+# task id), every entry in the project's pm, cm, coder, tester and writer
+# queues is DONE or WONT-DO by its own status.md (live, else archived; no
+# entries at all counts), and at least one requirements/*.md reads
+# ## Status open. Discovery holds that requirement while any RC is open, and
+# nothing in the chain closes an RC with no tasks. The check writes one
+# operator-inbox entry (operator_inbox_notice, --once, with a question naming
+# only the version, so every later pass reuses that open entry) whose
+# how-to-answer is the cm/cancel-rc.sh --project <p> --key vX.Y.Z --yes that
+# clears it, and logs one action row. It changes no file: no reset, no
+# cancel. Under --dry-run it narrates and writes nothing.
+#
+# An untagged RC the chain opened (RC Opened By Task reads anything else)
+# whose release task was finished without a release is the third condition:
+# no live CM release task for the version is open (each is DONE or WONT-DO,
+# archived, or none exists; that state is read first, so the queues are not
+# read while a release is pending) and every queue entry is DONE or WONT-DO,
+# whether or not a requirement waits. Nothing in the chain closes that RC.
+# The check writes one operator-inbox entry (--once, with a question naming
+# only the version) naming the release task by name, its reset.sh --project
+# <p> --key <task> when the task is in tasks/, and the cm/cancel-rc.sh above,
+# and logs one action row. It changes no file. Under --dry-run it narrates
+# and writes nothing. Every queue entry's State is read in one python3 start.
+#
 # This script is both:
 #   - Sourceable (for the OVERWATCH driver): source this file and call
 #     overwatch_check_stale_active_rc [--dry-run]
@@ -75,7 +101,9 @@
 #
 # When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
 # with neither set the script exits non-zero with an error naming both.
-# OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
+# OVERWATCH_PROJECT is kept when set, else the one project projects.cfg
+# registers; with several projects registered, or none, the check refuses
+# (overwatch_resolve_check_project, overwatch_config.sh).
 #
 # Usage:
 #   bash check-stale-active-rc.sh [--dry-run]
@@ -255,6 +283,175 @@ _csarc_release_task_open() {
         printf 'release task %s' "${joined%; }"
     fi
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_queues_finished <project_root> <archive_tasks_dir>
+# Returns 0 when every entry in the pm, cm, coder, tester and writer queues
+# is DONE or WONT-DO by its own status.md (the live task folder, else the
+# archived one), or the queues hold no entry; 1 when any entry is not, or
+# its State cannot be read. Echoes the first unfinished entry on a 1. Every
+# State is read by one read_md_fields call: one python3 start however many
+# entries the queues hold.
+# ---------------------------------------------------------------------------
+_csarc_queues_finished() {
+    local project_root="$1" archive_tasks_dir="$2"
+    local agent queue line status_file state i
+    local -a ids=() files=() fields=()
+    for agent in pm cm coder tester writer; do
+        queue="${project_root}/tasks/queues/${agent}_backlog.md"
+        [[ -f "${queue}" ]] || continue
+        while IFS= read -r line; do
+            [[ "${line}" =~ ^[[:space:]]*-[[:space:]]*\[.?\][[:space:]]+([^[:space:]]+) ]] || continue
+            status_file="${project_root}/tasks/${BASH_REMATCH[1]}/status.md"
+            [[ -f "${status_file}" ]] || status_file="${archive_tasks_dir}/${BASH_REMATCH[1]}/status.md"
+            ids+=("${BASH_REMATCH[1]}")
+            files+=("${status_file}")
+        done < "${queue}"
+    done
+    (( ${#files[@]} > 0 )) || return 0
+    # A missing status.md is a record of status 1 and an empty value: unfinished.
+    read_md_fields fields --section=State --value -- "${files[@]}" 2>/dev/null || fields=()
+    for i in "${!ids[@]}"; do
+        state="${fields[2 * i + 1]:-}"
+        state="${state//[[:space:]]/}"
+        state="${state^^}"
+        case "${state}" in
+            DONE|WONT-DO) ;;
+            *) printf '%s (%s)' "${ids[i]}" "${state:-no readable State}"; return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_open_requirement <project_root>
+# Echoes the first requirements/*.md (README.md aside) whose ## Status reads
+# open, and returns 0; returns 1 when none does. A "##" line inside a closed
+# fenced code block is a sample, not a heading; an unclosed fence hides nothing.
+# ---------------------------------------------------------------------------
+_csarc_open_requirement() {
+    local file status
+    for file in "$1"/requirements/*.md; do
+        [[ -f "${file}" && "${file##*/}" != "README.md" ]] || continue
+        status="$(read_md_field --closed-fences --value "${file}" Status 2>/dev/null)" || status=""
+        status="$(printf '%s' "${status}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+        if [[ "${status}" == "open" ]]; then
+            printf '%s' "${file}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_hand_opened_rc <project_root> <rs_file> <active_rc> <dry_run>
+# The second condition: an untagged Active RC opened by hand with nothing
+# planned, while a requirement waits. Writes one operator-inbox entry and one
+# action row; changes no file. Silent (status 0) when any part does not hold.
+# An RC the chain opened is handed to _csarc_unreleased_rc.
+# ---------------------------------------------------------------------------
+_csarc_hand_opened_rc() {
+    local project_root="$1" rs_file="$2" version="$3" dry_run="$4"
+    local project="${OVERWATCH_PROJECT}" root="${KANBAN_ROOT}"
+    local opened_by unfinished requirement entry cancel_cmd question meanwhile how_to_answer
+    opened_by="$(release_state_value "${rs_file}" "RC Opened By Task" 2>/dev/null)" || opened_by=""
+    if [[ "${opened_by}" != "cm/open-rc.sh (manual)" ]]; then
+        _csarc_unreleased_rc "${project_root}" "${rs_file}" "${version}" "${dry_run}" "${opened_by}"
+        return 0
+    fi
+    if ! unfinished="$(_csarc_queues_finished "${project_root}" "${root}/archive/${project}/tasks")"; then
+        echo "check-stale-active-rc: ${version} was opened by hand and ${unfinished} is still queued; not a hand-opened RC with nothing planned" >&2
+        return 0
+    fi
+    requirement="$(_csarc_open_requirement "${project_root}")" || {
+        echo "check-stale-active-rc: ${version} was opened by hand with nothing planned, but no requirement waits; nothing to report" >&2
+        return 0
+    }
+    cancel_cmd="$(printf '%q' "${root}/scripts/cm/cancel-rc.sh") --project $(printf '%q' "${project}") --key $(printf '%q' "${version}") --yes"
+    if (( dry_run == 1 )); then
+        echo "check-stale-active-rc: [dry-run] ${version} was opened by hand with nothing planned while ${requirement} waits; would write one operator-inbox entry naming ${cancel_cmd}" >&2
+        return 0
+    fi
+    question="RC ${version} was opened by hand with nothing planned for it, so discovery holds every waiting requirement until it closes. Cancel it so the chain can plan and open the RC itself?"
+    meanwhile="Discovery treats any open RC as a busy chain and nothing in the chain closes an RC with no tasks; ${requirement} is waiting. OVERWATCH's stale-Active-RC check changed no file."
+    how_to_answer="Cancel the hand-opened RC: ${cancel_cmd} — the next PM wake then queues the requirement and the chain opens the RC. List this entry with \`$(printf '%q' "${root}/scripts/inbox.sh") --project $(printf '%q' "${project}") list\` and close it with the same script's close command."
+    if entry="$(operator_inbox_notice "${root}" "${project}" "rc:${version}" \
+        "${question}" "${meanwhile}" "${how_to_answer}")"; then
+        echo "check-stale-active-rc: operator inbox ${entry} names hand-opened RC ${version}" >&2
+    else
+        echo "check-stale-active-rc: WARNING: ${entry}; hand-opened RC ${version} not reported" >&2
+        entry="not written"
+    fi
+    overwatch_log_action \
+        "check-stale-active-rc" \
+        "${rs_file}" \
+        "hand-opened-rc-reported" \
+        "none" \
+        "Active RC ${version} was opened by hand (RC Opened By Task: ${opened_by}) with nothing planned while ${requirement} waits; operator inbox ${entry}; no file changed" \
+    || true
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_unreleased_rc <project_root> <rs_file> <active_rc> <dry_run> <opened_by>
+# The third condition: an untagged Active RC the chain opened whose CM release
+# task is finished (DONE, WONT-DO, archived or absent) while every queued task
+# is DONE or WONT-DO, so nothing will close it. The release task's state is
+# read first, so the queues are not read while a release is pending. Writes
+# one operator-inbox entry naming the release task by name (with its
+# reset.sh when it is in tasks/) and the cm/cancel-rc.sh that clears the RC,
+# and one action row; changes no file. Silent (status 0) when any part does
+# not hold.
+# ---------------------------------------------------------------------------
+_csarc_unreleased_rc() {
+    local project_root="$1" rs_file="$2" version="$3" dry_run="$4" opened_by="$5"
+    local project="${OVERWATCH_PROJECT}" root="${KANBAN_ROOT}"
+    local archive="${KANBAN_ROOT}/archive/${OVERWATCH_PROJECT}/tasks"
+    local finding unfinished requirement="" release_task="" waiting entry
+    local cancel_cmd reset_cmd="" remedy question meanwhile how_to_answer
+    if finding="$(_csarc_release_task_open "${project_root}/tasks" "${archive}" "${version}")"; then
+        echo "check-stale-active-rc: ${version} was opened by the chain and ${finding}; the release is pending" >&2
+        return 0
+    fi
+    if ! unfinished="$(_csarc_queues_finished "${project_root}" "${archive}")"; then
+        echo "check-stale-active-rc: ${version}: ${finding}, but ${unfinished} is still queued; nothing to report" >&2
+        return 0
+    fi
+    release_task="$(find "${project_root}/tasks" -mindepth 1 -maxdepth 1 -type d \
+        -name "$(_csarc_release_task_name "${version}")" 2>/dev/null | sort | tail -n 1)"
+    release_task="${release_task##*/}"
+    requirement="$(_csarc_open_requirement "${project_root}")" || requirement=""
+    cancel_cmd="$(printf '%q' "${root}/scripts/cm/cancel-rc.sh") --project $(printf '%q' "${project}") --key $(printf '%q' "${version}") --yes"
+    if [[ -n "${release_task}" ]]; then
+        reset_cmd="$(printf '%q' "${root}/scripts/reset.sh") --project $(printf '%q' "${project}") --key $(printf '%q' "${release_task}")"
+        remedy="Put the release task ${release_task} back: ${reset_cmd} — the next CM wake runs the release. Or cancel the RC: ${cancel_cmd}"
+    else
+        remedy="No release task for ${version} is in tasks/, so cancel the RC: ${cancel_cmd}${requirement:+ — the next PM wake then plans the waiting work}"
+    fi
+    if (( dry_run == 1 )); then
+        echo "check-stale-active-rc: [dry-run] ${version}: ${finding}, and nothing is queued; would write one operator-inbox entry naming ${reset_cmd:+${reset_cmd} and }${cancel_cmd}" >&2
+        return 0
+    fi
+    waiting="${requirement:+; ${requirement##*/} is waiting}"
+    question="RC ${version} is open, but its release task was finished without a release and nothing else is queued, so nothing in the chain closes it and discovery holds all new work. Put the release task back, or cancel the RC?"
+    meanwhile="The chain closes its own RC with its release task; OVERWATCH's stale-Active-RC check found ${finding}${waiting}. It changed no file."
+    how_to_answer="${remedy}. List this entry with \`$(printf '%q' "${root}/scripts/inbox.sh") --project $(printf '%q' "${project}") list\` and close it with the same script's close command."
+    if entry="$(operator_inbox_notice "${root}" "${project}" "rc:${version}" \
+        "${question}" "${meanwhile}" "${how_to_answer}")"; then
+        echo "check-stale-active-rc: operator inbox ${entry} names RC ${version}, whose release task was finished without a release" >&2
+    else
+        echo "check-stale-active-rc: WARNING: ${entry}; RC ${version} whose release task was finished without a release not reported" >&2
+        entry="not written"
+    fi
+    overwatch_log_action \
+        "check-stale-active-rc" \
+        "${rs_file}" \
+        "unreleased-rc-reported" \
+        "none" \
+        "Active RC ${version} (RC Opened By Task: ${opened_by:-none}): ${finding}, and nothing is queued; operator inbox ${entry}; no file changed" \
+    || true
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -467,6 +664,7 @@ overwatch_check_stale_active_rc() {
     # Condition 1: tag must exist (using project's branch_prefix)
     if ! _csarc_tag_exists "${_CSARC_DEV_TREE}" "${active_rc}" "${branch_prefix}"; then
         echo "check-stale-active-rc: tag ${prefixed_tag} does not exist; no stale state" >&2
+        _csarc_hand_opened_rc "${project_root}" "${rs_file}" "${active_rc}" "${dry_run}"
         return 0
     fi
     echo "check-stale-active-rc: tag ${prefixed_tag} exists" >&2

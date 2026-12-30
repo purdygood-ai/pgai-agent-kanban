@@ -5,6 +5,7 @@
     "{sandbox}": "a fresh scratch directory per case (pytest tmp_path); substitute it in every string field",
     "{fallback}": "the top-level fallback value; substitute it in every string field",
     "{sandbox}/board": "always created; the kanban root a caller names, holding board_cfg when that is not null",
+    "{sandbox}/home": "always created; the HOME every driver sets",
     "{sandbox}/install": "the resolver's own install root -- a scratch copy of the resolver laid out as installed, so its self-locate step finds {sandbox}/install/kanban.cfg (install_cfg) and nothing else"
   },
   "fields": {
@@ -12,6 +13,7 @@
     "covers": "the tier or rule the case pins",
     "override": "PGAI_AGENT_KANBAN_TEMP_DIR; null = unset",
     "root_path": "PGAI_AGENT_KANBAN_ROOT_PATH; null = unset",
+    "older_root_variable": "optional; KANBAN_ROOT, the root variable read when PGAI_AGENT_KANBAN_ROOT_PATH is unset or blank; absent or null = unset",
     "kanban_root": "explicit kanban root argument; null = none given. A case that sets it leaves root_path and install_cfg null, so a resolver with no explicit-root form reaches the same answer by exporting it as PGAI_AGENT_KANBAN_ROOT_PATH",
     "board_cfg": "{sandbox}/board/kanban.cfg: an object is written as a [paths] section of 'key = value' lines in the order given; a string is written verbatim; null = no file",
     "install_cfg": "{sandbox}/install/kanban.cfg, same forms as board_cfg",
@@ -515,6 +517,123 @@
       "test_temp_parent": "/",
       "expected": "{fallback}",
       "note": "a scratch root naming the filesystem root is no scratch root; the resolvers answer as if it were unset"
+    },
+    {
+      "id": "tilde-tmp-root-starts-at-the-home-folder",
+      "covers": "tilde tmp_root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "~/scratch"},
+      "install_cfg": null,
+      "expected": "{sandbox}/home/scratch/pgai_kanban_tmp",
+      "note": "every driver sets HOME to {sandbox}/home"
+    },
+    {
+      "id": "bare-tilde-tmp-root-is-the-home-folder",
+      "covers": "tilde tmp_root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "~", "tmp_subdir": "k"},
+      "install_cfg": null,
+      "expected": "{sandbox}/home/k"
+    },
+    {
+      "id": "self-located-tilde-tmp-root-starts-at-the-home-folder",
+      "covers": "tilde tmp_root",
+      "override": null,
+      "root_path": null,
+      "kanban_root": null,
+      "board_cfg": null,
+      "install_cfg": {"tmp_root": "~/own"},
+      "expected": "{sandbox}/home/own/pgai_kanban_tmp"
+    },
+    {
+      "id": "tilde-with-a-user-name-is-a-relative-value",
+      "covers": "relative tmp_root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "~nobody/x"},
+      "install_cfg": null,
+      "expected": "{sandbox}/board/~nobody/x/pgai_kanban_tmp",
+      "note": "only ~ and ~/ are expanded"
+    },
+    {
+      "id": "relative-tmp-root-via-explicit-kanban-root-joins-the-kanban-cfg-folder",
+      "covers": "relative tmp_root",
+      "override": null,
+      "root_path": null,
+      "kanban_root": "{sandbox}/board",
+      "board_cfg": {"tmp_root": "data/scratch"},
+      "install_cfg": null,
+      "expected": "{sandbox}/board/data/scratch/pgai_kanban_tmp",
+      "cwd_cfg": {"tmp_root": "{sandbox}/from-cwd"}
+    },
+    {
+      "id": "relative-tmp-root-via-root-path-joins-the-kanban-cfg-folder",
+      "covers": "relative tmp_root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "data/scratch", "tmp_subdir": "k"},
+      "install_cfg": null,
+      "expected": "{sandbox}/board/data/scratch/k"
+    },
+    {
+      "id": "self-located-relative-tmp-root-joins-the-install-folder",
+      "covers": "relative tmp_root",
+      "override": null,
+      "root_path": null,
+      "kanban_root": null,
+      "board_cfg": null,
+      "install_cfg": {"tmp_root": "data/scratch"},
+      "expected": "{sandbox}/install/data/scratch/pgai_kanban_tmp"
+    },
+    {
+      "id": "override-beats-a-tilde-tmp-root",
+      "covers": "override",
+      "override": "{sandbox}/from-env",
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "~/scratch"},
+      "install_cfg": null,
+      "expected": "{sandbox}/from-env",
+      "expected_ignoring_override": "{sandbox}/home/scratch/pgai_kanban_tmp"
+    },
+    {
+      "id": "older-root-variable-reads-paths",
+      "covers": "root variable",
+      "override": null,
+      "root_path": null,
+      "older_root_variable": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "{sandbox}/configured"},
+      "install_cfg": {"tmp_root": "{sandbox}/self-located"},
+      "expected": "{sandbox}/configured/pgai_kanban_tmp"
+    },
+    {
+      "id": "root-path-beats-the-older-root-variable",
+      "covers": "root variable",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "older_root_variable": "{sandbox}/install",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "{sandbox}/configured"},
+      "install_cfg": {"tmp_root": "{sandbox}/self-located"},
+      "expected": "{sandbox}/configured/pgai_kanban_tmp"
+    },
+    {
+      "id": "tilde-root-path-starts-at-the-home-folder",
+      "covers": "root variable",
+      "override": null,
+      "root_path": "~/../board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "{sandbox}/configured"},
+      "install_cfg": {"tmp_root": "{sandbox}/self-located"},
+      "expected": "{sandbox}/configured/pgai_kanban_tmp",
+      "note": "every driver sets HOME to {sandbox}/home, so ~/../board is the board"
     }
   ]
 }

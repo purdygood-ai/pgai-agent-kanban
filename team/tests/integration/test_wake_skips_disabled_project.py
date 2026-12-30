@@ -5,6 +5,8 @@ A project projects.cfg sets ``enabled=false`` for is skipped by the wake
 loop -- every agent's wake and the overwatch wake -- with exactly one
 "disabled in projects.cfg (enabled=false) — skipped" line per firing, and
 nothing is dispatched, locked or begun for it. Its sibling keeps running.
+A refused spelling (``enabled = True``) is skipped the same way, its one
+skip line naming the value as written instead of ``enabled=false``.
 
 Every case drives the REAL production entry point (``bash
 scripts/wake/claude.sh --agent=...``) against a throwaway, self-contained
@@ -122,7 +124,7 @@ def _state(root: pathlib.Path, project: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "enabled_line", ["enabled=false", "enabled=False", "enabled= false ", "enabled = false   # parked until the audit"]
+    "enabled_line", ["enabled=false", "enabled= false ", "enabled = false   # parked until the audit"]
 )
 def test_wake_dispatches_for_the_enabled_project_only(tmp_path: pathlib.Path, enabled_line: str) -> None:
     root = _build_root(tmp_path, enabled_line)
@@ -139,16 +141,20 @@ def test_wake_dispatches_for_the_enabled_project_only(tmp_path: pathlib.Path, en
     assert not list((root / "locks").glob("*alpha*")), "no lock may be taken for a disabled project"
 
 
-def test_unrecognised_enabled_value_warns_once_and_leaves_the_project_disabled(tmp_path: pathlib.Path) -> None:
-    root = _build_root(tmp_path, "enabled = maybe   # unsure")
+@pytest.mark.parametrize("value", ["on", "True", "False"])
+def test_another_enabled_spelling_is_refused_and_leaves_the_project_disabled(tmp_path: pathlib.Path, value: str) -> None:
+    root = _build_root(tmp_path, f"enabled = {value}   # unsure")
 
     result, dispatched = _wake(tmp_path, root, "writer")
 
     out = result.combined
     assert result.returncode == 0, out
     assert dispatched == ["beta"], f"dispatch ledger {dispatched}\n{out}"
-    assert out.count("WARNING: enabled for 'alpha' is 'maybe'") == 1, out
-    assert out.count(_SKIP_LINE) == 1, out
+    assert "projects_cfg.enabled.not_a_boolean" in out, out
+    assert f"[project:alpha] enabled in {root / 'projects.cfg'} is '{value}'" in out, out
+    named = f"project alpha: disabled in projects.cfg (enabled={value}, which is not true or false) — skipped"
+    assert out.count(named) == 1, out
+    assert _SKIP_LINE not in out, out
     assert _state(root, "alpha") == "BACKLOG", out
 
 

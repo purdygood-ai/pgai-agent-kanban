@@ -54,15 +54,29 @@ Internal BUG-NNNN identifiers never appear in generated CHANGELOG output,
 and git commit ids, RC branch names and task ids are scrubbed from bug
 titles and Fixed lines the way the release notes scrub them.
 
+The release being cut. The release render runs before the release closes
+its bugs: a bug it fixes still reads ``## Status`` running with no
+``## Fixed In``, which would render as ``open``. Given the version being
+released and the project's tasks directory, regenerate() renders a bug as if
+its ``## Fixed In`` already named that version when its Status is running,
+its Fixed In is empty, and a DONE task of that version claims it
+(pgai_agent_kanban.cm.claimed_items, the rule the release close applies), so
+its Known Issues line reads ``fix pending next release`` (or ``fixed in`` a
+published version) exactly as the render after the close does. Nothing is
+written to the bug file for it. Without both, bugs render as their files say.
+
 Entry point:
     regenerate(repo_root, released_versions, published_manifest, bugs_dir,
-               extra_notes_dir=None, published_changelog=CHECKED_IN_CHANGELOG) -> str
+               extra_notes_dir=None, published_changelog=CHECKED_IN_CHANGELOG,
+               releasing=None, tasks_dir=None) -> str
 
 CLI (the release render; prints the CHANGELOG to stdout and writes each
 Public ID it assigns back to its bug file, live or archived):
-    python3 -m pgai_agent_kanban.cm.changelog_writer REPO_ROOT BUGS_DIR [VERSION ...]
+    python3 -m pgai_agent_kanban.cm.changelog_writer \\
+        [--releasing VERSION --tasks-dir TASKS_DIR] REPO_ROOT BUGS_DIR [VERSION ...]
     Versions are newest-first; omitted, they are discovered from
-    REPO_ROOT/release-notes/v*.md.
+    REPO_ROOT/release-notes/v*.md. --releasing and --tasks-dir are read
+    together; one alone is ignored with a warning on stderr.
 
 Cleanup entry point:
     remove_bogus_public_ids(bugs_dir, published_manifest) -> list[pathlib.Path]
@@ -150,6 +164,7 @@ except ImportError:
 # value or release-notes stem sorts low instead of failing the render. The
 # package root is on sys.path by this point (the block above guarantees it).
 from pgai_agent_kanban.archive.layout import CATEGORY_BUGS, archive_layout_for_category_dir  # noqa: E402
+from pgai_agent_kanban.cm.claimed_items import derive_shipped_item_ids_from_tasks  # noqa: E402
 from pgai_agent_kanban.lib.semver import version_sort_key as _parse_version  # noqa: E402
 from pgai_agent_kanban.task_status import read_section  # noqa: E402
 
@@ -345,9 +360,11 @@ def _parse_section_value(text: str, heading: str) -> str:
 
     Returns the stripped content of the section body, or "" if the section
     is absent or empty. Stops at the next ## heading or end of file. The
-    body is read by task_status.read_section, the one ## section reader.
+    body is read by task_status.read_section, the one ## section reader, in
+    its intake-file reading: a ``## `` line inside a closed fenced code
+    block is a sample, never the section; a fence never closed hides nothing.
     """
-    return read_section(text, heading) or ""
+    return read_section(text, heading, closed_fences=True) or ""
 
 
 def _first_sentence(text: str) -> str:
@@ -446,9 +463,10 @@ def parse_bug_file(path: pathlib.Path) -> BugRecord:
     """Parse a bug file and return a BugRecord.
 
     Fields absent from historical files are returned as empty strings.
-    The bug_id is inferred from the filename (BUG-NNNN prefix).
+    The bug_id is inferred from the filename (BUG-NNNN prefix). A byte that
+    is not UTF-8 reads as U+FFFD; the file is only read.
     """
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8", errors="replace")
 
     # Infer bug_id from filename
     filename = path.name  # e.g. "BUG-0023-tmux-split-flag.md"
@@ -819,12 +837,13 @@ def _bug_intersects_published(bug: BugRecord, published: list[str]) -> bool:
 def _write_public_id_to_bug_file(file_path: pathlib.Path, public_id: str) -> None:
     """Append or update the ## Public ID field in a bug file.
 
-    The file is rewritten only when :func:`_text_with_public_id` changes it.
+    The file is rewritten only when :func:`_text_with_public_id` changes it;
+    a byte in it that is not UTF-8 is written back as it was.
     """
-    text = file_path.read_text(encoding="utf-8")
+    text = file_path.read_text(encoding="utf-8", errors="surrogateescape")
     new_text = _text_with_public_id(text, public_id)
     if new_text != text:
-        file_path.write_text(new_text, encoding="utf-8")
+        file_path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
 
 
 def _text_with_public_id(text: str, public_id: str) -> str:
@@ -922,12 +941,13 @@ def _remove_public_id_from_bug_file(file_path: pathlib.Path) -> None:
 
     Leaves the ## Public ID heading in place (with blank body) so the
     section structure is preserved.  Idempotent: calling on a file that
-    already has a blank ## Public ID is a no-op (no bytes change).
+    already has a blank ## Public ID is a no-op (no bytes change). A byte
+    that is not UTF-8 is written back as it was.
     """
-    text = file_path.read_text(encoding="utf-8")
+    text = file_path.read_text(encoding="utf-8", errors="surrogateescape")
     new_text = _text_without_public_id(text)
     if new_text != text:
-        file_path.write_text(new_text, encoding="utf-8")
+        file_path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
 
 
 def _text_without_public_id(text: str) -> str:
@@ -1017,8 +1037,8 @@ def _render_known_issue(
             fix_clause = f"fixed in {pub_fix}"
         else:
             fix_clause = "fix pending next release"
-    elif bug.status in ("resolved", "closed", "fixed"):
-        # Resolved but Fixed In not yet written — treat as pending
+    elif bug.status in ("resolved", "closed", "fixed", "done"):
+        # Closed but Fixed In not yet written — treat as pending
         fix_clause = "fix pending next release"
     else:
         fix_clause = "open"
@@ -1284,6 +1304,16 @@ def _kept_published_lines(
 # ---------------------------------------------------------------------------
 
 
+def _as_fixed_by_release(bugs: list[BugRecord], claimed: set[str], releasing: str) -> list[BugRecord]:
+    """*bugs*, each one the release being cut fixes rendered with ``fixed_in``
+    set to *releasing*: its Status is running, its Fixed In is empty and its
+    identifier is in *claimed*. Every other record is returned as it is."""
+    return [
+        b._replace(fixed_in=releasing) if b.status == "running" and not b.fixed_in and b.bug_id in claimed else b
+        for b in bugs
+    ]
+
+
 def regenerate(
     repo_root: pathlib.Path,
     released_versions: list[str],
@@ -1291,6 +1321,8 @@ def regenerate(
     bugs_dir: pathlib.Path,
     extra_notes_dir: pathlib.Path | None = None,
     published_changelog: pathlib.Path | None = CHECKED_IN_CHANGELOG,
+    releasing: str | None = None,
+    tasks_dir: pathlib.Path | None = None,
 ) -> str:
     """Regenerate the full CHANGELOG.md content as a string.
 
@@ -1321,6 +1353,12 @@ def regenerate(
                          the default is repo_root/CHANGELOG.md. None means
                          nothing has been published: only the IDs persisted
                          in bug files are reserved, and no line is kept.
+        releasing: The version being released, with *tasks_dir*. A bug whose
+                   Status is running, whose Fixed In is empty and that a DONE
+                   task of this version claims renders as if its Fixed In
+                   named it (see the module docstring); its file is not
+                   changed for it. Ignored unless both are given.
+        tasks_dir: The project's tasks/ directory, read with *releasing*.
 
     Returns:
         The full text of the regenerated CHANGELOG.md.
@@ -1346,7 +1384,12 @@ def regenerate(
     published_artifact = read_published_changelog(published_changelog)
 
     # --- Load and parse bugs ---
-    all_bugs = load_bugs(bugs_dir, include_archive=True)
+    # The bugs the release being cut fixes, when it is named: they render as
+    # the render after the release closes them does.
+    fixed_by_release: set[str] = (
+        derive_shipped_item_ids_from_tasks(pathlib.Path(tasks_dir), releasing) if releasing and tasks_dir else set()
+    )
+    all_bugs = _as_fixed_by_release(load_bugs(bugs_dir, include_archive=True), fixed_by_release, releasing or "")
     bugs_by_id: dict[str, BugRecord] = {b.bug_id: b for b in all_bugs}
 
     # --- Warn on non-empty Affects values that do not parse as a version ---
@@ -1406,7 +1449,7 @@ def regenerate(
 
     # Reload bugs to pick up newly written Public IDs
     if new_ids:
-        all_bugs = load_bugs(bugs_dir, include_archive=True)
+        all_bugs = _as_fixed_by_release(load_bugs(bugs_dir, include_archive=True), fixed_by_release, releasing or "")
         bugs_by_id = {b.bug_id: b for b in all_bugs}
         disclosable = [b for b in all_bugs if _bug_intersects_published(b, published_manifest)]
 
@@ -1531,12 +1574,15 @@ def regenerate(
 def _main() -> None:
     """Minimal CLI: regenerate CHANGELOG.md to stdout.
 
-    Usage: python -m pgai_agent_kanban.cm.changelog_writer <repo_root> <bugs_dir> \\
+    Usage: python -m pgai_agent_kanban.cm.changelog_writer \\
+               [--releasing <version> --tasks-dir <tasks_dir>] <repo_root> <bugs_dir> \\
                [version1 version2 ...]
 
     This is the release render: a Public ID it assigns is written back to its
     bug file. A live project's bugs_dir brings its archived bugs with it (see
-    the module docstring).
+    the module docstring). --releasing and --tasks-dir name the release being
+    cut, so a bug it fixes renders as fixed; one without the other is ignored
+    with a warning on stderr.
 
     Versions are newest-first. If none are provided, they are discovered by
     scanning release-notes/vX.Y.Z.md files in the repo.
@@ -1556,7 +1602,26 @@ def _main() -> None:
         nargs="*",
         help="Release versions newest-first. Auto-discovered if omitted.",
     )
+    parser.add_argument(
+        "--releasing",
+        metavar="VERSION",
+        help="The version being released (vX.Y.Z), with --tasks-dir: a running bug with no Fixed In "
+        "that a DONE task of this version claims renders as fixed in it. No bug file is changed for it.",
+    )
+    parser.add_argument(
+        "--tasks-dir",
+        metavar="TASKS_DIR",
+        help="The project's tasks/ directory, read with --releasing.",
+    )
     args = parser.parse_args()
+    if bool(args.releasing) != bool(args.tasks_dir):
+        # Narrated, not refused: the render goes ahead as if neither was given.
+        print(
+            "changelog_writer: --releasing and --tasks-dir are read together; one alone is ignored and bugs "
+            "render as their files say. Give both, e.g. --releasing v1.2.3 --tasks-dir projects/demo/tasks",
+            file=sys.stderr,
+        )
+        args.releasing = args.tasks_dir = None
 
     repo_root = pathlib.Path(args.repo_root)
 
@@ -1576,7 +1641,8 @@ def _main() -> None:
         versions = [p.stem for p in found]
 
     bugs_dir = pathlib.Path(args.bugs_dir)
-    content = regenerate(repo_root, versions, published, bugs_dir)
+    tasks_dir = pathlib.Path(args.tasks_dir) if args.tasks_dir else None
+    content = regenerate(repo_root, versions, published, bugs_dir, releasing=args.releasing, tasks_dir=tasks_dir)
     sys.stdout.write(content)
 
 

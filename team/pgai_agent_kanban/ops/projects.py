@@ -30,7 +30,8 @@ is read or written: ``workflow_type`` must be one plain name -- it is then
 looked up by name among the ready plugins, never joined into a path first
 -- and ``git_remote``, ``dev_tree`` and ``git_repo``, which are written into
 project.cfg, may hold no newline or other control character (no injected
-section or key); ``dev_tree`` must also be absolute with no ``..`` segment.
+section or key); ``dev_tree`` must also be absolute with no ``..`` segment,
+and ``git_remote`` a remote name the later git steps accept.
 These refusals raise :class:`ProjectValueRefused` carrying the
 dual-channel ``<verb>.<field>_invalid`` block, which the REST routes return
 as HTTP 422 naming the field.
@@ -53,7 +54,7 @@ What each verb does
 
 ``add_project``
     Registers an existing ``projects/<name>/`` directory, or updates a
-    registered project's priority. A project directory with no
+    registered project's priority and colour. A project directory with no
     ``README.md`` gets the project README seeded, as ``create_project``
     seeds it, and one with no ``project.cfg`` (nor legacy ``PROJECT.cfg``)
     gets one rendered from the project.cfg template, as ``create_project``
@@ -97,6 +98,11 @@ CLI (``python3 -m pgai_agent_kanban.ops <verb> ...``; the verbs in
     add_project    --kanban-root=ROOT --project=NAME [--scripts-dir=DIR]
                    [--priority=P] [--color=C] [--no-migrate] [--dry-run]
     remove_project --kanban-root=ROOT --project=NAME [--force] [--dry-run]
+    base_branch_step --project-cfg=FILE --project=NAME [--remote=TEXT]
+
+``base_branch_step`` prints, one line each, the next step that says how
+the chain's base branch comes to exist (:func:`_base_branch_step`, with no
+dev tree given), for ``import-project.sh`` to print as its own step 2.
 
 An option left out takes the verb's default; ``--dev-tree=`` and
 ``--git-repo=`` given empty are refused, as the scripts refuse them.
@@ -128,14 +134,15 @@ from pgai_agent_kanban.cm.write_rc_state import (
     RELEASE_STATE_FIELDS,
     update_release_state_fields,
 )
-from pgai_agent_kanban.lib import ini
+from pgai_agent_kanban.lib import ini, temp_names
 from pgai_agent_kanban.lib.atomic_write import atomic_write
 from pgai_agent_kanban.lib.branch_prefix import branch_prefix_from_cfg
 from pgai_agent_kanban.lib.error_contract import format_error_contract, parse_error_contract
-from pgai_agent_kanban.lib.git_remote import DEFAULT_REMOTE_NAME
+from pgai_agent_kanban.lib.git_remote import DEFAULT_REMOTE_NAME, is_valid_remote_name
 from pgai_agent_kanban.lib.palette import load_default_palette
-from pgai_agent_kanban.lib.project_cfg import read_cfg_key, strip_one_quote_each_side
-from pgai_agent_kanban.lib.temp_root import resolve_temp_root
+from pgai_agent_kanban.lib.project_cfg import project_cfg_file, read_cfg_key
+from pgai_agent_kanban.lib.push_decision import push_to_remote_decision
+from pgai_agent_kanban.lib.temp_root import project_temp_dir, resolve_temp_root
 from pgai_agent_kanban.lib.version_ceiling import CEILING_DEFAULTS
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.env import resolve_kanban_root
@@ -168,7 +175,7 @@ __all__ = [
 ]
 
 #: The ops CLI verbs this module serves (``ops/__main__.py`` routes them here).
-CLI_VERBS: tuple[str, ...] = ("create_project", "add_project", "remove_project")
+CLI_VERBS: tuple[str, ...] = ("create_project", "add_project", "remove_project", "base_branch_step")
 
 # This file lives at <tree>/pgai_agent_kanban/ops/projects.py; <tree> is team/
 # in the repository and the install root in a live install. Templates,
@@ -433,7 +440,9 @@ def _project_header(line: str) -> str | None:
 # '#' or ';' comment, or a blank line.
 _FORMAT_SKIP_RE = re.compile(r"^[ \t\r\f\v]*([#;]|$)")
 _ANY_SECTION_RE = re.compile(r"^[ \t\r\f\v]*\[")
-_FIELD_RE = re.compile(r"^[a-z_]+[ \t\r\f\v]*=")
+# A key line: blanks, a lowercase-and-underscore key, blanks, "=". Blanks
+# before the key are ignored, as every registry reader ignores them.
+_FIELD_RE = re.compile(r"^[ \t\r\f\v]*[a-z_]+[ \t\r\f\v]*=")
 _LEADING_INT_RE = re.compile(r"^[ \t\r\f\v]*([+-]?[0-9]+)")
 # A priority projects_cfg_list sorts by its value: an optional sign, digits.
 _PLAIN_INT_RE = re.compile(r"[+-]?[0-9]+")
@@ -499,7 +508,7 @@ _CANONICAL_HEADER = """\
 # Format: INI-style with one [project:NAME] section per project.
 #
 # Fields per section:
-#   priority             — integer; lower = higher priority for wake-script iteration (required)
+#   priority             — integer; lower = higher priority for wake-script iteration (optional; absent or non-integer reads as 999, sorted last)
 #   description          — free-text description (optional)
 #   enabled              — true|false; default true (optional)
 #   dashboard_color      — hex color #RRGGBB for dashboard tag (optional)
@@ -536,11 +545,12 @@ class _Registry:
     # -- reading ------------------------------------------------------------
 
     def _read(self) -> str:
+        """The file's text; a byte that is not UTF-8 is kept as a surrogate escape for :meth:`_rewrite`."""
         try:
-            return self.path.read_text(encoding="utf-8")
+            return self.path.read_text(encoding="utf-8", errors="surrogateescape")
         except FileNotFoundError:
             return ""
-        except (OSError, UnicodeDecodeError) as exc:
+        except OSError as exc:
             raise IoError(f"ERROR: cannot read {self.path}: {exc}") from exc
 
     def exists(self) -> bool:
@@ -803,9 +813,9 @@ class _Registry:
     # -- writing ------------------------------------------------------------
 
     def _rewrite(self, text: str) -> None:
-        """Replace projects.cfg atomically, keeping its permission mode."""
+        """Replace projects.cfg atomically, keeping its permission mode and every byte :meth:`_read` escaped."""
         try:
-            atomic_write(self.path, text, prefix=".projects.cfg.", preserve_mode=True)
+            atomic_write(self.path, text, prefix=".projects.cfg.", errors="surrogateescape", preserve_mode=True)
         except OSError as exc:
             raise IoError(f"ERROR: failed to write {self.path}: {exc}") from exc
 
@@ -859,8 +869,12 @@ class _Registry:
         A new entry gets *priority* (the next free one when empty) and,
         when given, *color*; it is appended as an INI section or, in a
         colon-legacy registry, a ``name:priority[:color]`` line. For a
-        registered project only an existing ``priority=`` /
-        ``dashboard_color=`` line is rewritten, and only for a value given.
+        registered project only a value given is written: each ``priority``
+        / ``dashboard_color`` line of its INI section -- found by key, as the
+        readers find it, whatever the spacing around its ``=`` -- is
+        replaced by ``priority=<value>`` / ``dashboard_color=<value>``. A
+        *color* for a section with no ``dashboard_color`` line gets one,
+        directly after the section's priority line (else its header).
         """
         self.ensure()
         fmt = self.format()
@@ -870,16 +884,30 @@ class _Registry:
             lines = self.lines()
             if fmt == "ini":
                 in_target = False
+                has_color = False
+                header_index: int | None = None
+                priority_index: int | None = None
                 for index, line in enumerate(lines):
                     header = _project_header(line)
                     if header is not None:
                         in_target = header == name
+                        if in_target:
+                            header_index = index
                     elif _ANY_SECTION_RE.match(line):
                         in_target = False
-                    elif in_target and line.startswith("priority=") and priority:
-                        lines[index] = f"priority={priority}"
-                    elif in_target and line.startswith("dashboard_color=") and color:
-                        lines[index] = f"dashboard_color={color}"
+                    elif in_target and _FIELD_RE.match(line):
+                        key = _field(line)[0]
+                        if key == "priority":
+                            priority_index = index
+                            if priority:
+                                lines[index] = f"priority={priority}"
+                        elif key == "dashboard_color":
+                            has_color = True
+                            if color:
+                                lines[index] = f"dashboard_color={color}"
+                anchor = priority_index if priority_index is not None else header_index
+                if color and not has_color and anchor is not None:
+                    lines.insert(anchor + 1, f"dashboard_color={color}")
             else:
                 for index, line in enumerate(lines):
                     if _skippable(line):
@@ -1293,6 +1321,11 @@ _CFG_VALUE_RULE = (
     "control character, which would start a new key or section."
 )
 _DEV_TREE_RULE = "dev_tree must also be an absolute path with no '..' segment."
+# The rule git_remote_name is read by (lib.git_remote.is_valid_remote_name).
+_GIT_REMOTE_RULE = (
+    "git_remote must also be a git remote name every later git step accepts: letters, digits, "
+    "'.', '_' and '-', starting with a letter or digit; no '..', no trailing '.' or '.lock'."
+)
 
 
 def _installed_cli(kanban_root: PathLike | None, script: str, *args: str) -> str:
@@ -1423,6 +1456,8 @@ def check_create_values(
         then looked up by name among the ready plugins.
       - ``git_remote``, ``dev_tree``, ``git_repo``: no newline or other
         control character (``control_character_fault``).
+      - ``git_remote``: a remote name the later git steps accept
+        (``lib.git_remote.is_valid_remote_name``).
       - ``dev_tree``: absolute, with no ``..`` segment.
 
     Args:
@@ -1478,13 +1513,19 @@ def check_create_values(
                 reason = "is not an absolute path"
             elif ".." in pathlib.PurePath(value).parts:
                 reason = "contains a '..' segment"
+        if reason is None and field == "git_remote" and not is_valid_remote_name(value):
+            reason = f"'{value}' is not a valid git remote name"
         if reason is None:
             continue
-        rule = f"{_CFG_VALUE_RULE} {_DEV_TREE_RULE}" if field == "dev_tree" else _CFG_VALUE_RULE
+        rule = {
+            "dev_tree": f"{_CFG_VALUE_RULE} {_DEV_TREE_RULE}",
+            "git_remote": f"{_CFG_VALUE_RULE} {_GIT_REMOTE_RULE}",
+        }.get(field, _CFG_VALUE_RULE)
         # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by
         # design -- the value is written verbatim into project.cfg, where a
         # newline starts a new key or section (a whole [release] block),
-        # and dev_tree names the repository every release acts on.
+        # dev_tree names the repository every release acts on, and a
+        # git_remote outside the remote-name rule stops every later git step.
         # CENSUS-ANCHOR: projects-cfg-value-invalid-01
         raise _value_refusal(field, reason, rule, retry(*examples[field], "--dry-run"))
 
@@ -1558,41 +1599,68 @@ def _readme_guide_pointer(root: str) -> str:
     return f'What each field controls and what to write: {root}/docs/OPERATIONS.md, "The project README"'
 
 
-def _base_branch_step(cfg_file: str, name: str, remote: str, dev_tree: str) -> list[str]:
+def _base_branch_step(
+    cfg_file: str, name: str, remote: str, dev_tree: str, *, offer_no_remote: bool = False
+) -> list[str]:
     """The create-project next step that says how the chain's base branch comes to exist.
 
     Returns the step's lines without its number: the title first, then its
     indented continuation lines (:func:`_numbered_steps` numbers it).
 
-    Read from the project.cfg just written. A project that pushes
-    (``push_to_remote`` anything but the exact value ``false``, one
-    surrounding double quote stripped, as the push sites read it) is told to
-    run ``init-project-git-repo.sh``, which creates the base branch and
-    pushes it to *remote* (``origin`` when blank). A local-only project
-    (``push_to_remote = false``) is told to create ``<branch_prefix>main``
-    in its dev tree instead, since that script always pushes: with
-    *dev_tree* given the ``git -C`` command is printed whole, otherwise the
-    ``git branch`` to run inside the tree the project.cfg step (step 1,
-    printed whenever *dev_tree* was not given) names.
+    Read from the project.cfg just written, by the push decision's own rule
+    (:func:`pgai_agent_kanban.lib.push_decision.push_to_remote_decision`,
+    one surrounding double quote stripped). A project the release pushes
+    for (``push_to_remote`` absent, blank or ``true``) is told to run
+    ``init-project-git-repo.sh``, which creates the base branch and pushes
+    it to *remote* (``origin`` when blank). Any other project is told to
+    create ``<branch_prefix>main`` in its dev tree instead, since that
+    script always pushes: ``push_to_remote = false``, or a value the push
+    decision refuses (``on``, ``yes``, ``True``), which the step names so
+    the operator can set it to ``true`` or ``false``; the refusal itself is
+    not printed. With *dev_tree* given the ``git -C`` command is printed
+    whole, otherwise the ``git branch`` to run inside the tree the
+    project.cfg step (step 1, printed whenever *dev_tree* was not given)
+    names.
+
+    With *offer_no_remote* (create-project given no git repo URL), a project
+    the release pushes for is offered both ways as a choice: the pushing one,
+    and for a project without a remote, ``push_to_remote = false`` and the
+    same local branch command.
     """
     path = pathlib.Path(cfg_file)
-    push = strip_one_quote_each_side(read_cfg_key(path, "project", "push_to_remote"), '"')
-    if push != "false":
+    answer = push_to_remote_decision(path, name, report=False)
+    main_branch = f"{branch_prefix_from_cfg(path)}main"
+    if answer.may_push and offer_no_remote:
+        return [
+            f"Create the chain's base branch {main_branch} (run once, before first release), one of:",
+            f"     a. With a remote: push the base branches to {remote.strip() or DEFAULT_GIT_REMOTE}:",
+            f"          init-project-git-repo.sh --project {name}",
+            "     b. Without a remote: set push_to_remote = false in project.cfg, then",
+            f"          {_local_branch_command(main_branch, dev_tree)}",
+        ]
+    if answer.may_push:
         return [
             f"Push the chain's base branches to {remote.strip() or DEFAULT_GIT_REMOTE} "
             "(run once, before first release):",
             f"     init-project-git-repo.sh --project {name}",
         ]
-    main_branch = f"{branch_prefix_from_cfg(path)}main"
+    if answer.error:
+        why = f"push_to_remote = {answer.value} is not true or false, so nothing is pushed until it is set to one"
+    else:
+        why = "push_to_remote = false, so nothing is pushed"
     lines = [
         f"Create the chain's base branch {main_branch} in the dev tree (run once, before first",
-        "     release; push_to_remote = false, so nothing is pushed):",
+        f"     release; {why}):",
     ]
-    if dev_tree:
-        lines.append(f"     git -C {shlex.quote(dev_tree)} branch {main_branch}")
-    else:
-        lines.append(f"     cd into the dev_tree_path set in step 1, then: git branch {main_branch}")
+    lines.append(f"     {_local_branch_command(main_branch, dev_tree)}")
     return lines
+
+
+def _local_branch_command(main_branch: str, dev_tree: str) -> str:
+    """How to create *main_branch* in the dev tree: ``git -C`` whole for a known *dev_tree*, else where to run it."""
+    if dev_tree:
+        return f"git -C {shlex.quote(dev_tree)} branch {main_branch}"
+    return f"cd into the dev_tree_path set in step 1, then: git branch {main_branch}"
 
 
 def _numbered_steps(steps: list[list[str]]) -> list[str]:
@@ -1609,12 +1677,17 @@ def _create_next_steps(root: str, project_dir: str, name: str, remote: str, dev_
     The project.cfg step names only the location values the call did not
     give (``dev_tree_path`` for no *dev_tree*, ``git_repo_url`` for no
     *git_repo*) and is left out when both were given; the steps after it
-    are numbered on from there.
+    are numbered on from there. With no *git_repo* that step says a project
+    without a remote leaves ``git_repo_url`` empty, and the base-branch step
+    offers the way without a remote beside the pushing one.
     """
     unset = [key for key, value in (("dev_tree_path", dev_tree), ("git_repo_url", git_repo)) if not value]
     steps: list[list[str]] = []
     if unset:
-        steps.append([f"Edit project.cfg to set {' and '.join(unset)}:", f"     $EDITOR {project_dir}/project.cfg"])
+        cfg_step = [f"Edit project.cfg to set {' and '.join(unset)}:", f"     $EDITOR {project_dir}/project.cfg"]
+        if not git_repo:
+            cfg_step.append("     (a project without a remote leaves git_repo_url empty)")
+        steps.append(cfg_step)
     steps += [
         [
             "Fill in the project README -- this project's test runners, lints, coding",
@@ -1622,7 +1695,7 @@ def _create_next_steps(root: str, project_dir: str, name: str, remote: str, dev_
             f"     $EDITOR {project_dir}/{_PROJECT_README}",
             f"     {_readme_guide_pointer(root)}",
         ],
-        _base_branch_step(f"{project_dir}/project.cfg", name, remote, dev_tree),
+        _base_branch_step(f"{project_dir}/project.cfg", name, remote, dev_tree, offer_no_remote=not git_repo),
         [f"Drop requirements docs in: {project_dir}/requirements/"],
         [
             "The chain runs immediately (ceilings are operator checkpoints).",
@@ -1951,7 +2024,8 @@ def create_project(
     3. *dev_tree* / *git_repo* given (not None) are not empty.
     4. :func:`check_create_values`: the workflow type is one plain name;
        *git_remote*, *dev_tree* and *git_repo* hold no newline or other
-       control character; *dev_tree* is absolute with no ``..`` segment
+       control character; *dev_tree* is absolute with no ``..`` segment;
+       *git_remote* is a remote name the later git steps accept
        (``create_project.<field>_invalid``, dual-channel).
     5. *project* is given and satisfies the project-name rule
        (``ini.project_name_rule``) -- before any filesystem access. A *dev_tree* that does not exist only warns.
@@ -1984,9 +2058,11 @@ def create_project(
     location values the call did not give (*dev_tree*, *git_repo*), to fill
     the README in, and how the chain's base branch comes to exist: for a project that
     pushes, ``init-project-git-repo.sh``, naming the remote it pushes to
-    (*git_remote*, or ``origin`` when it is None or blank); for one whose
-    project.cfg sets ``push_to_remote = false``, a local ``git branch`` of
-    ``<branch_prefix>main`` instead (:func:`_base_branch_step`).
+    (*git_remote*, or ``origin`` when it is None or blank), and with no
+    *git_repo* also, as the other choice, ``push_to_remote = false`` and a
+    local ``git branch`` of ``<branch_prefix>main``; for one whose
+    project.cfg sets ``push_to_remote = false``, the local ``git branch``
+    alone (:func:`_base_branch_step`).
 
     Args:
         ctx:           Kanban root.
@@ -2248,7 +2324,10 @@ def add_project(
     A project not yet registered is added at *priority* (default: the next
     free one) with *color* (default: the next unused palette entry). A
     registered project is updated only when *priority* differs from its
-    current one. projects.cfg is created with its INI header when missing
+    current one or *color* from its own ``dashboard_color`` (compared
+    case-insensitively; a section with none differs from any colour), and
+    only the value that differs is written; the plan line names each new
+    value. projects.cfg is created with its INI header when missing
     -- with *dry_run* too, which otherwise only prints the plan -- and a
     colon-legacy registry is migrated to INI before writing unless
     *no_migrate*.
@@ -2269,8 +2348,8 @@ def add_project(
     path, a dangling link included -- is never touched, and the file is
     created exclusively, so one appearing meanwhile is left as it is.
     Nothing else under the project directory is written. A registered
-    project at its current priority with a README and a project config
-    already present has nothing to do.
+    project whose given priority and colour are already in place, with a
+    README and a project config already present, has nothing to do.
 
     Args:
         ctx:         Kanban root.
@@ -2333,8 +2412,15 @@ def add_project(
                 f"ERROR: project '{name}' is registered in {registry.path} without a priority line.\n"
                 f"       Add 'priority=N' under [project:{name}] and re-run add-project.sh."
             )
-        if prio and current != prio:
-            _say(f"  Already registered at priority={current}; will update to {prio}")
+        current_colour = registry.raw_color(name) or ""
+        new_prio = prio if prio and current != prio else ""
+        new_colour = colour if colour and current_colour.lower() != colour.lower() else ""
+        if new_prio or new_colour:
+            plan = [f"will update to {new_prio}"] if new_prio else []
+            if new_colour:
+                plan.append(f"will update color to {new_colour} (was {current_colour or 'unset'})")
+            _say(f"  Already registered at priority={current}; {'; '.join(plan)}")
+            prio, colour = new_prio, new_colour
         elif readme_source is None and cfg_text is None:
             _say(f"  Already registered at priority={current}; nothing to do.")
             return ProjectOutcome("add_project", name, pathlib.Path(project_dir), dry_run=dry_run, priority=current)
@@ -2412,24 +2498,30 @@ def _refuse_active_rc(kanban_root: PathLike, name: str, release_state: pathlib.P
     """Refuse removing a project that has a release in flight, whatever *force* says.
 
     The Active RC is read through ``cm.read_state_field`` (validated): an
-    RC recorded there, or a field that does not validate, refuses with exit
-    code 2 before anything is changed. The remedies name the installed
-    scripts under *kanban_root*.
+    RC recorded there, a field that does not validate, or a file that cannot
+    be read or decoded as UTF-8 refuses with exit code 2 before anything is
+    changed. The remedies name the installed scripts under *kanban_root*.
     """
     retry = _installed_cli(kanban_root, "remove-project.sh", "--project", name)
     try:
         active_rc = read_release_state_field(str(release_state), "Active RC")
-    except ReleaseStateValidationError as exc:
+    except (ReleaseStateValidationError, UnicodeDecodeError, OSError) as exc:
+        if isinstance(exc, ReleaseStateValidationError):
+            reason, repair = _contract_message(exc), "Set the Active RC field"
+        else:
+            reason = f"{release_state} could not be read ({exc})"
+            repair = "Rewrite the damaged bytes as UTF-8 and set the Active RC field"
         # BLOCK-WORTHY (docs/blocking-site-census.md): an Active RC field
-        # that does not validate may be hiding a release in flight, and
-        # removing the project would discard it -- refuse rather than guess.
+        # that does not validate, or a file that cannot be read, may be
+        # hiding a release in flight, and removing the project would discard
+        # it -- refuse rather than guess.
         # CENSUS-ANCHOR: projects-remove-active-rc-invalid-01
         raise ProjectRefusal(
             format_error_contract(
                 "remove_project.release_state_invalid",
                 f"remove-project.sh: cannot tell whether project '{name}' has a release in "
-                f"flight: {_contract_message(exc)}. Nothing was changed.",
-                f"Set the Active RC field in {release_state} to none (or to the open "
+                f"flight: {reason}. Nothing was changed.",
+                f"{repair} in {release_state} to none (or to the open "
                 f"RC's version, e.g. v1.2.3), then re-run {retry}",
             ),
             exit_code=2,
@@ -2458,11 +2550,57 @@ def _refuse_active_rc(kanban_root: PathLike, name: str, release_state: pathlib.P
 _LOCK_STARVATION_RELATIVE = pathlib.PurePosixPath("locks") / "lock-starvation"
 
 
+def _configured_temp_dir(ctx: OpsContext, project: str, temp_root: str) -> str:
+    """The real path of the folder *project*'s ``[project] temp_dir`` names, or ``""`` when it names none.
+
+    Joined to *temp_root* as pp_load_config joins it (``<temp root>/<temp_dir>``),
+    then every link and ``..`` resolved. The folder need not exist.
+    """
+    cfg = project_cfg_file(ctx.project_root(project))
+    value = read_cfg_key(cfg, "project", "temp_dir") if cfg is not None else ""
+    return os.path.realpath(f"{temp_root}/{value}") if value else ""
+
+
+def _one_holds_the_other(first: str, second: str) -> bool:
+    return os.path.commonpath([first, second]) in (first, second)
+
+
+def _own_configured_temp_dir(ctx: OpsContext, name: str, temp_root: str) -> str:
+    """The folder *name*'s ``temp_dir`` names when it is *name*'s alone, else ``""``.
+
+    It is only when its real path lies inside the temp root (never the root
+    itself, never through a link that leads out of it), its first part there
+    is none of the kanban's own temp names (``projects``, ``pollution``,
+    ``worktrees`` ...: :func:`pgai_agent_kanban.lib.temp_names.lookup`), and
+    it neither holds nor lies in the folder another project's ``temp_dir``
+    names (a ``temp_dir = .`` there holds every folder).
+    """
+    folder = _configured_temp_dir(ctx, name, temp_root)
+    if not folder:
+        return ""
+    relative = os.path.relpath(folder, os.path.realpath(temp_root))
+    first = relative.split(os.sep, 1)[0]
+    if first in (os.curdir, os.pardir) or temp_names.lookup(first) is not None:
+        return ""
+    projects_dir = ctx.kanban_root / "projects"
+    for sibling in sorted(projects_dir.iterdir()) if projects_dir.is_dir() else ():
+        if sibling.name != name and sibling.is_dir():
+            theirs = _configured_temp_dir(ctx, sibling.name, temp_root)
+            if theirs and _one_holds_the_other(folder, theirs):
+                return ""
+    return folder
+
+
 def _project_leftovers(ctx: OpsContext, name: str) -> list[str]:
     """What the kanban keeps for *name* outside ``projects/<name>/``, for ``force`` to delete.
 
-    Its temp subtree ``<temp root>/projects/<name>`` (the temp root
-    pgai_project_temp_dir joins it to); each
+    Its temp subtree, this install's folder for *name* under the temp root
+    (:func:`~pgai_agent_kanban.lib.temp_root.project_temp_dir`, the folder
+    pgai_project_temp_dir gives: ``<temp root>/projects/<name>``, or
+    ``<name>@<hash>`` when another install's project of the same name owns
+    that one, which is then left alone); the folder its ``[project]
+    temp_dir`` setting names, when that one is *name*'s alone
+    (:func:`_own_configured_temp_dir`); each
     ``locks/wake-batch-<agent>-<name>.record`` guard record and
     ``.lock`` step lock whose own ``op`` (or its sibling's) names *name*
     (wake_batch_guard.sh); its ``locks/lock-starvation/<name>/``
@@ -2475,7 +2613,11 @@ def _project_leftovers(ctx: OpsContext, name: str) -> list[str]:
     from pgai_agent_kanban.container.lifecycle import task_liveness_dir
 
     root = ctx.kanban_root
-    found = [os.path.join(resolve_temp_root(root), "projects", name), str(root / _LOCK_STARVATION_RELATIVE / name)]
+    temp_root = resolve_temp_root(root)
+    found = [project_temp_dir(temp_root, name, root), str(root / _LOCK_STARVATION_RELATIVE / name)]
+    configured = _own_configured_temp_dir(ctx, name, temp_root)
+    if configured:
+        found.append(configured)
     locks_dir = str(root / "locks")
     for entry in sorted(os.listdir(locks_dir)) if os.path.isdir(locks_dir) else ():
         stem = entry.removesuffix(".record").removesuffix(".lock")
@@ -2511,18 +2653,24 @@ def remove_project(
     ``remove_project.release_state_invalid``).
 
     With *force* the kanban's other pieces of the project go too: its temp
-    subtree, guard records and task-liveness records (:func:`_project_leftovers`).
+    subtree, the folder its ``temp_dir`` setting names when that folder is
+    its alone, guard records and task-liveness records (:func:`_project_leftovers`).
     Without *force* the project directory is left in place. Removing a
     project that is not registered is a no-op for the registry, so a second
-    call succeeds. A colon-legacy projects.cfg (or a missing one) gets a
-    warning suggesting migration.
+    call succeeds: ``+ projects.cfg updated`` is printed only when the name
+    was registered, and the left-in-place lines only when the directory
+    exists. A name with no registry entry, no directory and nothing for
+    *force* to delete prints one line saying nothing was changed, naming
+    the registered projects, and exits 0. Unregistering from a colon-legacy
+    projects.cfg gets a warning suggesting migration.
 
     Args:
         ctx:     Kanban root.
         project: Project name. Not resolved by prefix: a project no longer
                  registered must still be nameable.
         force:   Also delete ``projects/<project>/`` and the project's
-                 temp subtree, guard and task-liveness records.
+                 temp subtree, its configured temp folder, guard and
+                 task-liveness records.
         dry_run: Print the plan only.
 
     Returns:
@@ -2548,15 +2696,26 @@ def remove_project(
     dir_exists = os.path.isdir(project_dir)
     _say(f"Removing project: {name}")
     leftovers = _project_leftovers(ctx, name) if force else []
+    registered = registry.has(name)
+    if not (registered or dir_exists or leftovers):
+        known = ", ".join(registered_project_names(root)) or "none"
+        _say(
+            f"  - nothing named '{name}' is registered or on disk; nothing was changed "
+            f"(registered projects: {known})",
+            "",
+            "[DRY-RUN] No changes will be made." if dry_run else "Done.",
+        )
+        return ProjectOutcome("remove_project", name, pathlib.Path(project_dir), dry_run=dry_run)
     if force:
         if dir_exists:
             _say(f"  - will DELETE: {project_dir}")
         else:
             _say(f"  - directory absent: {project_dir} (skipping delete)")
         _say(*(f"  - will DELETE: {path}" for path in leftovers))
-    else:
+    elif dir_exists:
         _say(f"  - directory will be left in place: {project_dir}", "  - to fully delete, re-run with --force")
-    registered = registry.has(name)
+    else:
+        _say(f"  - directory absent: {project_dir}")
     if registered:
         if fmt == "colon-legacy":
             _say("  - will unregister from projects.cfg (colon-legacy: removes matching line)")
@@ -2570,16 +2729,17 @@ def remove_project(
         _say("[DRY-RUN] No changes will be made.")
         return ProjectOutcome("remove_project", name, pathlib.Path(project_dir), dry_run=True)
 
-    if fmt == "colon-legacy":
-        _warn(
-            "WARNING: projects.cfg is in colon-legacy format.",
-            f"WARNING: Removal will delete the matching colon-format line for '{name}'.",
-            "WARNING: Consider migrating to INI format: scripts/migrate/projects-cfg.sh",
-        )
-    registry.remove(name)
-    _say("  + projects.cfg updated")
+    if registered:
+        if fmt == "colon-legacy":
+            _warn(
+                "WARNING: projects.cfg is in colon-legacy format.",
+                f"WARNING: Removal will delete the matching colon-format line for '{name}'.",
+                "WARNING: Consider migrating to INI format: scripts/migrate/projects-cfg.sh",
+            )
+        registry.remove(name)
+        _say("  + projects.cfg updated")
 
-    deleted = False
+    deleted = removed_leftover = False
     if force and os.path.isdir(project_dir):
         try:
             shutil.rmtree(project_dir)
@@ -2599,9 +2759,12 @@ def remove_project(
             # The project is already unregistered and its directory gone.
             _warn(f"WARNING: cannot delete {path}: {exc}; remove it by hand")
             continue
+        removed_leftover = True
         _say(f"  + deleted: {path}")
-    _say("", "Done.")
-    return ProjectOutcome("remove_project", name, pathlib.Path(project_dir), changed=True, deleted=deleted)
+    changed = registered or deleted or removed_leftover
+    # A blank line closes the "+" lines; with none printed, the plan's own blank line does.
+    _say(*(["", "Done."] if changed else ["Done."]))
+    return ProjectOutcome("remove_project", name, pathlib.Path(project_dir), changed=changed, deleted=deleted)
 
 
 # ---------------------------------------------------------------------------
@@ -2660,6 +2823,17 @@ def _cli_parser(verb: str) -> argparse.ArgumentParser:
     return parser
 
 
+def _base_branch_step_cli(argv: list[str]) -> int:
+    """Print :func:`_base_branch_step` for one project.cfg and no dev tree, one line each."""
+    parser = argparse.ArgumentParser(prog="python3 -m pgai_agent_kanban.ops base_branch_step", add_help=False)
+    parser.add_argument("--project-cfg", required=True, help="the project.cfg the step is read from (required)")
+    parser.add_argument("--project", required=True, help="the project name init-project-git-repo.sh is given")
+    parser.add_argument("--remote", default="", help=f"the remote the step names (default: {DEFAULT_GIT_REMOTE})")
+    opts = parser.parse_args(argv)
+    print("\n".join(_base_branch_step(opts.project_cfg, opts.project, opts.remote, "")))
+    return 0
+
+
 def _cli_main(argv: list[str] | None = None) -> int:
     """Run one registry verb from the command line (see the module docstring).
 
@@ -2674,6 +2848,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
         print(f"projects: VERB must be one of: {', '.join(CLI_VERBS)}", file=sys.stderr)
         return 1
     verb = args[0]
+    if verb == "base_branch_step":
+        return _base_branch_step_cli(args[1:])
     opts = _cli_parser(verb).parse_args(args[1:])
     ctx = OpsContext(kanban_root=pathlib.Path(opts.kanban_root))
     try:

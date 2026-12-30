@@ -74,7 +74,7 @@ _wd_is_safeguard_refusal() {
 
   # Exclusion list: timeout / network / auth / rate-limit signatures.
   if grep -qiE \
-    'time(d)?[[:space:]]*out|ETIMEDOUT|connection[[:space:]]+(refused|reset)|network[[:space:]]+error|ECONNREFUSED|getaddrinfo|name[[:space:]]+resolution|auth(entication)?[[:space:]]+(failed|error)|unauthorized|invalid[[:space:]]+api[[:space:]]+key|\b401\b|rate[[:space:]-]*limit|\b429\b|quota[[:space:]]+exceeded|overloaded' <<< "$_sr_text"; then
+    'time(d)?[[:space:]]*out|ETIMEDOUT|connection[[:space:]]+(refused|reset|error)|unable[[:space:]]+to[[:space:]]+connect|network[[:space:]]+error|ECONNREFUSED|getaddrinfo|name[[:space:]]+resolution|auth(entication)?[[:space:]_]+(failed|error)|unauthorized|invalid[[:space:]]+api[[:space:]]+key|\b401\b|rate[[:space:]_-]*limit|\b429\b|quota[[:space:]]+exceeded|overloaded' <<< "$_sr_text"; then
     return 1
   fi
 

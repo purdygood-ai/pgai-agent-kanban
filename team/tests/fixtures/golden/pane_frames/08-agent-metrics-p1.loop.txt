@@ -10,5 +10,4 @@
 [K
 [2mproject-a  not built[0m[K
 [2mproject-b  not built[0m[K
-[K
-[J
+[K[J

@@ -75,6 +75,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except RuntimeError as exc:
             sys.stderr.write(f"pgai_agent_kanban.lib.dev_tree: {exc}; pass --kanban-cfg FILE\n")
             return 1
+    # A byte of the configured path that is not UTF-8 is printed back as that byte.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="surrogateescape")
     sys.stdout.write(global_dev_tree(kanban_root, kanban_cfg=args.kanban_cfg))
     return 0
 

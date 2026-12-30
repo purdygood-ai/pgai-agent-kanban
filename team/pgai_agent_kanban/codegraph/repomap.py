@@ -85,7 +85,7 @@ from pgai_agent_kanban.codegraph import query
 from pgai_agent_kanban.codegraph.census import resolve_budgets
 from pgai_agent_kanban.codegraph.model import Node, NodeKind
 
-__all__ = ["DEFAULT_BUDGET_LINES", "QUESTION", "map_lines", "repo_map"]
+__all__ = ["DEFAULT_BUDGET_LINES", "QUESTION", "map_lines", "one_line", "repo_map"]
 
 #: The budget when none is given and the project's ``map_budget_lines`` is not positive.
 DEFAULT_BUDGET_LINES = 200
@@ -226,9 +226,18 @@ def repo_map(
         graph.close()
 
 
+def one_line(text: str) -> str:
+    """*text* (a file name, say) as one printable line: each character that is not printable, a line break or a
+    tab among them, written as its escape (``\\n``, ``\\t``, ``\\x1b``); any other text is returned as it is."""
+    if text.isprintable():
+        return text
+    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text)
+
+
 def _entry_line(entry: dict[str, Any]) -> str:
-    """``kind qualified_name file:line``, then the signature when there is one."""
-    line = f"{entry['kind']} {entry['qualified_name']} {entry['file']}:{entry['line']}"
+    """``kind qualified_name file:line``, then the signature when there is one; the qualified name (made from the
+    file name for a module) and the file name each on one line."""
+    line = f"{entry['kind']} {one_line(entry['qualified_name'])} {one_line(entry['file'])}:{entry['line']}"
     return f"{line} {entry['signature']}" if entry["signature"] else line
 
 

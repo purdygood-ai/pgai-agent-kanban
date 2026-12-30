@@ -15,8 +15,11 @@ so neither stops the project on its own:
     runs on a ship-policy HALT), and writes one operator inbox entry naming
     every conflicting path either way. ``outcome=cancelled`` means the RC
     is gone and its cargo is back in the queue: the release exits without a
-    HALT. ``outcome=halt`` means no row matched or the cancel failed, and
-    the release writes its trigger 5 HALT with the reason.
+    HALT. ``outcome=halt`` means no row matched, the cancel failed, or the
+    remote's RC branch holds commits the dev tree's lacks that cannot be
+    taken in as a fast-forward (they are taken in first when they can, so
+    the entry's tip holds them), and the release writes its trigger 5 HALT
+    with the reason.
 
 ``tag-on-remote`` (trigger 7)
     The release tag is already on the remote, so the release stops before
@@ -50,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import pathlib
 import shlex
 import sys
@@ -62,19 +66,34 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.cm.bundle_family import (  # noqa: E402
+    find_bundle_file,
+    is_generated_bundle,
+    parse_bundled_item_basenames,
+)
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 from pgai_agent_kanban.lib.version_arg import RELEASE_VERSION_HELP, checked_release_version  # noqa: E402
 from pgai_agent_kanban.ops.context import OpsContext  # noqa: E402
 from pgai_agent_kanban.ops.errors import ContractError  # noqa: E402
 from pgai_agent_kanban.overwatch import inbox as operator_inbox  # noqa: E402
 from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command  # noqa: E402
-from pgai_agent_kanban.overwatch.resolution_stage import cancel_landed, resolve_squash_conflict  # noqa: E402
+from pgai_agent_kanban.overwatch.resolution_stage import (  # noqa: E402
+    REQUIREMENTS_RETURNED_TO_OPEN,
+    _decline,
+    _git_line,
+    _take_remote_rc_commits,
+    abandoned_branch_name,
+    cancel_landed,
+    find_rc_task_ids,
+    resolve_squash_conflict,
+)
 
 __all__ = [
     "OUTCOME_CANCELLED",
     "OUTCOME_HALT",
     "ReleaseResolveError",
     "SquashConflictResult",
+    "abandoned_branch_name",
     "resolve_squash_conflict_for_release",
     "write_tag_on_remote_entry",
 ]
@@ -83,6 +102,10 @@ __all__ = [
 OUTCOME_CANCELLED = "cancelled"
 #: The squash conflict was not resolved: the release writes its trigger 5 HALT.
 OUTCOME_HALT = "halt"
+
+#: The intake items a requirements file lists that the cancel drill returns to
+#: open with it: discovery's bug and priority items.
+_LISTED_ITEM_PREFIXES = ("BUG-", "PRIORITY-")
 
 #: The longest path list an inbox question quotes in full; longer lists end
 #: with a count of the rest (every path is still named on the release's own
@@ -147,6 +170,71 @@ def _write_entry(ctx: OpsContext, project: str, **fields) -> tuple:
     return entry.entry_id, None
 
 
+def _backticked_sequence(commands: list) -> str:
+    """``a``, ``b`` and then ``c`` -- each command in backticks, in order."""
+    quoted = [f"`{command}`" for command in commands]
+    if len(quoted) == 1:
+        return quoted[0]
+    return ", ".join(quoted[:-1]) + f" and then {quoted[-1]}"
+
+
+def _return_work_answer(ctx: OpsContext, project: str, version: str) -> str:
+    """The sentence of a declined squash conflict's entry that cancels *version* and returns its work.
+
+    Gives the commands, in the order to run them and each with its real key,
+    that leave the release's work as the automatic drill leaves it, for the
+    kind of file the release was built from:
+
+    - an operator's own requirements file (no ``## Bundled Items``, or one
+      listing ride-along bugs): ``cancel-rc.sh``; ``wontdo.sh`` for each open
+      task of the release (find_rc_task_ids, the set the drill closes);
+      ``reset.sh`` for the file, then for each bug or priority it lists;
+      then ``unhalt.sh``. ``unwind-rc.sh`` is never offered here: it closes
+      the requirements file itself.
+    - a generated bundle: ``unwind-rc.sh --confirm``, which needs the HALT in
+      place and an Active RC, cancels the RC, closes its tasks and the bundle
+      and returns the listed items to open; then ``unhalt.sh``.
+    - no requirements file for *version*: ``cancel-rc.sh`` and ``unhalt.sh``.
+    """
+    root = ctx.kanban_root
+    cancel_cmd = installed_script_command(root, "cm/cancel-rc.sh", "--project", project, "--key", version, "--yes")
+    unhalt_cmd = installed_script_command(root, "unhalt.sh", "--project", project)
+    requirements_file = find_bundle_file(str(ctx.requirements_dir(project)), version)
+    if not requirements_file:
+        return f"To rebundle the cargo, run `{cancel_cmd}` and then `{unhalt_cmd}`."
+    requirements_key = os.path.splitext(os.path.basename(requirements_file))[0]
+    if is_generated_bundle(requirements_file):
+        unwind_cmd = installed_script_command(
+            root, "unwind-rc.sh", "--project", project, "--key", version, "--confirm"
+        )
+        return (
+            f"To cancel the RC and return its cargo for rebundling, run `{unwind_cmd}` and then `{unhalt_cmd}`: "
+            f"the unwind needs the HALT in place, cancels the RC, closes its tasks WONT-DO, closes the bundle "
+            f"{requirements_key} wont-do and returns every item it lists to open. cancel-rc.sh alone returns none "
+            "of that work."
+        )
+    task_ids = find_rc_task_ids(str(ctx.tasks_dir(project)), version)
+    listed = sorted(
+        {
+            os.path.splitext(name)[0]
+            for name in parse_bundled_item_basenames(requirements_file)
+            if name.startswith(_LISTED_ITEM_PREFIXES)
+        }
+    )
+    commands = [cancel_cmd]
+    commands += [installed_script_command(root, "wontdo.sh", "--project", project, "--key", t) for t in task_ids]
+    commands += [installed_script_command(root, "reset.sh", "--project", project, "--key", requirements_key)]
+    commands += [installed_script_command(root, "reset.sh", "--project", project, "--key", key) for key in listed]
+    commands.append(unhalt_cmd)
+    returned = f"returns {requirements_key}" + (f" and the {len(listed)} item(s) it lists" if listed else "")
+    return (
+        "To cancel the RC and plan its requirements file again, run, in this order, "
+        f"{_backticked_sequence(commands)}: this closes the release's {len(task_ids)} open task(s) WONT-DO and "
+        f"{returned} to open, so discovery plans it again. cancel-rc.sh alone leaves the requirements file "
+        "running, and a running requirement is never planned again."
+    )
+
+
 def resolve_squash_conflict_for_release(
     kanban_root: str,
     project: str,
@@ -163,8 +251,13 @@ def resolve_squash_conflict_for_release(
     the matrix allows it, and leave one inbox entry naming every path.
 
     The caller has already backed the squash out (*main_branch* is at
-    *main_sha*). *rc_tip* is the RC branch's tip commit, named in the entry
-    so work made directly on the cancelled branch stays recoverable.
+    *main_sha*). *rc_tip* is the dev tree's RC branch tip. Before the cancel,
+    the commits only the remote's RC branch has are taken into the dev tree's
+    as a fast-forward (a project that pushes only), and the entry names the
+    tip read again after that, so work made directly on the cancelled branch,
+    in the dev tree or on the remote, stays recoverable. When they cannot be
+    taken as a fast-forward nothing is cancelled: the outcome is ``halt``
+    with the reason.
     """
     # CONVERT: a malformed version is refused before anything is written;
     # main() narrates the refusal and release_resolve.sh carries on.
@@ -172,7 +265,15 @@ def resolve_squash_conflict_for_release(
     paths = _checked_paths(paths)
     ctx = OpsContext(kanban_root=kanban_root)
     repo = repo_root or "<dev tree>"
-    outcome = resolve_squash_conflict(project, str(ctx.kanban_root), version, repo_root=repo_root)
+    root = str(ctx.kanban_root)
+    untaken = _take_remote_rc_commits(root, project, repo_root, rc_branch)
+    if untaken:
+        outcome = _decline(root, project, f"{project}:{version}", f"squash conflict: {untaken}")
+    else:
+        if repo_root:
+            tip_ref = f"refs/heads/{rc_branch}^{{commit}}"
+            rc_tip = _git_line(root, repo_root, "rev-parse", "--verify", "--quiet", tip_ref) or rc_tip
+        outcome = resolve_squash_conflict(project, root, version, repo_root=repo_root)
     cancelled = cancel_landed(outcome, project, version)
     conflict = f"The squash of {rc_branch} into {main_branch} conflicted on {len(paths)} path(s): {_path_list(paths)}."
     close_hint = (
@@ -180,29 +281,38 @@ def resolve_squash_conflict_for_release(
         "same script's close command."
     )
     if cancelled:
-        recover = f"git -C {shlex.quote(repo)} branch {shlex.quote(rc_branch + '-cancelled')} {shlex.quote(rc_tip)}"
+        recover_branch = abandoned_branch_name(rc_branch, version)
+        recover = f"git -C {shlex.quote(repo)} branch {shlex.quote(recover_branch)} {shlex.quote(rc_tip)}"
+        if outcome.requirements_action == REQUIREMENTS_RETURNED_TO_OPEN:
+            # An operator's own requirements file: returned to open, not closed.
+            returned = f"its requirements file {outcome.requirements_key} returned to open"
+            question_tail = f"{returned} for planning again from the current {main_branch}"
+            replanned = "so discovery plans it again"
+            next_rc = "the next RC for it"
+        else:
+            closed = f"its bundle {outcome.requirements_key} closed wont-do, " if outcome.requirements_action else ""
+            question_tail = f"its cargo returned for rebundling from the current {main_branch}"
+            returned = f"{closed}its cargo returned to open"
+            replanned = "so discovery bundles it again"
+            next_rc = "the rebundled RC"
         fields = dict(
             source=f"rc:{version}",
             question=(
-                f"{conflict} {version} was cancelled and its cargo returned for rebundling from the current "
-                f"{main_branch}. Does anything on {main_branch} need to change before the rebundled RC ships?"
+                f"{conflict} {version} was cancelled and {question_tail}. Does anything on {main_branch} need to "
+                f"change before {next_rc} ships?"
             ),
             meanwhile=(
                 f"Cancelled {version} without a HALT through the resolution stage's CANCEL-AND-REBUNDLE drill "
-                f"(ledger entry {outcome.ledger_entry_id}): its open tasks were closed WONT-DO and its cargo "
-                f"returned to open, so discovery bundles it again. {main_branch} was left at {main_sha}; the "
-                f"cancelled RC's tip was {rc_tip}."
+                f"(ledger entry {outcome.ledger_entry_id}): its open tasks were closed WONT-DO and {returned}, "
+                f"{replanned}. {main_branch} was left at {main_sha}; the cancelled RC's tip was {rc_tip}."
             ),
             how_to_answer=(
-                "Nothing is required when the rebundled RC squashes cleanly. To look at the cancelled RC's work, "
+                f"Nothing is required when {next_rc} squashes cleanly. To look at the cancelled RC's work, "
                 f"recreate its branch with `{recover}`. {close_hint}"
             ),
         )
         result_outcome = OUTCOME_CANCELLED
     else:
-        cancel_cmd = installed_script_command(
-            ctx.kanban_root, "cm/cancel-rc.sh", "--project", project, "--key", version, "--yes"
-        )
         unhalt_cmd = installed_script_command(ctx.kanban_root, "unhalt.sh", "--project", project)
         fields = dict(
             source=f"rc:{version}",
@@ -215,7 +325,7 @@ def resolve_squash_conflict_for_release(
                 "The project's HALT stops its chain; other projects keep running."
             ),
             how_to_answer=(
-                f"To rebundle the cargo, run `{cancel_cmd}` and then `{unhalt_cmd}`. To keep the RC, resolve the "
+                f"{_return_work_answer(ctx, project, version)} To keep the RC, resolve the "
                 f"conflict on {rc_branch} through a task, then run `{unhalt_cmd}`. {close_hint}"
             ),
         )

@@ -138,8 +138,8 @@ if [[ -z "${_rb_project_raw}" ]]; then
     # wrong project's ledger.
     pgai_emit_error_contract \
         "reliability-backfill.project_required" \
-        "reliability-backfill.sh: no project named -- the block ledger to rebuild is always one project's." \
-        "${_RB_SCRIPT_DIR}/reliability-backfill.sh --project pgai-agent-kanban"
+        "reliability-backfill.sh: no project named -- the block ledger to rebuild is always one project's.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project reads "" "$(_pp_shell_quote "${_RB_SCRIPT_DIR}/reliability-backfill.sh")" --project '{project}')"
     # CENSUS-ANCHOR: reliability-backfill-project-required-01
     exit 2
 fi

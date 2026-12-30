@@ -39,10 +39,12 @@ scanned whatever its mode.
 Detection
 ---------
 A script is considered help-aware when any of the following patterns appear
-in its source text (any line):
+in its source text (any line that is not a comment):
 
-  1. A ``--help`` or ``-h`` token inside a ``case`` branch:
-     ``--help)``, ``-h)``, ``--help|-h)``, ``-h|--help)``
+  1. A ``--help`` or ``-h`` token inside a ``case`` branch, which opens a
+     line, follows the ``in`` of a one-line ``case`` or a ``;;``, and holds
+     only patterns joined by ``|`` before its ``)``:
+     ``--help)``, ``-h)``, ``--help|-h)``, ``-h|--help)``, ``"--help"|"-h")``
 
   2. An ``argparse_has`` call for help (operator_args.sh framework):
      ``argparse_has help``, ``argparse_has "help"``, ``argparse_has h``,
@@ -51,8 +53,9 @@ in its source text (any line):
   3. A ``"--help"`` or ``"-h"`` comparison on a line (scripts that use
      ``$arg == "--help"`` or similar patterns)
 
-  4. An ``exec`` line that passes through all arguments (``"$@"`` or
-     ``$@``) — these scripts forward ``--help`` to a delegate that
+  4. An ``exec`` line, or a ``pp_run_ops`` command (read whole across
+     backslash continuations), that passes through all arguments
+     (``"$@"``) — these scripts forward ``--help`` to a delegate that
      handles it; the script itself is a thin dispatcher
 
   5. A ``--help`` string in a heredoc block: ``--help,``, ``--help|-h``,
@@ -195,9 +198,17 @@ _LINT_NAME = "help_presence"
 # Help-detection patterns
 # ---------------------------------------------------------------------------
 
-# Pattern 1: case-branch ``--help)`` / ``-h)`` / combined forms.
-# Captures: --help) or -h) or --help|-h) or -h|--help) and variants.
-_CASE_HELP: re.Pattern[str] = re.compile(r"""(?:--help|-h)\s*[|)]""")
+# Pattern 1: case-branch ``--help)`` / ``-h)`` / combined forms. The branch
+# opens a line, follows the ``in`` of a one-line ``case`` or a ``;;``, and
+# holds only patterns joined by ``|`` before its closing ``)``, one of them
+# ``--help`` or ``-h``, quoted or not: ``--help)``, ``-h|--help)``,
+# ``"--help"|"-h")``. The flag of another command (``df -h | tail``) is not
+# a branch.
+_CASE_PATTERN_WORD = r"""[^\s|()#;]+"""
+_CASE_HELP: re.Pattern[str] = re.compile(
+    r"""(?:^\s*|\bin\s+|;;\s*)\(?\s*"""
+    rf"""(?:{_CASE_PATTERN_WORD}\s*\|\s*)*["']?(?:--help|-h)["']?\s*(?:\|\s*{_CASE_PATTERN_WORD}\s*)*\)"""
+)
 
 # Pattern 2: operator_args.sh framework: argparse_has (with or without quotes).
 # Forms: argparse_has help  argparse_has "help"  argparse_has 'h'  argparse_has h
@@ -210,6 +221,9 @@ _ARG_CMP_HELP: re.Pattern[str] = re.compile(r"""["'](?:--help|-h)["']\s*""")
 # Pattern 4: exec/delegate with "$@" passthrough (thin dispatcher scripts
 # that forward all flags including --help to a subcommand).
 _EXEC_PASSTHROUGH: re.Pattern[str] = re.compile(r"""\bexec\b.*\"\$@\"""")
+# The same for the shared bash-to-Python delegate, matched on a command read
+# whole across its backslash continuations.
+_PP_RUN_OPS_PASSTHROUGH: re.Pattern[str] = re.compile(r"""^\s*pp_run_ops\b.*\"\$@\"""")
 
 # Pattern 5: --help in a heredoc documentation block (indented --help entry).
 # Matches lines like "  --help, -h   Show help" inside a cat <<EOF block.
@@ -267,10 +281,21 @@ def _has_help_handler(path: Path) -> bool:
         if not _ARGPARSE_HELP_DISABLED.search(text):
             return True
 
+    command = ""
     for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            # A comment names the flag; it does not answer it.
+            continue
         for pat in _HELP_PATTERNS:
             if pat.search(line):
                 return True
+        command += line
+        if command.endswith("\\"):
+            command = command[:-1] + " "
+            continue
+        if _PP_RUN_OPS_PASSTHROUGH.search(command):
+            return True
+        command = ""
     return False
 
 

@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a61"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Reading the task README**"}}
+{"type":"error","message":"stream error: exceeded retry limit, last status: 429 Too Many Requests"}
+{"type":"turn.failed","error":{"message":"stream error: exceeded retry limit, last status: 429 Too Many Requests"}}

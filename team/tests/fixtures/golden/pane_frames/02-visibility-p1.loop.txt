@@ -1,3 +1,2 @@
 [H[2J[3J[1;1H=== PRIORITIES ===[K
-(empty)[K
-[J
+(empty)[K[J

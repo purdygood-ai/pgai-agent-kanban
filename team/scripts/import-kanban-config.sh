@@ -294,7 +294,7 @@ fi
 # old one. A file with no PGAI_AGENT_KANBAN_ROOT_PATH assignment gets one
 # appended. Comment lines are left alone.
 # ---------------------------------------------------------------------------
-# _rewrite_shell_env_root <file> <root>: rewrites <file> in place and prints
+# _rewrite_shell_env_root <file> <root>: rewrites <file> in place, keeping its mode, and prints
 # one "<name>: <old line>" line per assignment it replaced ("(none)" for an
 # appended export).
 _rewrite_shell_env_root() {
@@ -323,6 +323,8 @@ _rewrite_shell_env_root() {
         printf 'PGAI_AGENT_KANBAN_ROOT_PATH: (none)\n'
         printf 'export PGAI_AGENT_KANBAN_ROOT_PATH="${PGAI_AGENT_KANBAN_ROOT_PATH:-%s}"\n' "$quoted" >> "$rewritten"
     fi
+    # The rewritten copy keeps the archive's mode, so a private file stays private.
+    chmod --reference="$file" -- "$rewritten"
     mv -f -- "$rewritten" "$file"
 }
 

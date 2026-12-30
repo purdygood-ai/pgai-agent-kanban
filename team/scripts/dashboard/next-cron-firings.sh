@@ -23,6 +23,11 @@
 #
 #   (HALT: on — firings will skip work)    <- only when HALT marker is set
 #
+# With pseudocron.cfg as the schedule and the bundled scheduler not running,
+# the roster is one line instead: "bundled scheduler not running; start it
+# with PGAI_AGENT_KANBAN_ROOT_PATH=<root> python3 <root>/scripts/pseudocron.py
+# (a scheduler inside a container running this root is not visible from here)".
+#
 # One footer line per halt scope the status bar shows (status-bottom.sh's
 # own reader, lib/halt_scope.sh dashboard_halt_rows, over the same project
 # list), after the roster:
@@ -76,6 +81,13 @@
 # When roster_entries.py fails (exits non-zero), the roster was not read and
 # the pane says so instead of "manual mode only":
 #   roster could not be read (roster_entries.py failed)
+#
+# When python3 is not on PATH, or cron_parser.py is missing, neither the
+# schedule nor the halt state can be read; the pane names what is missing
+# and says the halt state is unknown:
+#   schedule could not be read (python3 not found)
+#
+#   (HALT: unknown — halt state could not be read)
 #
 # Usage:
 #   next-cron-firings.sh [--kanban-root <path>] [--no-color]
@@ -177,26 +189,37 @@ CYAN="$(ansi_code cyan)"
 RED="$(ansi_code red)"
 YELLOW="$(ansi_code yellow)"
 
+# The footer line of a halt state that could not be read.
+HALT_UNKNOWN_LINE="$(printf '%s(HALT: unknown \xe2\x80\x94 halt state could not be read)%s' "${RED}" "$RESET")"
+
 # ---------------------------------------------------------------------------
 # Print section header
 # ---------------------------------------------------------------------------
 printf '%s%s%s\n' "${CYAN}${BOLD}" "=== Next Agent Wake (incl. stagger) ===" "$RESET"
 printf '\n'
 
+# _schedule_unread_exit <what is missing>: the schedule and the halt state
+# cannot be read without it. Say so -- never "manual mode only", which means
+# no schedule is installed -- and exit 0 as every render does.
+_schedule_unread_exit() {
+  printf '%sschedule could not be read (%s)%s\n' "${RED}" "$1" "$RESET"
+  printf '\n'
+  printf '%s\n' "$HALT_UNKNOWN_LINE"
+  exit 0
+}
+
 # ---------------------------------------------------------------------------
 # Verify python3 is available
 # ---------------------------------------------------------------------------
 if ! command -v python3 &>/dev/null; then
-  printf '%sno cron entries found \xe2\x80\x94 manual mode only%s\n' "${DIM}" "$RESET" >&2
-  exit 0
+  _schedule_unread_exit "python3 not found"
 fi
 
 # ---------------------------------------------------------------------------
 # Verify cron_parser.py library exists
 # ---------------------------------------------------------------------------
 if [[ ! -f "$CRON_PARSER_LIB" ]]; then
-  printf '%sno cron entries found \xe2\x80\x94 manual mode only%s\n' "${DIM}" "$RESET" >&2
-  exit 0
+  _schedule_unread_exit "cron_parser.py not found at ${CRON_PARSER_LIB}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -220,15 +243,23 @@ NOW_TS="$(date +%s)"
 # exist, their order, or their fire-mark/countdown text. Populates
 # ROSTER_BAND_DISPLAY (roster order, pm first) — empty when the crontab
 # has no kanban entries.
+#
+# A pseudocron schedule the bundled scheduler is not running has no next
+# wake: one line says so and names the command that starts it, and no
+# roster is fetched.
 # ---------------------------------------------------------------------------
-roster_band_fetch_entries "$ROSTER_ENTRIES_PY" "$CRON_PARSER_LIB" "$CRONTAB_TEXT" "$NOW_TS"
+if dashboard_schedule_stopped_notice "$CRONTAB_TEXT"; then
+  ROW_LINES=("$(printf '%s%s%s' "${YELLOW}" "$DASHBOARD_SCHEDULE_STOPPED_NOTICE" "$RESET")")
+else
+  roster_band_fetch_entries "$ROSTER_ENTRIES_PY" "$CRON_PARSER_LIB" "$CRONTAB_TEXT" "$NOW_TS"
 
-ROW_LINES=("${ROSTER_BAND_DISPLAY[@]}")
-if [[ "$ROSTER_BAND_READ_FAILED" == "true" ]]; then
-  # The roster was not read: never report that as "manual mode only".
-  ROW_LINES=("$(printf '%sroster could not be read (roster_entries.py failed)%s' "${RED}" "$RESET")")
-elif [[ ${#ROW_LINES[@]} -eq 0 ]]; then
-  ROW_LINES+=("$(printf '%sno cron entries found \xe2\x80\x94 manual mode only%s' "${DIM}" "$RESET")")
+  ROW_LINES=("${ROSTER_BAND_DISPLAY[@]}")
+  if [[ "$ROSTER_BAND_READ_FAILED" == "true" ]]; then
+    # The roster was not read: never report that as "manual mode only".
+    ROW_LINES=("$(printf '%sroster could not be read (roster_entries.py failed)%s' "${RED}" "$RESET")")
+  elif [[ ${#ROW_LINES[@]} -eq 0 ]]; then
+    ROW_LINES+=("$(printf '%sno cron entries found \xe2\x80\x94 manual mode only%s' "${DIM}" "$RESET")")
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -257,7 +288,7 @@ while IFS=$'\t' read -r _halt_state _halt_scope _halt_described; do
         "${YELLOW}" "$(dashboard_halt_row_text draining "$_halt_scope" "$_halt_described")" "$RESET")")
       ;;
     unknown)
-      HALT_FOOTER_LINES+=("$(printf '%s(HALT: unknown \xe2\x80\x94 halt state could not be read)%s' "${RED}" "$RESET")")
+      HALT_FOOTER_LINES+=("$HALT_UNKNOWN_LINE")
       ;;
   esac
 done < <(dashboard_halt_rows "$KANBAN_ROOT")

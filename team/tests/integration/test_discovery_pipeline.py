@@ -11,6 +11,9 @@ Coverage:
   - Bug file intake produces a requirements bundle in requirements/
   - Priority file intake produces a requirements bundle in requirements/
   - Requirements bundle is queued for PM when the chain is idle
+  - A running requirement whose PM task ended or no longer exists is passed
+    over with one discovery.requirement-stuck report per pass naming the
+    reset.sh command, and the next open requirement is still queued
   - Per-project HALT file blocks only the affected project
   - Global HALT file blocks all projects
   - Each HALT guard's remedy names the installed unhalt script under the
@@ -620,6 +623,87 @@ class TestMintGovernorDeclinesForPendingBundleOfSameType:
         assert "## Status\nopen" in priority_text, (
             f"Expected the new priority item's ## Status to remain 'open'.\n" f"Actual:\n{priority_text}"
         )
+
+
+def _set_last_released(kanban_root: pathlib.Path, project_name: str, version: str) -> None:
+    """Add a ``## Last Released`` field naming *version* to the project's idle release-state.md."""
+    state = kanban_root / "projects" / project_name / "release-state.md"
+    state.write_text(state.read_text(encoding="utf-8") + f"\n## Last Released\n{version}\n", encoding="utf-8")
+
+
+def _add_listing_bundle(
+    kanban_root: pathlib.Path, project_name: str, version: str, kind: str, items: list[pathlib.Path]
+) -> pathlib.Path:
+    """An ``open`` *kind* bundle (``bugfix`` / ``priority``) at *version* listing *items*."""
+    req_dir = _requirements_dir(kanban_root, project_name)
+    req_dir.mkdir(parents=True, exist_ok=True)
+    bundle = req_dir / f"{version}-{kind}-bundle-20261218.md"
+    listed = "\n".join(f"- {item.name} (`{item}`)" for item in items)
+    bundle.write_text(
+        f"# Requirements: {version} -- bundle\n\n## Status\nopen\n\n## Target Version\n{version}\n\n"
+        f"## PM Task\nnone\n\n## Bundled Items\n\n{listed}\n",
+        encoding="utf-8",
+    )
+    return bundle
+
+
+class TestStaleBundleNeverHoldsTheSlot:
+    """A bundle left ``open`` at or below the last release is never planned, so
+    it never holds the bundling slot: the bug pass retires it ``wont-do`` with
+    a close note, returns the items it left ``running`` to ``open`` and
+    bundles them again at the next free patch version. Above the last
+    release the same bundle still holds the slot.
+    """
+
+    def test_a_bug_pass_retires_the_stale_bundle_and_rebundles_its_bug(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _set_last_released(root, "project-a", "v0.2.4")
+        bug = _add_bug_file(root, "project-a", bug_id="BUG-0007", slug="x", status="running")
+        stale = _add_listing_bundle(root, "project-a", "v0.2.4", "bugfix", [bug])
+
+        result = _run_discovery(root, "project-a")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        stale_text = stale.read_text(encoding="utf-8")
+        assert _status_word(stale) == "wont-do", stale_text
+        assert "## Close Note" in stale_text and "v0.2.4" in stale_text.split("## Close Note", 1)[1]
+        assert "retired v0.2.4-bugfix-bundle-20261218.md as wont-do" in result.stderr, result.stderr
+        assert "items returned to open: BUG-0007-x.md" in result.stderr, result.stderr
+        new_bundles = sorted(_requirements_dir(root, "project-a").glob("v0.2.5-bugfix-bundle-*.md"))
+        assert len(new_bundles) == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert parse_bundled_item_basenames(str(new_bundles[0])) == ["BUG-0007-x.md"]
+        # Returned to open, then bundled again by the same pass.
+        assert _status_word(bug) == "running"
+        assert "bug-bundle-already-pending" not in result.stderr
+
+    def test_a_stale_priority_bundle_is_retired_the_same_way(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _set_last_released(root, "project-a", "v0.2.4")
+        item = _add_priority_file(root, "project-a", priority_id="PRIORITY-0007", slug="x", status="running")
+        stale = _add_listing_bundle(root, "project-a", "v0.2.3", "priority", [item])
+
+        result = _run_discovery(root, "project-a")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert _status_word(stale) == "wont-do"
+        new_bundles = sorted(_requirements_dir(root, "project-a").glob("v0.2.5-priority-bundle-*.md"))
+        assert len(new_bundles) == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert parse_bundled_item_basenames(str(new_bundles[0])) == [item.name]
+
+    def test_a_bundle_above_the_last_release_still_holds_the_slot(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _set_last_released(root, "project-a", "v0.2.3")
+        bug = _add_bug_file(root, "project-a", bug_id="BUG-0007", slug="x", status="running")
+        pending = _add_listing_bundle(root, "project-a", "v0.2.4", "bugfix", [bug])
+        _add_bug_file(root, "project-a", bug_id="BUG-0008", slug="new-arrival")
+
+        result = _run_discovery(root, "project-a")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert _status_word(pending) == "open"
+        assert _status_word(bug) == "running"
+        assert sorted(_requirements_dir(root, "project-a").glob("*-bugfix-bundle-*.md")) == [pending]
+        assert "discovery.bug-bundle-already-pending" in result.stderr, result.stderr
 
 
 #: Pipeline entry for a pass stopped after the first item it marks running:
@@ -1721,6 +1805,85 @@ class TestPMAgentFailureRetryAndStuckStateReconciliation:
             "Expected 'stuck-state detected' in the diagnosis log line.\n"
             f"stderr: {result.stderr}\nstdout: {result.stdout}"
         )
+
+
+def _stub_pm_agent(root: pathlib.Path, task_id: str) -> None:
+    """A pm-agent.sh stand-in that queues *task_id* for project-a and prints its Folder line."""
+    tasks_dir = root / "projects" / "project-a" / "tasks"
+    stub = root / "scripts" / "pm-agent.sh"
+    stub.parent.mkdir(parents=True, exist_ok=True)
+    stub.write_text(
+        textwrap.dedent(f"""\
+            #!/usr/bin/env bash
+            mkdir -p "{tasks_dir}/{task_id}"
+            printf '# Status\\n\\n## State\\nBACKLOG\\n' > "{tasks_dir}/{task_id}/status.md"
+            echo "- [ ] {task_id}" >> "{tasks_dir}/queues/pm_backlog.md"
+            echo "  Folder   : {tasks_dir}/{task_id}"
+        """),
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+
+class TestRunningRequirementNothingWillShipIsPassedOver:
+    """A ``running`` requirement whose PM task ended (``[x]``) or no longer
+    exists (no pm_backlog line) does not hold the scan: the pass reports the
+    first such file once and queues PM for the next open requirement."""
+
+    @pytest.mark.parametrize("pm_task_kind", ["retired", "deleted"])
+    def test_the_next_open_requirement_is_queued_and_the_stuck_one_reported(
+        self, two_project_root: pathlib.Path, pm_task_kind: str
+    ) -> None:
+        root = two_project_root
+        tasks_dir = root / "projects" / "project-a" / "tasks"
+        (tasks_dir / "queues").mkdir(parents=True, exist_ok=True)
+        stuck_task = "PM-20260101-001-decompose-v0-0-2-first"
+        stuck = _add_requirements_file(root, "project-a", version="v0.0.2", slug="first", status="running")
+        stuck.write_text(
+            stuck.read_text(encoding="utf-8").replace("## PM Task\nnone", f"## PM Task\n{stuck_task}"), encoding="utf-8"
+        )
+        stuck_before = stuck.read_bytes()
+        backlog = "# PM Backlog\n\n## Queue\n\n- [x] PM-20250101-000-older\n"
+        if pm_task_kind == "retired":
+            (tasks_dir / stuck_task).mkdir()
+            (tasks_dir / stuck_task / "status.md").write_text("# Status\n\n## State\nWONT-DO\n", encoding="utf-8")
+            backlog += f"- [x] {stuck_task}\n"
+        (tasks_dir / "queues" / "pm_backlog.md").write_text(backlog, encoding="utf-8")
+        nxt = _add_requirements_file(root, "project-a", version="v0.0.3", slug="next")
+        _stub_pm_agent(root, "PM-20260101-002-decompose-v0-0-3-next")
+
+        result = _run_discovery(root, "project-a")
+
+        combined = result.stdout + result.stderr
+        assert result.returncode == 0, combined
+        assert "PM-20260101-002-decompose-v0-0-3-next" in nxt.read_text(encoding="utf-8")
+        assert stuck.read_bytes() == stuck_before
+        assert combined.count("discovery.requirement-stuck") == 1, combined
+        state = "WONT-DO" if pm_task_kind == "retired" else "DELETED"
+        assert f"its PM task {stuck_task} is {state}" in combined
+        assert "/reset.sh --project project-a --key v0.0.2-first" in combined
+
+    def test_several_stuck_requirements_make_one_report_per_pass(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        (root / "projects" / "project-a" / "tasks" / "queues").mkdir(parents=True, exist_ok=True)
+        (root / "projects" / "project-a" / "tasks" / "queues" / "pm_backlog.md").write_text(
+            "# PM Backlog\n\n## Queue\n\n- [x] PM-20250101-000-older\n", encoding="utf-8"
+        )
+        for minor in (2, 3, 4):
+            stuck = _add_requirements_file(root, "project-a", version=f"v0.0.{minor}", slug="gone", status="running")
+            stuck.write_text(
+                stuck.read_text(encoding="utf-8").replace(
+                    "## PM Task\nnone", f"## PM Task\nPM-20260101-00{minor}-decompose-gone"
+                ),
+                encoding="utf-8",
+            )
+
+        result = _run_discovery(root, "project-a")
+
+        combined = result.stdout + result.stderr
+        assert result.returncode == 0, combined
+        assert combined.count("discovery.requirement-stuck") == 1, combined
+        assert combined.count("no longer exists (no pm_backlog line)") == 3, combined
 
 
 class TestRequirementAtOrBelowTheLastReleaseIsNamed:

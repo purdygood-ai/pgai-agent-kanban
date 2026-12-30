@@ -44,7 +44,10 @@ in the same directory + fsync + os.replace):
 
   - append_record(ledger_path, record) — writes a brand-new record. Nothing
     already in the file is touched; the write either lands the whole file
-    (old content + new record) or does not happen at all.
+    (old content + new record) or does not happen at all. Appends are
+    serialized by an exclusive flock on ``.deep-verify-ledger.md.lock`` beside
+    the ledger (ledger_lock_path), so runs that finish together each keep
+    their record.
   - No in-place mutation exists (unlike the OVERWATCH ledger's
     backfill_outcome) -- a deep-verify record is complete the moment it is
     written; there is no pending field that a later call fills in.
@@ -108,6 +111,7 @@ Usage (import):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -128,7 +132,7 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
+from pgai_agent_kanban.lib.atomic_write import atomic_write, serialized_update  # noqa: E402
 from pgai_agent_kanban.lib.text import lf_to_spaces  # noqa: E402
 from pgai_agent_kanban.lib.timeutil import utc_now_iso  # noqa: E402
 from pgai_agent_kanban.lib.dataclass_records import from_known_fields  # noqa: E402
@@ -371,11 +375,21 @@ def _write_ledger_file(target: str, content: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def ledger_lock_path(ledger_path: str) -> str:
+    """The lock file append_record() holds for *ledger_path*: a dot file
+    named after the ledger, in the same folder
+    (``.deep-verify-ledger.md.lock`` for the standard ledger)."""
+    folder, name = os.path.split(os.path.abspath(ledger_path))
+    return os.path.join(folder, f".{name}.lock")
+
+
 def append_record(ledger_path: str, record: DeepVerifyRecord) -> None:
     """Append *record* to the ledger at *ledger_path*, creating the file
     (with its standard header) if it does not yet exist. The write is
     atomic: a temp file is written in the same directory and renamed over
-    the target, so the ledger is never observed half-written.
+    the target, so the ledger is never observed half-written. An exclusive
+    flock on ledger_lock_path() is held, waiting for it, from before the
+    ledger is read until after the rename, so concurrent appends each land.
 
     Raises LedgerError when record.verdict is not one of VALID_VERDICTS, or
     when a record naming a hook carries a verdict outside HOOK_VERDICTS --
@@ -392,18 +406,32 @@ def append_record(ledger_path: str, record: DeepVerifyRecord) -> None:
             f"a hook run's verdict must be one of {HOOK_VERDICTS}"
         )
 
-    existing = ""
-    if os.path.isfile(ledger_path):
-        with open(ledger_path, encoding="utf-8") as handle:
-            existing = handle.read()
-
     block = format_record(record)
-    if existing.strip():
-        new_content = existing.rstrip("\n") + "\n\n" + block + "\n"
-    else:
-        new_content = _ledger_header(ledger_path) + "\n" + block + "\n"
+    lock_path = ledger_lock_path(ledger_path)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(
+                serialized_update(
+                    lock_path,
+                    holder="deep_verify.ledger",
+                    op="append_record",
+                    task=os.environ.get("PGAI_TASK_ID") or "none",
+                )
+            )
+        except OSError as exc:
+            raise LedgerError(f"deep_verify.ledger: cannot lock {lock_path}: {exc}") from exc
 
-    _write_ledger_file(ledger_path, new_content)
+        existing = ""
+        if os.path.isfile(ledger_path):
+            with open(ledger_path, encoding="utf-8") as handle:
+                existing = handle.read()
+
+        if existing.strip():
+            new_content = existing.rstrip("\n") + "\n\n" + block + "\n"
+        else:
+            new_content = _ledger_header(ledger_path) + "\n" + block + "\n"
+
+        _write_ledger_file(ledger_path, new_content)
 
 
 # ---------------------------------------------------------------------------

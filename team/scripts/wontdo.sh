@@ -74,13 +74,6 @@ if argparse_has help; then
     exit 0
 fi
 
-# --- Reject any flag not in the declared vocabulary: the flag, then the usage ---
-if ! operator_args_validate_known "wontdo.sh" OPERATOR_VALID_FLAGS; then
-    printf '\n' >&2
-    _wontdo_help >&2
-    exit 1
-fi
-
 # --- Resolve kanban root ---
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 export KANBAN_ROOT
@@ -115,6 +108,15 @@ if argparse_missing note; then
     exit 1
 fi
 _note="$(operator_args_get note)"
+
+# --- Reject any flag not in the declared vocabulary: the flag, then the usage.
+#     The --note refusal above runs first, so a bare --note keeps its own words
+#     and error key; nothing has been written before this point. ---
+if ! operator_args_validate_known "wontdo.sh" OPERATOR_VALID_FLAGS; then
+    printf '\n' >&2
+    _wontdo_help >&2
+    exit 1
+fi
 
 # --- Resolve project root ---
 _project_root="$(pp_project_root "${_project}")" || exit 1

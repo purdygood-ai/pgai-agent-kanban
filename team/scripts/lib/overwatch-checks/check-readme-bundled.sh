@@ -50,7 +50,9 @@
 #
 # When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
 # with neither set the script exits non-zero with an error naming both.
-# OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
+# OVERWATCH_PROJECT is kept when set, else the one project projects.cfg
+# registers; with several projects registered, or none, the check refuses
+# (overwatch_resolve_check_project, overwatch_config.sh).
 #
 # Usage:
 #   bash check-readme-bundled.sh [--dry-run]
@@ -252,12 +254,14 @@ _crb_mark_status_wont_do() (
 #   0. Read the task's state again under the repo lock: a state other
 #      than BACKLOG (an agent picked it up meanwhile) changes nothing
 #   1. Backup the PM task's status.md and the queue file via
-#      overwatch_backup_file
+#      overwatch_backup_file; the action-log row names both backups
 #   2. File a bug describing the problem through intake
 #      (overwatch_deposit_bug); a same-defect refusal names the live bug
 #   3. Set PM task status.md State -> WONT-DO with Blocked Reason naming
 #      that bug, and its queue marker to [x]
-#   4. Log action via overwatch_log_action
+#   4. Log action via overwatch_log_action, its backup column
+#      "<status backup>,<queue backup>" (the status backup alone when the
+#      project has no pm_backlog.md)
 # ---------------------------------------------------------------------------
 _crb_do_remediate() {
     local task_id="${_CRB_TASK_ID}"
@@ -280,17 +284,21 @@ _crb_do_remediate() {
         return 0
     fi
 
-    # Backup the status.md (and the queue file) before modification
-    local bpath
+    # Backup the status.md (and the queue file) before modification. The
+    # action-log row lists both backups comma-separated, so a revert of this
+    # firing restores the task and its queue line together.
+    local bpath qpath="" backup_column
     bpath="$(overwatch_backup_file "${task_status}")" || {
         echo "check-readme-bundled: backup failed for ${task_status}" >&2
         return 1
     }
+    backup_column="${bpath}"
     if [[ -n "${queue_file}" && -f "${queue_file}" ]]; then
-        overwatch_backup_file "${queue_file}" >/dev/null || {
+        qpath="$(overwatch_backup_file "${queue_file}")" || {
             echo "check-readme-bundled: backup failed for ${queue_file}; status left unchanged" >&2
             return 1
         }
+        backup_column="${bpath},${qpath}"
     fi
 
     # Determine the bad input category for the bug report
@@ -308,6 +316,7 @@ _crb_do_remediate() {
 **Filed By:** OVERWATCH check-readme-bundled
 **Date:** ${detected_at}
 **Offending Task:** ${task_id}
+**Severity:** medium
 
 ## Status
 open
@@ -353,9 +362,9 @@ Skip README.md, templates/, and any non-bundle files.
 - [ ] pm-agent.sh only considers files matching bundle filename pattern
 - [ ] No new "decompose-readme" PM tasks appear after the fix
 
-## Severity
+## Impact
 
-medium — produces malformed PM tasks that block themselves or are marked
+Produces malformed PM tasks that block themselves or are marked
 WONT-DO. Adds noise and requires automated cleanup. Does not damage the
 release chain directly but wastes PM agent runs.
 
@@ -404,7 +413,7 @@ EOF
         "check-readme-bundled" \
         "${task_id}" \
         "pm-task-readme-input-remediated" \
-        "${bpath}" \
+        "${backup_column}" \
         "PM task ${task_id} marked WONT-DO; bad input: ${bad_input}; ${filed_note}" \
     || true
 

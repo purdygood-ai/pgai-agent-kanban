@@ -125,7 +125,9 @@ fi
 
 _inbox_project_raw="$(operator_args_get project)"
 _inbox_command="${ARGPARSE_POSITIONAL[0]:-}"
-_inbox_example_project="${_inbox_project_raw:-pgai-agent-kanban}"
+# The project a remedy names: the one given, else one registered here.
+_inbox_project_note() { pp_registered_projects_note "${_inbox_project_raw}"; }
+_inbox_list_remedy() { pp_remedy_project reads "${_inbox_project_raw}" "${_INBOX_SELF}" --project '{project}' list; }
 
 # _inbox_extra_argument_remedy
 # Print the remedy for a call carrying a word after its command, derived from
@@ -138,7 +140,7 @@ _inbox_example_project="${_inbox_project_raw:-pgai-agent-kanban}"
 # else (no --answer, several words, a second --id) gets the read-only list.
 _inbox_extra_argument_remedy() {
     local project word answer
-    project="$(printf '%q' "${_inbox_example_project}")"
+    project="$(printf '%q' "${_inbox_project_raw}")"
     word="${ARGPARSE_POSITIONAL[1]}"
     case "${_inbox_command}" in
         list|answer|close) ;;
@@ -160,7 +162,7 @@ _inbox_extra_argument_remedy() {
             return 0
         fi
     fi
-    printf '%s --project %s list\n' "${_INBOX_SELF}" "${project}"
+    _inbox_list_remedy
 }
 
 if [[ ${#ARGPARSE_POSITIONAL[@]} -gt 1 ]]; then
@@ -171,8 +173,8 @@ fi
 
 if [[ -z "${_inbox_command}" ]]; then
     _inbox_refuse "inbox.command_required" \
-        "inbox.sh needs a command -- list, answer or close -- and none was given, so nothing was run." \
-        "${_INBOX_SELF} --project $(printf '%q' "${_inbox_example_project}") list"
+        "inbox.sh needs a command -- list, answer or close -- and none was given, so nothing was run.$(_inbox_project_note)" \
+        "$(_inbox_list_remedy)"
 fi
 
 case "${_inbox_command}" in
@@ -188,8 +190,8 @@ esac
 
 if [[ -z "${_inbox_project_raw}" ]]; then
     _inbox_refuse "inbox.project_required" \
-        "inbox.sh ${_inbox_command} needs --project naming the inbox to use; \$PGAI_PROJECT_NAME is never read in its place, so nothing was run." \
-        "${_INBOX_SELF} --project pgai-agent-kanban list"
+        "inbox.sh ${_inbox_command} needs --project naming the inbox to use; \$PGAI_PROJECT_NAME is never read in its place, so nothing was run.$(_inbox_project_note)" \
+        "$(_inbox_list_remedy)"
 fi
 
 for _inbox_flag in id answer; do

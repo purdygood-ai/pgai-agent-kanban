@@ -5,7 +5,9 @@ rebuild keeps a purged task's cost instead of dropping it.
 A roll-up holds a task's own figures when it records them task by task:
 
   * an RC roll-up (``usage/rc/<version>-tokens.json``): each entry of its
-    ``tasks`` list is one task's figures;
+    ``tasks`` list is one task's figures, with, when it has any, the models
+    of that task the price table had no rates for in its own
+    ``unpriced_models`` list;
   * a day roll-up (``usage/daily/<day>.json``): each entry of its
     ``task_figures`` object, keyed by task ID, is one task's contribution to
     the day -- its figures under the agent-entry keys (``input``,
@@ -17,9 +19,11 @@ A roll-up holds a task's own figures when it records them task by task:
 When a task such a roll-up counts has no ``tokens.json`` anywhere in the
 project any more (its folder was purged), a rebuild carries those saved
 figures into the new roll-up and recomputes every other task from its
-``tokens.json``. A day roll-up with no ``task_figures`` (or no entry for the
-purged task) cannot be split that way, so
-:mod:`pgai_agent_kanban.metrics.rollup_freshness` keeps it as saved.
+``tokens.json``. A carried entry's unpriced models go into the new
+roll-up's ``unpriced_models``, so its report goes on naming them. A day
+roll-up with no ``task_figures`` (or no entry for the purged task) cannot
+be split that way, so :mod:`pgai_agent_kanban.metrics.rollup_freshness`
+keeps it as saved.
 
 Public API:
     held_task_ids(data) -> frozenset[str]
@@ -92,8 +96,10 @@ def carried_rc_entries(rollup: pathlib.Path, live_task_ids: Iterable[str]) -> tu
     """The saved RC-roll-up ``tasks`` entries of the tasks not among *live_task_ids*.
 
     Returns:
-        The entries, in their saved order, and the models among them the
-        saved roll-up listed in ``unpriced_models``.
+        The entries, in their saved order and as saved, and their unpriced
+        models: each entry's own ``unpriced_models`` list, or, for an entry
+        saved without one, its ``model`` when the saved roll-up's
+        ``unpriced_models`` names it.
     """
     data = _load(rollup)
     tasks = data.get("tasks")
@@ -102,8 +108,15 @@ def carried_rc_entries(rollup: pathlib.Path, live_task_ids: Iterable[str]) -> tu
     live = set(live_task_ids)
     entries = [t for t in tasks if isinstance(t, dict) and "task_id" in t and str(t["task_id"]) not in live]
     saved_unpriced = data.get("unpriced_models")
-    unpriced = {str(m) for m in saved_unpriced} if isinstance(saved_unpriced, list) else set()
-    return entries, {str(t.get("model", "unknown")) for t in entries} & unpriced
+    rollup_unpriced = {str(m) for m in saved_unpriced} if isinstance(saved_unpriced, list) else set()
+    unpriced: set[str] = set()
+    for entry in entries:
+        own = entry.get("unpriced_models")
+        if isinstance(own, list):
+            unpriced.update(str(m) for m in own)
+        elif str(entry.get("model", "unknown")) in rollup_unpriced:
+            unpriced.add(str(entry.get("model", "unknown")))
+    return entries, unpriced
 
 
 def merge_query_counts(blocks: Iterable[dict[str, Any] | None]) -> dict[str, Any] | None:

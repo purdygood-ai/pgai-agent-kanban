@@ -125,21 +125,44 @@ refresh alike:
   ``external`` node; a resolved name's ``external`` node is dropped.
 - **bash sources and invokes**: a path whose trailing file name is literal (no
   expansion or glob) resolves to the bash script of that name when no other
-  file in the root shares the name. ``python3 -m <module>`` resolves to the
-  Python module of that name, as an imported name does below.
+  file in the root shares the name. A path never resolves to the file that
+  holds it: it stays as written, also when a script runs itself by its own
+  path. ``python3 -m <module>`` resolves to the Python module of that name, as
+  an imported name does below.
 - **Python imported names** (``imports``, ``calls`` and ``tests`` edges the
   extractor left unresolved): the definition or module whose qualified name
   is the imported name; else that name inside the file's own directory (a
   script importing its sibling); else that name under a package root (the
   directory above a top-level package, such as ``src``), when exactly one root
-  matches. Python ``external`` nodes are never cross-resolved.
+  matches. A name inside a module that the module binds at its top level is
+  followed to what it binds (a re-export): ``from a import b``, ``from a
+  import b as c`` and ``import a.b as c`` bind ``b``, ``c`` and ``c``, and
+  ``from a import *`` binds the names of ``a``'s literal ``__all__``, else every
+  top-level name ``a`` defines or imports that does not start with ``_``
+  (:func:`~.extractors.python_ast.module_bindings`). When none of that
+  resolves the name and its first part is no standard library module, it is
+  looked up the same way under each plain source folder (a directory with no
+  ``__init__.py`` inside no package that holds Python, such as a flat
+  ``src``), and resolves when exactly one gives a match. Python ``external``
+  nodes are never cross-resolved.
 
 A refresh leaves the graph a cold build of the same files would. It
-re-resolves every bash file, and the Python files whose references name a
-definition the changed files added or removed (all of them when the package
-roots change), without re-extracting them: where resolution rewrote a
-target, ``meta`` keeps the target as written (``written_targets``), so a
-reference whose definition goes away reads as written again.
+re-resolves every bash file, undoing every ``sources`` and ``invokes`` link
+an earlier build made, and the Python files whose references name a
+definition the changed files added or removed, or a name whose re-export
+they changed (all of them when the package roots or plain source folders
+change, or the graph records no bindings), without re-extracting them:
+where resolution rewrote a target, ``meta`` keeps the target as written
+(``written_targets``), so a reference whose definition goes away reads as
+written again. ``meta`` keeps, too, what each module that aliases,
+star-imports or sets ``__all__`` binds (``python_bindings``), since its import
+edges cannot say it; the other modules' bindings are read from their edges.
+
+:func:`module_references` applies these rules to a file the checkout no
+longer holds: the unresolved references that would resolve to it were it
+still there; and to a changed Python file the graph still holds, read as
+holding any name: the references to its constants and to a definition the
+change renamed or removed.
 
 Ranks
 -----
@@ -246,6 +269,9 @@ Public API
 ``Listing``, ``list_files(root) -> Listing``  the files a build reads.
 ``root_hash(root) -> str``                the cache directory name of a root.
 ``read_index(index_path) -> list[IndexEntry]``  the roots a project's cache holds.
+``module_references(store, deleted, changed=()) -> tuple[list[Edge], list[Edge]]``
+                                          the unresolved references that would reach a deleted file, and the
+                                          unresolved Python references reaching a name in a changed file.
 ``DocsState``, ``read_docs_state(store) -> DocsState | None``
                                           what the last build's doc pass recorded.
 ``DOCS_INDEXED``, ``DOCS_OFF``, ``DOCS_NOT_INDEXED``  the three docs states.
@@ -282,7 +308,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from typing import NoReturn
 
 if not __package__:
@@ -314,7 +340,11 @@ from pgai_agent_kanban.codegraph.census import (  # noqa: E402
     take_census,
 )
 from pgai_agent_kanban.codegraph.doclinks import DocLinkError, link_docs  # noqa: E402
-from pgai_agent_kanban.codegraph.extractors.python_ast import module_name  # noqa: E402
+from pgai_agent_kanban.codegraph.extractors.python_ast import (  # noqa: E402
+    ModuleBindings,
+    module_bindings,
+    module_name,
+)
 from pgai_agent_kanban.codegraph.model import (  # noqa: E402
     CLEAN,
     UNPARSED,
@@ -339,7 +369,7 @@ from pgai_agent_kanban.codegraph.reading_gaps import (  # noqa: E402
     unread_directory,
 )
 from pgai_agent_kanban.codegraph.store import GraphStore, StoreSchemaError  # noqa: E402
-from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
+from pgai_agent_kanban.lib.atomic_write import atomic_write, serialized_update  # noqa: E402
 from pgai_agent_kanban.lib import ini  # noqa: E402
 from pgai_agent_kanban.lib.dev_tree import project_dev_tree  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import (  # noqa: E402
@@ -450,6 +480,8 @@ META_STATE = "state"
 META_WRITTEN_TARGETS = "written_targets"
 #: The builder's own bookkeeping: the Python package roots the last resolution used (JSON list).
 META_PYTHON_ROOTS = "python_roots"
+#: What each Python module that aliases, star-imports or sets ``__all__`` binds at its top level (JSON).
+META_PYTHON_BINDINGS = "python_bindings"
 #: What the last build's doc pass recorded, as JSON (:meth:`DocsState.to_dict`).
 META_DOCS = "docs"
 #: The builder's own bookkeeping: a fingerprint of each extractor's code the files were last read with, by
@@ -501,6 +533,13 @@ _BASH_QUALIFIER = "::"
 _PYTHON_REFERENCE_KINDS = frozenset({EdgeKind.CALLS, EdgeKind.IMPORTS, EdgeKind.TESTS})
 #: How many modules' imports one Python name is followed through before it is left unresolved.
 _REEXPORT_DEPTH = 4
+_PYTHON_SUFFIXES = (".py", ".pyi")
+# A name whose first part is one of these is never looked up under a plain source folder.
+_STDLIB_MODULES = frozenset(sys.stdlib_module_names)
+# A file that may alias, star-import or set __all__ at its top level; one that cannot binds what its edges say.
+_BINDING_HINT_RE = re.compile(rb"__all__|\bimport\b[^\n]*(?:\*|\bas\b|\(|\\\r?$)", re.MULTILINE)
+_BASH_PATH_KINDS = frozenset({EdgeKind.SOURCES, EdgeKind.INVOKES})
+_NO_BINDINGS = ModuleBindings({})
 
 
 # -- refusals ----------------------------------------------------------------
@@ -983,8 +1022,10 @@ def _extract(source: _Source, plugins: PluginSet | None = None) -> tuple[_FileGr
 
 # How each reference resolution rewrote was written: {file: {"kind<TAB>line<TAB>target": written target}}.
 type _WrittenTargets = dict[str, dict[str, str]]
-# The names each Python file's module binds by a top-level import: {file: {bound name: imported name as written}}.
-type _ModuleImports = dict[str, dict[str, str]]
+# The names each Python file's module binds at its top level: {file: bindings}.
+type _ModuleImports = dict[str, ModuleBindings]
+# Edges found by module_references, keyed by file, line, kind, source and target so each is kept once.
+type _FoundEdges = dict[tuple[str, int, str, str, str], Edge]
 
 
 def _dotted(directory: str) -> str:
@@ -1003,18 +1044,41 @@ def _python_roots(paths: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(roots))
 
 
-def _under(name: str, forms: set[str]) -> bool:
+def _plain_folders(paths: Iterable[str]) -> dict[str, set[str]]:
+    """Each dotted plain source folder, with the names of the modules and folders in it that hold Python.
+
+    A plain source folder is a directory below the root with no ``__init__.py``, inside no package, that holds a
+    Python file directly or in a folder below it (``src`` for ``src/calc.py`` and for ``src/pkg/calc.py``).
+    """
+    paths = list(paths)
+    packages = {path.rpartition("/")[0] for path in paths if path.rpartition("/")[2] == "__init__.py"}
+    folders: dict[str, set[str]] = {}
+    for path in paths:
+        if not path.endswith(_PYTHON_SUFFIXES):
+            continue
+        parts = path.split("/")
+        for cut in range(1, len(parts)):
+            directory = "/".join(parts[:cut])
+            if directory in packages:
+                break
+            child = parts[cut] if cut < len(parts) - 1 else parts[cut].rpartition(".")[0]
+            folders.setdefault(_dotted(directory), set()).add(child)
+    return folders
+
+
+def _under(name: str, forms: Container[str]) -> bool:
     """Whether *name* is one of *forms* or a name inside one (``a.b.c`` is under ``a.b``)."""
     parts = name.split(".")
     return any(".".join(parts[:cut]) in forms for cut in range(len(parts), 0, -1))
 
 
-def _module_imports(edges: Iterable[Edge], path: str, written: Mapping[str, str]) -> dict[str, str]:
-    """The names the module of the Python file *path* binds by a top-level import, each to the name it imports.
+def _module_imports(edges: Iterable[Edge], path: str, written: Mapping[str, str]) -> ModuleBindings:
+    """The names the module of the Python file *path* binds by a top-level import, read from its import edges.
 
     *edges* are (at least) the file's edges from its module node, as extracted or as stored, *written* the
     written targets of its rewritten references. The bound name is the imported name's last part, as
-    ``from a import b`` binds it; a later import of a name replaces an earlier one.
+    ``from a import b`` binds it; a later import of a name replaces an earlier one. An edge does not say
+    whether its import aliased the name or was a star import: :func:`_source_bindings` reads those.
     """
     module = module_name(path)
     bound: dict[str, str] = {}
@@ -1022,18 +1086,73 @@ def _module_imports(edges: Iterable[Edge], path: str, written: Mapping[str, str]
         if edge.kind is EdgeKind.IMPORTS and edge.source == module and edge.file == path:
             imported = _as_written(edge, set(), written, "python").target
             bound[imported.rpartition(".")[2]] = imported
-    return bound
+    return ModuleBindings(bound)
+
+
+def _source_bindings(path: str, data: bytes, derived: ModuleBindings) -> ModuleBindings:
+    """What the module of *path* binds, read from its source *data* when it may alias, star-import or set
+    ``__all__``; else, or when it does not parse, *derived* (:func:`_module_imports`)."""
+    if not _BINDING_HINT_RE.search(data):
+        return derived
+    read = module_bindings(path, data)
+    return derived if read is None else read
+
+
+def _bindings_to_json(bindings: ModuleBindings) -> dict[str, object]:
+    return {
+        "names": dict(bindings.names),
+        "star": list(bindings.star),
+        "all": None if bindings.exported is None else list(bindings.exported),
+    }
+
+
+def _bindings_from_json(value: object) -> dict[str, ModuleBindings]:
+    """:data:`META_PYTHON_BINDINGS` as read back; an entry not of the shape written is left out."""
+    records: dict[str, ModuleBindings] = {}
+    for path, entry in (value if isinstance(value, dict) else {}).items():
+        if not isinstance(entry, dict):
+            continue
+        names, star, exported = entry.get("names"), entry.get("star"), entry.get("all")
+        if not isinstance(names, dict) or not isinstance(star, list):
+            continue
+        records[str(path)] = ModuleBindings(
+            {str(name): str(imported) for name, imported in names.items()},
+            tuple(str(module) for module in star),
+            None if not isinstance(exported, list) else tuple(str(name) for name in exported),
+        )
+    return records
+
+
+def _recorded_bindings(store: GraphStore) -> dict[str, ModuleBindings] | None:
+    """The bindings *store* recorded; ``None`` for a graph built before they were recorded."""
+    raw = store.get_meta(META_PYTHON_BINDINGS)
+    if raw is None:
+        return None
+    try:
+        return _bindings_from_json(json.loads(raw))
+    except ValueError:
+        return None
+
+
+class _NamesWithin:
+    """*names*, and every name that is one of *modules* or inside one: what a deleted module may have defined."""
+
+    def __init__(self, names: Container[str], modules: set[str]) -> None:
+        self.names, self.modules = names, modules
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.names or (isinstance(name, str) and _under(name, self.modules))
 
 
 class _Index:
     """What the whole root defines, for resolving one file's references against.
 
-    *imports* (:data:`_ModuleImports`) are the names each Python file's module binds by import, followed by
+    *imports* (:data:`_ModuleImports`) are what each Python file's module binds at its top level, followed by
     :meth:`python_target` for a name that module re-exports.
     """
 
     def __init__(
-        self, nodes: Iterable[Node], paths: Sequence[str], imports: Mapping[str, Mapping[str, str]] | None = None
+        self, nodes: Iterable[Node], paths: Sequence[str], imports: Mapping[str, ModuleBindings] | None = None
     ) -> None:
         imports = imports or {}
         self.bash_functions: dict[str, set[str]] = {}
@@ -1056,40 +1175,70 @@ class _Index:
         for path in paths:
             self.basenames.setdefault(path.rpartition("/")[2], []).append(path)
         self.python_roots = _python_roots(paths)
+        plain = _plain_folders(paths)
+        self.plain_folders = tuple(sorted(plain))
+        # The first part of a name -> the plain source folders holding a module or folder of that name.
+        self.plain_by_child: dict[str, list[str]] = {}
+        for folder in self.plain_folders:
+            for child in plain[folder]:
+                self.plain_by_child.setdefault(child, []).append(folder)
         # Every directory a referencing file may sit in, dotted: the prefixes python_target resolves from.
         self.directories = {_dotted(path.rpartition("/")[0]) for path in paths} - {""}
-        # Module name -> bound name -> (imported name as written, the importing file); a module name two
+        # Module name -> bound name -> (imported name as written, the importing file); module name -> (the
+        # modules it star-imports, the importing file); module name -> its literal __all__. A module name two
         # files give (``pkg.py`` beside ``pkg/__init__.py``) is left out rather than guessed.
         self.reexports: dict[str, dict[str, tuple[str, str]]] = {}
+        self.stars: dict[str, tuple[tuple[str, ...], str]] = {}
+        self.exported: dict[str, tuple[str, ...] | None] = {}
+        # Modules whose star import provides every name not starting with ``_`` unless a literal __all__ says
+        # otherwise: a changed or deleted module, whose constants and lost definitions the graph holds no node for.
+        self.open_modules: set[str] = set()
         claimed: dict[str, str] = {}
         for path in sorted(imports):
             module = module_name(path)
             if claimed.setdefault(module, path) != path:
-                self.reexports.pop(module, None)
+                for table in (self.reexports, self.stars, self.exported):
+                    table.pop(module, None)
                 continue
-            self.reexports[module] = {name: (imported, path) for name, imported in imports[path].items()}
+            bindings = imports[path]
+            self.reexports[module] = {name: (imported, path) for name, imported in bindings.names.items()}
+            if bindings.star:
+                self.stars[module] = (bindings.star, path)
+            if bindings.exported is not None:
+                self.exported[module] = bindings.exported
 
-    def path_target(self, written: str) -> str | None:
-        """The bash script a path names by a literal, root-unique trailing file name, else ``None``."""
+    def roots_record(self) -> dict[str, list[str]]:
+        """The package roots and plain source folders, as ``meta`` records them: a refresh that finds them
+        changed resolves every Python file again."""
+        return {"packages": list(self.python_roots), "plain": list(self.plain_folders)}
+
+    def path_target(self, written: str, path: str) -> str | None:
+        """The bash script a path in *path* names by a literal, root-unique trailing file name, else ``None``.
+
+        A path never names the file that holds it.
+        """
         name = written.rstrip("/").rpartition("/")[2]
         if name in ("", ".", "..") or not _LITERAL_FILE_NAME_RE.fullmatch(name):
             return None
         hits = self.basenames.get(name, ())
-        return hits[0] if len(hits) == 1 and hits[0] in self.scripts else None
+        return hits[0] if len(hits) == 1 and hits[0] in self.scripts and hits[0] != path else None
 
-    def python_target(self, written: str, path: str, names: set[str]) -> str | None:
+    def python_target(self, written: str, path: str, names: Container[str]) -> str | None:
         """The qualified name in *names* that *written*, referenced from *path*, resolves to, else ``None``.
 
         *written* is looked up as it is, then inside *path*'s own directory, then under each package root. When
         no form names anything, a form inside a module that binds the next part by a top-level import (a
-        re-export: ``pkg.target`` where ``pkg/__init__.py`` holds ``from pkg.core import target``) is resolved
-        again as that import's name, from the importing file, up to :data:`_REEXPORT_DEPTH` modules deep and
-        through each module's name once, so an import cycle ends unresolved.
+        re-export: ``pkg.target`` where ``pkg/__init__.py`` holds ``from pkg.core import target``, ``from
+        pkg.core import _target as target`` or ``from pkg.core import *``) is resolved again as that import's
+        name, from the importing file, up to :data:`_REEXPORT_DEPTH` modules deep and through each module's
+        name once, so an import cycle ends unresolved. When none of that resolves anything and the name's first
+        part is no standard library module, it is looked up the same way under each plain source folder
+        (:func:`_plain_folders`), and resolves when exactly one gives a match.
         """
         return self._python_target(written, path, names, _REEXPORT_DEPTH, frozenset())
 
     def _python_target(
-        self, written: str, path: str, names: set[str], depth: int, seen: frozenset[tuple[str, str]]
+        self, written: str, path: str, names: Container[str], depth: int, seen: frozenset[tuple[str, str]]
     ) -> str | None:
         if not _DOTTED_NAME_RE.fullmatch(written):
             return None
@@ -1099,41 +1248,109 @@ class _Index:
             (f"{sibling}.{written}",) if sibling else (),
             tuple(f"{prefix}.{written}" for prefix in self.python_roots),
         )
+        found, target = self._tiered(tiers, names, depth, seen)
+        if found:
+            return target
+        first = written.partition(".")[0]
+        if first in _STDLIB_MODULES:
+            return None
+        plain = tuple(f"{folder}.{written}" for folder in self.plain_by_child.get(first, ()))
+        return self._tiered((plain,), names, depth, seen)[1]
+
+    def _tiered(
+        self,
+        tiers: Sequence[Sequence[str]],
+        names: Container[str],
+        depth: int,
+        seen: frozenset[tuple[str, str]],
+    ) -> tuple[bool, str | None]:
+        """Whether a form of the first tier that names anything did, and what it names when exactly one does.
+
+        Every tier is tried directly first, then (above depth 0) through re-exports.
+        """
         for tier in tiers:
             hits = [form for form in tier if form in names]
             if hits:
-                return hits[0] if len(hits) == 1 else None
+                return True, hits[0] if len(hits) == 1 else None
         if depth <= 0:
-            return None
+            return False, None
         for tier in tiers:
             found = {hit for form in tier if (hit := self._reexported(form, names, depth, seen)) is not None}
             if found:
-                return found.pop() if len(found) == 1 else None
-        return None
+                return True, found.pop() if len(found) == 1 else None
+        return False, None
 
-    def _reexported(self, form: str, names: set[str], depth: int, seen: frozenset[tuple[str, str]]) -> str | None:
-        """What *form* names through the import its innermost module makes of the next part, else ``None``."""
+    def _reexported(self, form: str, names: Container[str], depth: int, seen: frozenset[tuple[str, str]]) -> str | None:
+        """What *form* names through the import its innermost module makes of the next part, else ``None``.
+
+        A name the module binds by name is followed before one it binds by a star import.
+        """
         parts = form.split(".")
         cut = next((cut for cut in range(len(parts) - 1, 0, -1) if ".".join(parts[:cut]) in self.python_modules), 0)
         if not cut:
             return None
         key = (".".join(parts[:cut]), parts[cut])
-        binding = self.reexports.get(key[0], {}).get(key[1])
-        if binding is None or key in seen:
+        if key in seen:
             return None
+        binding = self.reexports.get(key[0], {}).get(key[1])
+        if binding is None:
+            source = self._star_source(key[0], key[1], set())
+            if source is None:
+                return None
+            binding = (f"{source}.{key[1]}", self.stars[key[0]][1])
         imported, importer = binding
         return self._python_target(".".join([imported, *parts[cut + 1 :]]), importer, names, depth - 1, seen | {key})
+
+    def _star_source(self, module: str, name: str, visited: set[str]) -> str | None:
+        """The module a star import in *module* takes *name* from, the last such import first, else ``None``.
+
+        *visited* holds every module this search for *name* has already entered, on any branch; *module* joins
+        it, so each module's star imports are walked at most once per search. A module entered on one branch
+        that did not provide the name cannot provide it on another, so the answer is the one a walk of every
+        path would give.
+        """
+        entry = self.stars.get(module)
+        if entry is None:
+            return None
+        visited.add(module)
+        written, importer = entry
+        for star in reversed(written):
+            source = self._python_target(star, importer, self.python_modules, 0, frozenset())
+            if source is not None and self._exports(source, name, visited):
+                return source
+        return None
+
+    def _exports(self, module: str, name: str, visited: set[str]) -> bool:
+        """Whether ``from <module> import *`` binds *name*: one of its literal ``__all__``, else a top-level name
+        it defines or imports that does not start with ``_`` (any such name, for one of :attr:`open_modules`).
+        *visited* (see :meth:`_star_source`) ends a cycle
+        of star imports and keeps a module reached by several paths from being searched again."""
+        if module in visited:
+            return False
+        exported = self.exported.get(module)
+        if exported is not None:
+            return name in exported
+        if name.startswith("_"):
+            return False
+        if module in self.open_modules:
+            return True
+        qualified = f"{module}.{name}"
+        if (qualified in self.python_names and qualified not in self.python_modules) or name in self.reexports.get(
+            module, {}
+        ):
+            return True
+        return self._star_source(module, name, visited) is not None
 
     def python_forms(self, qualified: str, path: str) -> set[str]:
         """Every way a reference may be written to resolve to *qualified*, defined in *path*.
 
         :meth:`python_target` resolves a name from the referencing file's own directory, which may be any
         directory above the definition (``helpers.util.f`` written in ``tools/a.py`` names
-        ``tools.helpers.util.f``), and from each package root; each dotted prefix of *qualified* that is one
-        of those gives the form with it stripped.
+        ``tools.helpers.util.f``), from each package root and from each plain source folder; each dotted
+        prefix of *qualified* that is one of those gives the form with it stripped.
         """
         forms = {qualified}
-        prefixes = {_dotted(path.rpartition("/")[0]), *self.python_roots}
+        prefixes = {_dotted(path.rpartition("/")[0]), *self.python_roots, *self.plain_folders}
         parts = qualified.split(".")
         for cut in range(1, len(parts)):
             prefix = ".".join(parts[:cut])
@@ -1151,10 +1368,14 @@ def _as_written(edge: Edge, own: set[str], written: Mapping[str, str], language:
     """*edge* as its extractor wrote it, undoing a resolution this module made.
 
     An edge to one of the file's own definitions (*own*) is the extractor's
-    and stays. A bash call names its function after ``::``; any other
-    rewritten target is looked up in *written*.
+    and stays, except a bash ``sources`` or ``invokes`` edge: the bash
+    extractors write every one unresolved, so a resolved one is this
+    module's, whatever its target. A bash call names its function after
+    ``::``; any other rewritten target is looked up in *written*.
     """
-    if not edge.resolved or edge.target in own:
+    if not edge.resolved:
+        return edge
+    if edge.target in own and not (language == "bash" and edge.kind in _BASH_PATH_KINDS):
         return edge
     if language == "bash" and edge.kind is EdgeKind.CALLS:
         return dataclasses.replace(
@@ -1193,8 +1414,8 @@ def _resolve_bash(graphs: Sequence[_FileGraph], index: _Index, written: _Written
         edges = []
         for edge in graph.edges:
             edge = _as_written(edge, own, written.get(path, {}), "bash")
-            if edge.kind in (EdgeKind.SOURCES, EdgeKind.INVOKES) and not edge.resolved:
-                target = index.path_target(edge.target)
+            if edge.kind in _BASH_PATH_KINDS and not edge.resolved:
+                target = index.path_target(edge.target, path)
                 if target is None and edge.kind is EdgeKind.INVOKES:
                     target = index.python_target(edge.target, path, index.python_modules)
                 if target is not None:
@@ -1253,8 +1474,13 @@ def _bash_definer(index: _Index, name: str, path: str, closure: Callable[[str], 
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
-def _stored_module_imports(store: GraphStore, path: str, written: Mapping[str, str]) -> dict[str, str]:
-    """:func:`_module_imports` of the Python file *path* as *store* holds it."""
+def _stored_module_imports(
+    store: GraphStore, path: str, written: Mapping[str, str], recorded: Mapping[str, ModuleBindings] | None = None
+) -> ModuleBindings:
+    """What the module of the Python file *path* binds, as *store* holds it: its *recorded* bindings
+    (:data:`META_PYTHON_BINDINGS`), else :func:`_module_imports` of its stored import edges."""
+    if recorded is not None and path in recorded:
+        return recorded[path]
     return _module_imports(store.edges_from(module_name(path)), path, written)
 
 
@@ -1268,29 +1494,40 @@ def _reexport_forms(
     """Every form a reference may be written in whose resolution through a re-export an update can change.
 
     *defined* are the ``(qualified name, file)`` definitions the update added or removed, *before* and *now*
-    the top-level imports of the files before and after it, and *paths* the files it extracted or removed. A
-    module name the update binds anew, unbinds or binds to another name is changed; so, to
-    :data:`_REEXPORT_DEPTH` steps, is one whose import names something changed or inside it.
+    the top-level bindings of the files before and after it, and *paths* the files it extracted or removed. A
+    module name the update binds anew, unbinds or binds to another name is changed, and a whole module whose
+    star imports or ``__all__`` it changes; so, to :data:`_REEXPORT_DEPTH` steps, is one whose import names
+    something changed or inside it, and a whole module whose star import names a module holding something
+    changed.
     """
     through: dict[str, str] = {}
     for path in paths:
-        old, new = before.get(path, {}), now.get(path, {})
+        old, new = before.get(path, _NO_BINDINGS), now.get(path, _NO_BINDINGS)
         module = module_name(path)
-        for name in sorted(old.keys() | new.keys()):
-            if old.get(name) != new.get(name):
+        for name in sorted(old.names.keys() | new.names.keys()):
+            if old.names.get(name) != new.names.get(name):
                 through[f"{module}.{name}"] = path
+        if (old.star, old.exported) != (new.star, new.exported):
+            through[module] = path
     reach = {form for qualified, path in (*defined, *through.items()) for form in index.python_forms(qualified, path)}
     bindings = [
-        (f"{module_name(path)}.{name}", imported, path)
+        (f"{module_name(path)}.{name}", imported, path, False)
         for side in (now, before)
-        for path, names in side.items()
-        for name, imported in names.items()
+        for path, bound in side.items()
+        for name, imported in bound.names.items()
+    ]
+    bindings += [
+        (module_name(path), star, path, True)
+        for side in (now, before)
+        for path, bound in side.items()
+        for star in bound.star
     ]
     for _ in range(_REEXPORT_DEPTH):
         grown = {
             qualified: path
-            for qualified, imported, path in bindings
-            if qualified not in through and _under(imported, reach)
+            for qualified, imported, path, star in bindings
+            if qualified not in through
+            and (any(_under(form, {imported}) for form in reach) if star else _under(imported, reach))
         }
         if not grown:
             break
@@ -1313,6 +1550,90 @@ def _resolve_python(graph: _FileGraph, index: _Index, written: _WrittenTargets) 
                     edge = _resolved(edge, target, rewritten)
         edges.append(edge)
     return _Resolution(graph.nodes, edges, rewritten)
+
+
+def module_references(
+    store: GraphStore, deleted: Iterable[str], changed: Iterable[str] = ()
+) -> tuple[list[Edge], list[Edge]]:
+    """The unresolved references in *store* that would resolve to a file of *deleted* were it still in the root,
+    and the unresolved Python references that resolve to a name inside a Python file of *changed* it still holds.
+
+    Each path of *deleted* the store does not hold is classified by its name (:data:`REGISTRY`). A Python
+    module is reached by an ``imports``, ``calls`` or ``tests`` edge, or a bash ``python3 -m`` invocation,
+    whose written name the rules of "Cross-file resolution" would resolve to the module or to a name inside it,
+    package roots, the referring file's own directory, re-exports and plain source folders included. A bash
+    script is reached by a ``sources`` or ``invokes`` path whose literal trailing file name no other file
+    has. A file in any other language, or one its name does not classify (an extensionless script), is
+    reached by nothing.
+
+    A changed module is read as holding any name, as a deleted one is, so a reference to a constant (which has
+    no node) or to a function the change renamed or removed reaches it by the same rules. In these lookups only,
+    a star import of a changed or deleted module provides every name not starting with ``_`` unless the graph
+    holds the module's literal ``__all__``. Both lists hold each edge once, by file and line; one index of the
+    store serves both.
+    """
+    held = {record.path: record.language for record in store.files()}
+    gone = [path for path in dict.fromkeys(deleted) if path not in held]
+    languages = {path: REGISTRY.classify(path).language for path in gone}
+    python = {path for path in gone if languages[path] == "python"}
+    scripts = {path for path in gone if languages[path] == "bash"}
+    kept = {path for path in dict.fromkeys(changed) if held.get(path) == "python"}
+    if not python and not scripts and not kept:
+        return [], []
+    nodes = store.nodes()
+    written: _WrittenTargets = dict(_read_json_meta(store, META_WRITTEN_TARGETS, {}))  # type: ignore[arg-type]
+    recorded = _recorded_bindings(store)
+    imports = {
+        path: _stored_module_imports(store, path, written.get(path, {}), recorded)
+        for path, language in held.items()
+        if language == "python"
+    }
+    index = _Index(nodes, [*held, *gone], imports)
+    modules = {module_name(path) for path in python}
+    kept_modules = {module_name(path) for path in kept}
+    index.python_modules |= modules
+    index.scripts |= scripts
+    index.open_modules = modules | kept_modules
+    module_names = _NamesWithin(index.python_modules, modules)
+    externals = {(node.file, node.qualified_name) for node in nodes if node.kind is NodeKind.EXTERNAL}
+
+    def offer(found: _FoundEdges, edge: Edge) -> None:
+        found.setdefault((edge.file, edge.line, edge.kind.value, edge.source, edge.target), edge)
+
+    def python_references(paths: set[str], within: set[str]) -> _FoundEdges:
+        """The unresolved Python references whose written name resolves to one of *within* or a name inside."""
+        found: _FoundEdges = {}
+        names = _NamesWithin(index.python_names, within)
+        defined = [(module_name(path), path) for path in sorted(paths)]
+        forms = {form for qualified, path in defined for form in index.python_forms(qualified, path)}
+        forms |= _reexport_forms(index, defined, {}, imports, ())
+        for form in sorted(forms):
+            for edge in store.edges_under(form):
+                if edge.resolved or held.get(edge.file) != "python" or edge.kind not in _PYTHON_REFERENCE_KINDS:
+                    continue
+                if edge.kind is EdgeKind.CALLS and (edge.file, edge.target) in externals:
+                    continue
+                target = index.python_target(edge.target, edge.file, names)
+                if target is not None and _under(target, within):
+                    offer(found, edge)
+        return found
+
+    gone_found = python_references(python, modules) if python else {}
+    bash = sorted(path for path, language in held.items() if language == "bash") if python or scripts else []
+    for path in bash:
+        for edge in store.edges(path):
+            if edge.resolved or edge.kind not in _BASH_PATH_KINDS:
+                continue
+            target = index.path_target(edge.target, path)
+            if target is None and edge.kind is EdgeKind.INVOKES and python:
+                module = index.python_target(edge.target, path, module_names)
+                reaches = module is not None and _under(module, modules)
+            else:
+                reaches = target in scripts
+            if reaches:
+                offer(gone_found, edge)
+    kept_found = python_references(kept, kept_modules) if kept else {}
+    return [gone_found[key] for key in sorted(gone_found)], [kept_found[key] for key in sorted(kept_found)]
 
 
 # -- the build ---------------------------------------------------------------
@@ -1659,6 +1980,8 @@ def _update(
 
     written: _WrittenTargets = dict(_read_json_meta(store, META_WRITTEN_TARGETS, {}))  # type: ignore[arg-type]
     roots_before = _read_json_meta(store, META_PYTHON_ROOTS, [])
+    # None for a graph built before bindings were recorded: every Python file's are read from its source.
+    recorded_bindings = _recorded_bindings(store)
     changes = _Changes([], [], [], [], list(listing.notes))
     fresh: dict[str, _FileGraph] = {}
     current = set(sources)
@@ -1689,9 +2012,9 @@ def _update(
         if graph.record.language == "python"
         for qualified in _own_names(graph)
     }
-    # The re-exports the update may change: the top-level imports of the changed and removed files, as stored.
+    # The re-exports the update may change: the top-level bindings of the changed and removed files, as stored.
     imports_before: _ModuleImports = {
-        path: _stored_module_imports(store, path, written.get(path, {}))
+        path: _stored_module_imports(store, path, written.get(path, {}), recorded_bindings)
         for path in (*changes.changed, *changes.removed)
         if before[path].language == "python"
     }
@@ -1709,16 +2032,25 @@ def _update(
     language = {record.path: record.language for record in before.values()}
     language.update({path: graph.record.language for path, graph in fresh.items()})
     unchanged = sorted(current - set(fresh))
-    imports: _ModuleImports = {
-        path: _stored_module_imports(store, path, written.get(path, {}))
-        for path in unchanged
-        if language[path] == "python"
-    }
-    imports.update(
-        (path, _module_imports(graph.edges, path, {}))
-        for path, graph in fresh.items()
-        if graph.record.language == "python"
-    )
+    # Each Python file's top-level bindings; those its import edges cannot give are recorded in meta.
+    imports: _ModuleImports = {}
+    bindings_record: dict[str, dict[str, object]] = {}
+    for path in unchanged:
+        if language[path] == "python":
+            stored = _stored_module_imports(store, path, written.get(path, {}), recorded_bindings)
+            if recorded_bindings is None:  # stored is what the import edges give
+                imports[path] = _source_bindings(path, sources[path].data, stored)
+                keep = imports[path] != stored
+            else:
+                imports[path], keep = stored, path in recorded_bindings
+            if keep:
+                bindings_record[path] = _bindings_to_json(imports[path])
+    for path, graph in fresh.items():
+        if graph.record.language == "python":
+            derived = _module_imports(graph.edges, path, {})
+            imports[path] = _source_bindings(path, sources[path].data, derived)
+            if imports[path] != derived:
+                bindings_record[path] = _bindings_to_json(imports[path])
     index = _Index((node for nodes in nodes_by_file.values() for node in nodes), listing.paths, imports)
 
     writes: dict[str, _FileGraph] = dict(fresh)
@@ -1737,7 +2069,7 @@ def _update(
         settle(graph, resolution)
 
     stored_python = [path for path in unchanged if language[path] == "python"]
-    if list(index.python_roots) != list(roots_before) and stored_python:
+    if (recorded_bindings is None or index.roots_record() != roots_before) and stored_python:
         affected = stored_python
     else:
         defined = defined_before ^ defined_now
@@ -1758,7 +2090,8 @@ def _update(
     for path in sorted(writes):
         store.replace_file(writes[path].record, writes[path].nodes, writes[path].edges)
     store.set_meta(META_WRITTEN_TARGETS, json.dumps(written, sort_keys=True, separators=(",", ":")))
-    store.set_meta(META_PYTHON_ROOTS, json.dumps(list(index.python_roots)))
+    store.set_meta(META_PYTHON_ROOTS, json.dumps(index.roots_record(), sort_keys=True))
+    store.set_meta(META_PYTHON_BINDINGS, json.dumps(bindings_record, sort_keys=True, separators=(",", ":")))
     if fingerprints is not None:
         store.set_meta(META_EXTRACTOR_FINGERPRINTS, json.dumps(dict(fingerprints), sort_keys=True))
     return changes
@@ -2007,11 +2340,27 @@ def read_index(index_path: str | os.PathLike[str]) -> list[IndexEntry]:
     return entries
 
 
+#: Suffix of the lock file beside ``roots/index.tsv`` (``roots/index.tsv.lock``) that every
+#: read-change-write of the index holds; readers take no lock, the atomic rename keeps each read whole.
+INDEX_LOCK_SUFFIX = ".lock"
+
+
+def _index_lock(index_path: pathlib.Path, op: str) -> contextlib.AbstractContextManager[None]:
+    """The exclusive lock one read-change-write of *index_path* holds, waiting for it, until its rename is done."""
+    return serialized_update(
+        index_path.with_name(index_path.name + INDEX_LOCK_SUFFIX),
+        holder="codegraph.builder",
+        op=op,
+        task=os.environ.get("PGAI_TASK_ID") or "none",
+    )
+
+
 def _record_in_index(location: CacheLocation, commit: str, built_at: str) -> None:
     """Write *location*'s line into ``roots/index.tsv``, replacing the root's earlier line."""
-    entries = [entry for entry in read_index(location.index_path) if entry.root_hash != location.root_hash]
-    entries.append(IndexEntry(location.root_hash, str(location.root), commit, built_at))
-    _write_index(location.index_path, entries)
+    with _index_lock(location.index_path, "record"):
+        entries = [entry for entry in read_index(location.index_path) if entry.root_hash != location.root_hash]
+        entries.append(IndexEntry(location.root_hash, str(location.root), commit, built_at))
+        _write_index(location.index_path, entries)
 
 
 def _drop_from_index(location: CacheLocation) -> None:
@@ -2020,14 +2369,21 @@ def _drop_from_index(location: CacheLocation) -> None:
 
 
 def _drop_hashes_from_index(index_path: pathlib.Path, hashes: set[str]) -> None:
-    """Remove every ``roots/index.tsv`` line whose root hash is in *hashes*; the file is rewritten only if one goes."""
-    entries = read_index(index_path)
-    kept = [entry for entry in entries if entry.root_hash not in hashes]
-    if len(kept) != len(entries):
-        _write_index(index_path, kept)
+    """Remove every ``roots/index.tsv`` line whose root hash is in *hashes*; the file is rewritten only if one goes.
+
+    A missing index has no line to drop, so nothing is locked or created for it.
+    """
+    if not index_path.is_file():
+        return
+    with _index_lock(index_path, "drop"):
+        entries = read_index(index_path)
+        kept = [entry for entry in entries if entry.root_hash not in hashes]
+        if len(kept) != len(entries):
+            _write_index(index_path, kept)
 
 
 def _write_index(index_path: pathlib.Path, entries: Iterable[IndexEntry]) -> None:
+    """Replace *index_path* with *entries* by an atomic rename; the caller holds :func:`_index_lock`."""
     lines = ["\t".join(_INDEX_HEADER)]
     lines += ["\t".join(_tsv_field(value) for value in dataclasses.astuple(entry)) for entry in entries]
     atomic_write(index_path, "\n".join(lines) + "\n", prefix=".index_tsv_tmp_", preserve_mode=True)

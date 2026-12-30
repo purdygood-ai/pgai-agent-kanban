@@ -1,0 +1,109 @@
+{
+  "recommendation": "ship-with-concerns",
+  "systemic_risk": "medium",
+  "summary": "The search rewrite verifies with two gaps, one filed as a priority.",
+  "findings": [
+    {
+      "number": 1,
+      "label": "1",
+      "title": "search ignores the in-stock filter",
+      "heading": "Finding 1 — search ignores the in-stock filter",
+      "level": 3,
+      "body": "**Category:** bug\n**Fix Effort:** small (1 CODER task)\n**Systemic Risk:** medium\n**Regression:** yes\n**Integrity:** none (a test assertion failure, not a breakage)\n**Filed As:** cites existing **BUG-9105** (open) — not filed again",
+      "filed_as": "BUG-9105",
+      "filed_by": null,
+      "severity": null,
+      "category": "bug",
+      "regression": "yes",
+      "integrity": "none",
+      "fix_effort": "small",
+      "systemic_risk": "medium",
+      "extra": {},
+      "raw": {
+        "category": "bug",
+        "fix_effort": "small (1 CODER task)",
+        "systemic_risk": "medium",
+        "regression": "yes",
+        "integrity": "none (a test assertion failure, not a breakage)",
+        "filed_as": "cites existing **BUG-9105** (open) — not filed again"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": 2,
+      "label": "2",
+      "title": "(scope): typo tolerance is not in the requirement",
+      "heading": "Finding 2 (scope): typo tolerance is not in the requirement",
+      "level": 3,
+      "body": "**Category:** gap\n**Fix Effort:** medium (3-5 CODER tasks)\n**Systemic Risk:** high (customers searching with typos find nothing)\n**Regression:** no\n**Integrity:** none\n**Filed As:** PRIORITY-9001 (filed as a priority: new scope)",
+      "filed_as": "PRIORITY-9001",
+      "filed_by": null,
+      "severity": null,
+      "category": "gap",
+      "regression": "no",
+      "integrity": "none",
+      "fix_effort": "medium",
+      "systemic_risk": "high",
+      "extra": {},
+      "raw": {
+        "category": "gap",
+        "fix_effort": "medium (3-5 CODER tasks)",
+        "systemic_risk": "high (customers searching with typos find nothing)",
+        "regression": "no",
+        "integrity": "none",
+        "filed_as": "PRIORITY-9001 (filed as a priority: new scope)"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": null,
+      "label": "A",
+      "title": "empty queries return the whole catalogue",
+      "heading": "Finding A: empty queries return the whole catalogue",
+      "level": 4,
+      "body": "**Category:** gap\n**Fix Effort:** small\n**Systemic Risk:** low (isolated to the empty query)\n**Filed As:** BUG-9107",
+      "filed_as": "BUG-9107",
+      "filed_by": null,
+      "severity": null,
+      "category": "gap",
+      "regression": null,
+      "integrity": null,
+      "fix_effort": "small",
+      "systemic_risk": "low",
+      "extra": {},
+      "raw": {
+        "category": "gap",
+        "fix_effort": "small",
+        "systemic_risk": "low (isolated to the empty query)",
+        "filed_as": "BUG-9107"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": null,
+      "label": "B",
+      "title": "result counts are right",
+      "heading": "Finding B: result counts are right",
+      "level": 4,
+      "body": "**Category:** pass",
+      "filed_as": null,
+      "filed_by": null,
+      "severity": null,
+      "category": "pass",
+      "regression": null,
+      "integrity": null,
+      "fix_effort": null,
+      "systemic_risk": null,
+      "extra": {},
+      "raw": {
+        "category": "pass"
+      },
+      "sub_findings": []
+    }
+  ],
+  "raw": {
+    "recommendation": "SHIP-WITH-CONCERNS",
+    "systemic_risk": "Medium"
+  },
+  "integration_tests": null
+}

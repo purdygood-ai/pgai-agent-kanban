@@ -18,8 +18,11 @@ Configuration keys (all in [api] section of kanban.cfg):
               false: bind every interface (0.0.0.0), or host when that
               names a non-loopback address, accept any Host header, and
               warn at start that the API has no authentication.
-              Accepts true/false (also yes/no, on/off, 1/0); any other value
-              reads as true, with a one-line warning on stderr.
+              Accepts exactly true or false. Any other value (True, yes, no,
+              on, off, 1, 0, a typo) is refused: the error contract
+              api_config.localhost_only.not_a_boolean, naming the value and
+              the file, is printed on stderr and the API stays on loopback
+              (true); the server still starts. Blank or absent reads as true.
 
     allowed_origins — browser origins allowed to make cross-origin requests.
               localhost (default): any http(s)://localhost or
@@ -44,7 +47,8 @@ Port precedence (highest first):
     1. ``PGAI_API_PORT`` environment variable, when set to an integer.
        A blank value reads as unset; a non-integer value is ignored with a
        one-line warning on stderr.
-    2. ``[api] port`` in kanban.cfg (a non-integer value reads as absent).
+    2. ``[api] port`` in kanban.cfg (a non-integer value reads as absent, with
+       one warning line on stderr naming the file, the key and the value).
     3. The built-in default, 8300.
 
 This module is the only implementation of that precedence.  The server
@@ -92,6 +96,7 @@ if not __package__:
 
 from pgai_agent_kanban.env import resolve_kanban_root  # noqa: E402
 from pgai_agent_kanban.lib import ini  # noqa: E402
+from pgai_agent_kanban.lib.error_contract import emit_error_contract, shell_quote  # noqa: E402
 from pgai_agent_kanban.lib import temp_root  # noqa: E402
 
 _DEFAULT_HOST = "127.0.0.1"
@@ -106,8 +111,8 @@ _DEFAULT_LOCALHOST_ONLY = True
 LOCALHOST_ORIGINS = "localhost"
 _ORIGINS_OFF = "none"
 _DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (LOCALHOST_ORIGINS,)
-_TRUE_WORDS = frozenset({"true", "yes", "on", "1"})
-_FALSE_WORDS = frozenset({"false", "no", "off", "0"})
+#: The error key of a localhost_only value that is neither true nor false.
+LOCALHOST_ONLY_NOT_A_BOOLEAN = "api_config.localhost_only.not_a_boolean"
 # An exact browser origin: scheme, host and optional port, no path.
 _ORIGIN_RE = re.compile(r"^https?://[^/\s?#]+$", re.IGNORECASE)
 # The resolver's last-resort temp root, bound here for readers of this module.
@@ -147,22 +152,35 @@ def _positive_int(raw: str, default: int) -> int:
     return value if value > 0 else default
 
 
-def _parse_localhost_only(raw: str) -> bool:
-    """*raw* as the ``localhost_only`` boolean; anything unrecognised reads as true.
+def _parse_localhost_only(raw: str, cfg_path: pathlib.Path) -> bool:
+    """*raw*, read from *cfg_path*, as the ``localhost_only`` boolean.
 
-    Fails toward the narrower exposure: a mistyped value keeps the API on
-    loopback, and says so on stderr naming the value and the accepted words.
+    Only ``true`` and ``false`` are accepted; blank reads as true. Any other
+    value -- another case such as ``True``, or ``yes``/``no``, ``on``/``off``,
+    ``1``/``0`` -- is refused: the three-line error contract
+    (:data:`LOCALHOST_ONLY_NOT_A_BOOLEAN`, naming the key, the value and the
+    file, with a remedy that sets the key to ``true``) is printed on stderr
+    and the answer is true. A refusal fails toward the narrower exposure and
+    never stops the server from starting.
     """
-    value = raw.strip().lower()
-    if not value or value in _TRUE_WORDS:
+    value = raw.strip()
+    if value in ("", "true"):
         return True
-    if value in _FALSE_WORDS:
+    if value == "false":
         return False
-    print(
-        f"kanban.cfg [{_SECTION}] localhost_only = {raw.strip()!r} is not true or false; "
-        "keeping the API on loopback (true). Set it to true or false, e.g. localhost_only = false.",
-        file=sys.stderr,
+    message = (
+        f"[{_SECTION}] localhost_only in {cfg_path} is {value!r}, which is not an accepted value; "
+        "it must be true or false ('True', 'on', 'yes', 'off', 'no', '1' and '0' are not accepted spellings), "
+        "so the API stays on loopback (true)."
     )
+    section = f"/^[[:space:]]*\\[{_SECTION}\\]/,/^[[:space:]]*\\[/"
+    edit = f"{section} s/^[[:space:]]*localhost_only[[:space:]]*=.*/localhost_only = true/"
+    remedy = f"sed -i {shell_quote(edit)} {shell_quote(cfg_path)}"
+    # CONVERT (docs/blocking-site-census.md): a value that is neither true nor false is
+    # not read as consent to bind beyond loopback. The API stays on loopback and starts;
+    # the refusal names the value so the operator can set the key to the spelling it means.
+    # CENSUS-ANCHOR: api-config-localhost-only-not-a-boolean-01
+    emit_error_contract(LOCALHOST_ONLY_NOT_A_BOOLEAN, message, remedy)
     return True
 
 
@@ -255,7 +273,16 @@ def load_api_config() -> ApiConfig:
     configuration file present (useful for integration tests).
 
     ``PGAI_API_PORT``, when set to an integer, overrides the port from
-    kanban.cfg (see the module docstring for the full precedence).
+    kanban.cfg (see the module docstring for the full precedence).  A
+    kanban.cfg ``[api] port`` that is not an integer is ignored with one
+    line on stderr naming the file, the key and the value, and 8300 is used;
+    the line is not printed when ``PGAI_API_PORT`` overrides it.
+
+    Each key is read line by line (:func:`pgai_agent_kanban.lib.ini.get_value`),
+    as the bash scripts read it: a line that is not a setting, a repeated
+    section or key, or a byte that is not UTF-8 costs no other setting; the
+    first value of each key counts, and one line on stderr names the file
+    and the fault.
 
     Raises:
         RuntimeError: When ``PGAI_AGENT_KANBAN_ROOT_PATH`` is unset or empty.
@@ -278,28 +305,26 @@ def load_api_config() -> ApiConfig:
             kanban_root=kanban_root,
         )
 
-    parser = ini.load(cfg_path)
+    def read(key: str, fallback: str) -> str:
+        return ini.get_value(cfg_path, _SECTION, key, default=fallback)
 
-    host = _DEFAULT_HOST
-    port = _DEFAULT_PORT
-    shell_out_timeout = _DEFAULT_SHELL_OUT_TIMEOUT_SECONDS
-    localhost_only = _DEFAULT_LOCALHOST_ONLY
-    allowed_origins = _DEFAULT_ALLOWED_ORIGINS
-
-    if parser.has_section(_SECTION):
-        host = parser.get(_SECTION, "host", fallback=_DEFAULT_HOST).strip()
-        port_raw = parser.get(_SECTION, "port", fallback=str(_DEFAULT_PORT)).strip()
-        try:
-            port = int(port_raw)
-        except ValueError:
-            # Non-integer port in config; fall back to default.
-            port = _DEFAULT_PORT
-        shell_out_timeout = _positive_int(
-            parser.get(_SECTION, "shell_out_timeout_seconds", fallback=""),
-            _DEFAULT_SHELL_OUT_TIMEOUT_SECONDS,
-        )
-        localhost_only = _parse_localhost_only(parser.get(_SECTION, "localhost_only", fallback=""))
-        allowed_origins = parse_allowed_origins(parser.get(_SECTION, "allowed_origins", fallback=""))
+    host = read("host", _DEFAULT_HOST).strip()
+    port_raw = read("port", str(_DEFAULT_PORT)).strip()
+    try:
+        port = int(port_raw)
+    except ValueError:
+        port = _DEFAULT_PORT
+        # A valid PGAI_API_PORT wins anyway, so the file's typo changes
+        # nothing and is not reported.
+        if port_override is None:
+            print(
+                f"{cfg_path} [{_SECTION}] port {port_raw!r} is not an integer port; "
+                f"using {_DEFAULT_PORT}. Set it to a number, e.g. port = 8301.",
+                file=sys.stderr,
+            )
+    shell_out_timeout = _positive_int(read("shell_out_timeout_seconds", ""), _DEFAULT_SHELL_OUT_TIMEOUT_SECONDS)
+    localhost_only = _parse_localhost_only(read("localhost_only", ""), cfg_path)
+    allowed_origins = parse_allowed_origins(read("allowed_origins", ""))
 
     if port_override is not None:
         port = port_override

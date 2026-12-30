@@ -37,7 +37,8 @@
 #
 # Both functions require all three of error_key, message, and remedy to be
 # non-empty — a missing field defeats the point of a dual-channel contract,
-# so a blank error_key, message, or remedy is treated as a caller bug and
+# so a blank error_key, message, or remedy (empty, or only spaces, tabs and
+# newlines, as the Python twin judges it) is treated as a caller bug and
 # refused rather than silently emitting a two-field or one-field block.
 # This validation prints a plain diagnostic (not the house shape itself, to
 # avoid a tautological self-reference) and returns 1.
@@ -54,13 +55,21 @@
 # emitter next year is queryable for free, with no per-site plumbing.
 #
 #   - Project scope: the optional 4th argument, falling back to the
-#     ambient PGAI_PROJECT_NAME environment variable (the same resolution
+#     ambient PGAI_PROJECT_NAME environment variable, which the shared
+#     operator parse (operator_args.sh) sets from a --project carrying a
+#     value (the same resolution
 #     order team/scripts/lib/project_paths.sh's pp_require_project_context
 #     uses everywhere else in this framework). When neither is set — a
 #     kanban-root-level refusal, or one that fires before a project is
 #     resolved — recording is skipped entirely: it goes NOWHERE, never
 #     guesses a project, and never writes into an arbitrary project's
-#     directory.
+#     directory. A caller whose refusal names no project while an
+#     unrelated one may be inherited clears the ambient name for that one
+#     call (PGAI_PROJECT_NAME="" pgai_emit_error_contract ...): the
+#     project resolver (project_paths.sh's pp_resolve_project_name) does
+#     this for its not-found and ambiguous refusals, so a refusal about an
+#     unregistered or ambiguous name is recorded in no project's ledger
+#     and narrates no "refusal_ledger: ..." line.
 #   - Surface: derived automatically from the immediate caller
 #     (${BASH_SOURCE[1]}:${FUNCNAME[1]}) — no call site needs to pass this.
 #   - Recording is best-effort: it never changes this function's own exit
@@ -109,14 +118,15 @@ fi
 # ---------------------------------------------------------------------------
 # pgai_format_error_contract <error_key> <message> <remedy>
 # Echoes the formatted three-line house-shape block. Returns 1 (no output)
-# if any argument is missing or empty.
+# if any argument is missing, empty, or only blanks (spaces, tabs,
+# newlines); blanks inside a part are kept as given.
 # ---------------------------------------------------------------------------
 pgai_format_error_contract() {
     local error_key="${1:-}"
     local message="${2:-}"
     local remedy="${3:-}"
 
-    if [[ -z "$error_key" || -z "$message" || -z "$remedy" ]]; then
+    if [[ "$error_key" != *[![:space:]]* || "$message" != *[![:space:]]* || "$remedy" != *[![:space:]]* ]]; then
         echo "pgai_format_error_contract: all three arguments (error_key, message, remedy) are required and must be non-empty; got error_key='${error_key}' message='${message}' remedy='${remedy}'" >&2
         return 1
     fi
@@ -146,8 +156,8 @@ _pgai_error_contract_source_refusal_ledger() {
 # pgai_emit_error_contract <error_key> <message> <remedy> [project]
 # Prints the formatted three-line house-shape block to stderr, followed by
 # a trailing newline. Returns 1 (nothing printed to stderr beyond the
-# validation diagnostic) if any of error_key, message, or remedy is missing
-# or empty.
+# validation diagnostic) if any of error_key, message, or remedy is missing,
+# empty, or only blanks.
 #
 # Also records the refusal into the most-recent-refusal ledger for the
 # project in scope — see "Refusal-ledger recording" in this file's header.

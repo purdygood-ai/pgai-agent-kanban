@@ -18,9 +18,16 @@
 #       / provider_parse_output, orchestrated by the private
 #       _wd_run_provider_and_capture_tokens helper below), optionally under
 #       the per-task deadline watchdog. Returns 0 to proceed to the finalize
-#       stage, or 2 for the FATAL internal-state-loss condition, matching
-#       process_one_task's own (arguably overloaded, but
-#       behavior-preserving) reuse of exit code 1 when it in turn `return`s.
+#       stage, 3 for a task whose ## State no longer reads BACKLOG once the
+#       prompt is built (retired, closed, blocked or deleted meanwhile; it is
+#       not started, its worktree is given back), or 2 for the FATAL
+#       internal-state-loss condition, matching process_one_task's own
+#       (arguably overloaded, but behavior-preserving) reuse of exit code 1
+#       when it in turn `return`s.
+#
+#   wd_give_back_task_worktree <label> [<task_folder>]
+#       Gives back a TESTER's PGAI_DEV_TREE_PATH, the task's worktree and the
+#       dev tree's branch for a dispatch that does not reach finalize.
 #
 # Contract: called from within process_one_task's own stack frame (never a
 # subshell); relies on bash's dynamic scoping to read/write process_one_task's
@@ -43,7 +50,11 @@
 # CLEANUP_ON_EXIT_USAGE_HOOK (script_common.sh) names
 # wd_recover_signal_stopped_call_usage (wake_driver_usage_recovery.sh) while a
 # provider runs with no watchdog, so a wake stopped mid-call still records
-# that call's usage. Before the
+# that call's usage. wd_liveness_stop_arm / wd_liveness_stop_disarm
+# (wake_task_liveness_stop.sh, self-sourced) bracket the dispatch, so a
+# SIGTERM/SIGINT/SIGHUP stopping the wake meanwhile marks the task's liveness
+# record stopped_by=<signal>, which the stale-active sweep does not count as
+# a zero-progress cycle. Before the
 # [A] write, task_finalize_record_clear (wake_reconcile_sweeps.sh) drops the
 # previous dispatch's finalize record, so a DONE this dispatch reaches without
 # the wake's own finalize is gated by the reconciliation sweeps.
@@ -112,6 +123,8 @@ source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_stack_fallback.sh"
 declare -F wd_cm_scripted_run >/dev/null || source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_cm_scripted.sh"
 # shellcheck source=wake_driver_devtree.sh
 declare -F wd_pollution_pre_snapshot >/dev/null || source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_devtree.sh"
+declare -F wd_liveness_stop_arm >/dev/null || source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_task_liveness_stop.sh"
+declare -F wake_worktree_save_uncommitted >/dev/null || source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_worktree_dirty.sh"
 # The JSON field reads below go through pp_run_ops (wake_bootstrap.sh's,
 # when this stage is loaded through the driver).
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
@@ -408,11 +421,46 @@ _wd_refresh_project_lock_mtime() {
   pgai_lock_refresh_held_mtime "${_project_lock_file:-}" "${_project_lock_fd:-}"
 }
 
+# ---------------------------------------------------------------------------
+# wd_give_back_task_worktree <label> [<task_folder>]
+# Gives back what a dispatch took when the task does not reach wd_finalize_task: a TESTER's
+# PGAI_DEV_TREE_PATH, the task's worktree and the dev tree's branch (wd_devtree_restore <label>).
+# With <task_folder>, the worktree's uncommitted work is first saved under its
+# artifacts/block-evidence/ (wake_worktree_save_uncommitted); a worktree whose work cannot be saved is
+# kept. The torn-down line is logged only after a teardown that returned 0. Returns 0.
+# ---------------------------------------------------------------------------
+wd_give_back_task_worktree() {
+  local _label="$1" _evidence="${2:-}"
+  [[ "${SUBAGENT:-}" != "tester" || -z "${_task_worktree_path:-}" ]] || export PGAI_DEV_TREE_PATH="${_canonical_dev_tree_path}"
+  if [[ -n "${_task_worktree_path:-}" ]]; then
+    if [[ -n "$_evidence" ]] && ! wake_worktree_save_uncommitted "$_evidence" "$_task_worktree_path" "task ${task_id}"; then
+      log "task ${task_id}: WARNING: ${WAKE_WORKTREE_KEPT_REASON:-worktree ${_task_worktree_path} kept} (${_label})"
+    elif teardown_task_worktree "$task_id" "${_canonical_dev_tree_path}"; then
+      log "task ${task_id}: worktree torn down (${_label})"; _task_worktree_path=""
+    else
+      log "task ${task_id}: worktree teardown FAILED (left at ${_task_worktree_path})"
+    fi
+  fi
+  wd_devtree_restore "$_label"
+  return 0
+}
+
 wd_invoke_task() {
   local prompt
   local _wd_prompt_sans_telemetry="" _wd_prompt_sans_stack="" _wd_prompt_sans_stack_telemetry=""
   local _wd_telemetry_gate_active="false" _wd_safeguard_retry_ran=false   # the retry runs at most once per dispatch
   _wd_build_task_prompt
+
+  # ## State is read again after the slow preparation steps: a task an operator retired, closed, blocked or
+  # deleted meanwhile is not started, and its state, marker and finalize record stay as the operator left them.
+  local _wd_state_now=""
+  _wd_state_now="$(get_state "$task_status" 2>/dev/null)" || _wd_state_now=""
+  if [[ "$_wd_state_now" != "BACKLOG" ]]; then
+    log "task ${task_id}: ## State reads ${_wd_state_now:-nothing readable (status.md gone or unreadable)} after preparation, not BACKLOG; not starting it"
+    wd_give_back_task_worktree "not started"
+    LAST_TASK_FINAL_STATE="$_wd_state_now"
+    return 3
+  fi
 
   # A finalize record names the dispatch whose finalize wrote it; this one has
   # not finalized yet, so the previous record goes before the [A] is written.
@@ -459,22 +507,7 @@ wd_invoke_task() {
   if [[ -z "${_CURRENT_PROJECT:-}" ]]; then
     log "FATAL: _CURRENT_PROJECT unset in process_one_task — outer loop internal state lost"
     log "       Refusing to proceed; this would route a task to the wrong project."
-    # Restore PGAI_DEV_TREE_PATH before teardown (TESTER may have overridden it).
-    if [[ "$SUBAGENT" == "tester" && -n "${_task_worktree_path:-}" ]]; then
-      export PGAI_DEV_TREE_PATH="${_canonical_dev_tree_path}"
-    fi
-    # Tear down any worktree created for this task before returning; the
-    # torn-down line is logged only when the teardown returned 0, as on the
-    # finalize path. A failed teardown does not stop the rest of this block.
-    if [[ -n "${_task_worktree_path:-}" ]]; then
-      if teardown_task_worktree "$task_id" "${_canonical_dev_tree_path}"; then
-        log "task ${task_id}: worktree torn down (FATAL path)"
-      else
-        log "task ${task_id}: worktree teardown FAILED (left at ${_task_worktree_path})"
-      fi
-    fi
-    # Put a parked dev tree back on the branch it was found on (FATAL early-exit).
-    wd_devtree_restore "FATAL early-exit"
+    wd_give_back_task_worktree "FATAL early-exit"
     return 2
   fi
 
@@ -576,6 +609,8 @@ wd_invoke_task() {
     log "WARNING: task ${task_id}: dispatch ledger write failed (${task_log_dir}/dispatch.jsonl); the transient-error check will skip this task until its next dispatch"
   fi
 
+  # A signal stopping the wake from here to the disarm below marks the liveness record (its header).
+  ! declare -F wd_liveness_stop_arm >/dev/null || wd_liveness_stop_arm "$task_id"
   # WATCHDOG-INVOKE-BEGIN
   # The dispatch body: the one call both paths below make to run the task.
   _wd_run_dispatch_body() {
@@ -707,6 +742,7 @@ wd_invoke_task() {
     CLEANUP_ON_EXIT_USAGE_HOOK=""
   fi
   # WATCHDOG-INVOKE-END
+  ! declare -F wd_liveness_stop_disarm >/dev/null || wd_liveness_stop_disarm
   [[ "${_task_killed}" != "true" ]] || wd_recover_killed_call_usage
   [[ "${_wd_linger_stopped}" != "true" ]] || wd_recover_linger_stopped_call_usage
 

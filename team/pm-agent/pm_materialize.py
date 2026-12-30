@@ -24,7 +24,8 @@ Plan JSON schema (per task):
                               in its README instead.
     git_repo            str — repo URL or "none". In a git workflow the README
                               renders the project.cfg git_repo_url when
-                              push_to_remote is not false, else
+                              the push decision pushes for its push_to_remote
+                              (absent, blank or true), else
                               "local (no remote in use)" — never "none".
     source_branch       str — typically "main" or "rc/<version>", or "none" if no git
     goal                str
@@ -37,40 +38,25 @@ Plan JSON schema (per task):
                                   folder is written the assembled graph is checked: a
                                   self-reference, a dependency cycle, or an entry naming
                                   no task's sequence exits 1 naming the tasks involved.
+                                  An entry waits for every task carrying that sequence.
     notes               str
 
+    Before anything reads them, a single value in a list field becomes a list of
+    one (blank text or "none" an empty list), a list in a text field becomes
+    bullets, and a blank, null or "none" role or assigned_agent reads as absent.
+
 Top-level plan fields:
-    workflow_type           str — plugin name resolved as workflows/<type>/pipeline.yaml.
-                                  "release" is the default when absent or empty.
-                                  Any registered plugin directory is a valid value; the set
-                                  is not closed.  A plugin without pipeline.yaml decomposes
-                                  via the simple wf_agents path (no pipeline steps).
-    source_branch           str — shared branch name for the shared-branch decomposition mode
-                                  (workflow_type="feature"; falls back to active RC if unset)
-    test_required           str — "true" (default) or "false"; controls TESTER task injection
-    parent_branch           str — branch the shared feature branch is created from (default: "main")
-    target_version          str — explicit semver version (vX.Y.Z), or "none". Discovery
-                                  resolves an auto/next-patch/empty ## Target Version and
-                                  writes it into the requirements file before PM runs, so
-                                  the materializer never resolves one: "auto" and
-                                  "next-patch" are refused (exit 1, nothing written), and
-                                  so is an empty/absent value on a release-shaped workflow.
-    human_approval_required str — "required" or "auto" (default); combined with the
-                                  requirements document's ## Human Approval Required,
-                                  and "required" on either side injects the gate
+    workflow_type           str — requirement's ## Workflow Type first word, lower case, else plan's; else "release"
+    source_branch           str — plan's value other than "none", else requirement's; feature: else active RC, or stop
+    test_required           bool|str — requirement's ## Test Required first word, else plan's; false/0/no: no; else yes
+    parent_branch           str — requirement's ## Parent Branch first word, else plan's; feature only; else "main"
+    target_version          str — requirement's first word if it states one, else plan's; then explicit-version check
+    human_approval_required str — "required" on either side wins, an unknown value reads "required"; else "auto"
     requirements_path       str — absolute path of the requirements doc (optional)
-    sections                list[str] — for workflow_type=document: explicit section names used to
-                                        generate one section-draft ticket per section.
-                                        When absent or empty, a single placeholder section-draft ticket
-                                        is emitted.
-    artifact_name           str — (document only) output artifact name slug (e.g. "whitepaper").
-                                  When absent, derived from the requirements filename descriptor.
-                                  Surfaced to WRITER tasks as ## Artifact Name in their README.
-    source_documents        list[str] — (document only) list of artifact slugs to resolve
-                                        from <team_root>/artifacts/ and provide to WRITER as input.
-                                        Each slug must match a file in artifacts/ (glob <slug>.*).
-                                        Missing slugs cause a hard error (exit 1).
-                                        Absent = start-fresh path (WRITER works from brief only).
+    sections                list[str] — plan's non-empty list, else requirement's ## Sections list; else short pipeline
+    artifact_name           str — plan's value, else requirement's if a single word; else made from its file name;
+                                  a "/" in it becomes "-"
+    source_documents        list[str] — plan's list only (requirement not read); else none, WRITER starts fresh
     needs_operator          list[obj] — items the plan leaves out of every ticket because a
                                         human must answer first: {"item": KEY, "question": TEXT}.
                                         Each is set needs-operator with its question in the
@@ -91,20 +77,32 @@ Top-level plan fields:
                             check, before the first task folder.
                             Bundled-item coverage: when the requirement carries
                             ## Bundled Items, every item listed there must be named by at
-                            least one ticket (its ID, BUG-NNNN or PRIORITY-NNNN, appears in any of the
-                            ticket's text fields), listed under needs_operator, or an
-                            accepted ride_along bug. Otherwise the plan is refused before
-                            anything is written: exit 1, error key
+                            least one ticket that is written (its ID, BUG-NNNN or PRIORITY-NNNN, appears
+                            in any of the ticket's text fields), listed under needs_operator, or an
+                            accepted ride_along bug; a ticket repeating an earlier role and slug but
+                            naming a further item gets its plan position appended to its slug.
+                            Otherwise the plan is refused before anything is written: exit 1, error key
                             materialize.bundled_item_unassigned, naming every uncovered
                             item. A requirement without ## Bundled Items is not checked.
+                            A document plan's pipeline WRITER tasks list every bundled
+                            item under ## Inputs and so cover them all.
+                            Question-only plan: an empty tasks list whose needs_operator
+                            entries cover every bundled item records the questions,
+                            closes the requirement wont-do with a close note, creates
+                            no task and exits 0, for every workflow type.
 
 The materializer:
-- Assigns final task IDs (AGENT-YYYYMMDD-SEQ-slug)
+- Assigns final task IDs (AGENT-YYYYMMDD-SEQ-slug), the slug normalized to
+  lower case letters, digits and single hyphens (task-<n> when none is left,
+  <n> the ticket's place in the plan, so a run of the same plan again gives
+  it the same name)
 - Resolves depends_on sequence numbers to full task IDs
 - Generates feature_branch as "feature/<task-id>"
 - Writes the README and status files; prose fields (Goal, Required Output,
   Constraints, Acceptance Criteria, Notes) name RC branches in the project's
-  prefixed form (a bare "rc/vX.Y.Z" becomes "<branch_prefix>rc/vX.Y.Z")
+  prefixed form (a bare "rc/vX.Y.Z" becomes "<branch_prefix>rc/vX.Y.Z"),
+  and a line of them that begins with "## " is indented by one space so it
+  is never read as a ticket field; each file is replaced in one step
 - Applies the targeted-test acceptance policy (lib/acceptance_policy.py) to
   plan-authored CODER and WRITER tickets, with the runner commands the
   project's own project.cfg [testing] section names (targeted_test_command,
@@ -127,13 +125,14 @@ concept, not a description of what tasks contain.
   workflow_type = 'document':
     Unified document pipeline with CM open-doc / finalize bookends. Dispatches to
     inject_document_workflow_tasks() using the workflow definition loaded from
-    team/workflows/document/pipeline.yaml (resolved via the type string). Operator
-    specifies sections in the plan-level 'sections' field (list of section names);
-    one section-draft WRITER ticket is emitted per section.
+    team/workflows/document/pipeline.yaml (resolved via the type string). Sections
+    come from the plan-level 'sections' field (list of section names) or the
+    requirement's ## Sections; one section-draft WRITER ticket is emitted per section.
 
     Section strategy: operator-defined sections (fallback from runtime-foreach).
-    The plan JSON must include a 'sections' list at the top level. If absent or
-    empty, a single placeholder section-draft ticket is emitted. Runtime-foreach
+    A non-empty plan-level 'sections' list wins; when it is absent or empty the
+    entries under the requirement's own ## Sections are used. When neither lists
+    an entry, the short pipeline (outline, draft, polish) is emitted. Runtime-foreach
     (where section names are derived from a previous step's deliverable at
     materialize time of subsequent tasks) is deferred to a later iteration.
 
@@ -151,8 +150,11 @@ concept, not a description of what tasks contain.
     CM bookend injection is conditional on the plugin's declared capabilities.
     When the plugin manifest declares git_mode=rw AND finalize in {tag, publish}
     (the release-lifecycle shape), CM-open-rc is prepended at position 1 and
-    CM-release is appended at the final position.  When target_version is 'none'
-    or absent, the version label 'unversioned' is used for the bookend task IDs
+    CM-release is appended at the final position.  The target version is the
+    requirements document's ## Target Version, else the plan's target_version.
+    When neither side states an explicit version, a plan that gets these
+    bookends is refused before any task folder is written.  Only the literal
+    value 'none' gets the version label 'unversioned' for the bookend task IDs,
     and a WARNING is emitted.  A HUMAN-APPROVE gate is injected when either the
     requirements document's ## Human Approval Required or the plan's
     human_approval_required field reads 'required'; with no readable
@@ -234,11 +236,13 @@ from lib.workflow_loader import load_workflow, WorkflowError
 # Insert team/ onto sys.path so the import works from any caller working directory.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from lib.acceptance_policy import RunnerConfig, apply_acceptance_policy, format_policy_notes
+from lib import requirement_settings as _settings
 from lib.ride_along_lint import error_key as _lint_error_key, lint_ride_along
 from pgai_agent_kanban.env import resolve_kanban_root_or_default as _resolve_kanban_root
 from pgai_agent_kanban.lib import dev_tree as _dev_tree
 from pgai_agent_kanban.lib import ini as _ini
 from pgai_agent_kanban.lib import project_cfg as _project_cfg
+from pgai_agent_kanban.lib.push_decision import push_to_remote_decision as _push_to_remote_decision
 from pgai_agent_kanban.lib.branch_prefix import (
     InvalidBranchPrefixError as _InvalidBranchPrefixError,
     bare_branch_prefix_from_cfg as _bare_branch_prefix_from_cfg,
@@ -252,23 +256,37 @@ from pgai_agent_kanban.cm.read_state_field import (
     read_release_state_field as _read_release_state_field,
 )
 from pgai_agent_kanban.archive.lookup import classify_item_id as _classify_item_id
+from pgai_agent_kanban.archive.layout import archive_layout_for_tasks_dir
 from pgai_agent_kanban.cm.approval_gate import (
     CREATED_AT_SECTION as _GATE_CREATED_AT_SECTION,
     GATE_ID_RE as _GATE_ID_RE,
     OPEN_TASK_SECTION as _GATE_OPEN_TASK_SECTION,
     gate_retired as _gate_retired,
+    retire_gates as _retire_gates,
 )
 from pgai_agent_kanban.lib.bundle_items import parse_bundled_item_paths as _parse_bundled_item_paths
 from pgai_agent_kanban.lib.terminal_states import is_terminal as _bundle_is_terminal
 from pgai_agent_kanban.lib.error_contract import emit_error_contract as _emit_error_contract
+from pgai_agent_kanban.lib.atomic_write import atomic_write as _atomic_write
+from pgai_agent_kanban.lib.task_id_shape import TASK_SEQUENCE_FIELD, TASK_SEQUENCE_MAX
 from pgai_agent_kanban.ops.context import OpsContext as _OpsContext
 from pgai_agent_kanban.ops.errors import ContractError as _ContractError, OpsError as _OpsError
+from pgai_agent_kanban.ops.projects import ProjectRefusal as _ProjectRefusal, _check_workflow
 from pgai_agent_kanban.ops.write import (
+    _clear_directory_contents,
     check_needs_operator as _check_needs_operator,
+    close_item as _close_item,
+    commit_queue_text as _commit_queue_text,
+    _new_file_mode as _plain_write_mode,
+    queue_update as _queue_update,
     recorded_operator_answers as _recorded_operator_answers,
     ride_along_item as _ride_along_item,
     set_needs_operator as _set_needs_operator,
+    wontdo_item as _wontdo_item,
 )
+
+#: The program name the materializer's queue writes record in the queue lock.
+_QUEUE_LOCK_HOLDER = "pm_materialize"
 from pgai_agent_kanban.task_status import (
     first_value_line as _first_value_line,
     read_section as _read_section,
@@ -391,7 +409,7 @@ def refuse_non_explicit_target_version(
     Parameters
     ----------
     raw:
-        The plan's ``target_version`` value (``""`` when absent).
+        The resolved ``target_version`` setting (``""`` when neither side states one).
     release_shaped:
         Whether this materialization injects CM release-lifecycle bookends.
     plan_path, team_root, requirements_path:
@@ -414,12 +432,9 @@ def refuse_non_explicit_target_version(
     script = Path(__file__).resolve()
     rerun = f"python3 {script} {plan_path} --team-root {team_root}"
     if requirements_path and requirements_path.lower() != "none":
-        reader = script.parent.parent / "pgai_agent_kanban" / "task_status.py"
         remedy = (
-            f"Copy the version discovery wrote into the requirements file "
-            f"(python3 {reader} read {requirements_path} "
-            f"--section 'Target Version' --value) into "
-            f"target_version in {plan_path}, then re-run: {rerun}"
+            f"Write an explicit version, for example v1.0.1, as the value under ## Target Version in "
+            f"{requirements_path}, then re-run: {rerun} --requirements-path {requirements_path}"
         )
     else:
         remedy = (
@@ -794,14 +809,58 @@ def get_next_sequence(tasks_root, owner, date_str):
     return max(existing, default=0) + 1
 
 
+#: Plan ticket fields documented as lists, and as text.
+_PLAN_LIST_FIELDS = ("inputs", "context_paths", "constraints", "acceptance_criteria", "depends_on")
+_PLAN_TEXT_FIELDS = ("goal", "required_output", "notes")
+
+
+def normalize_plan_task_fields(tasks) -> None:
+    """Give each plan ticket's fields their documented shape, in place.
+
+    A list field holding a single value becomes a list of one, and blank
+    text or ``none`` an empty list; a list in a text field becomes bullets,
+    one entry a line. ``role`` and ``assigned_agent`` lose surrounding
+    spaces, and a blank, ``null`` or ``none`` value is removed, so it reads
+    as an absent field. Every other value is left exactly as the plan gave it.
+    """
+    for task in tasks if isinstance(tasks, list) else ():
+        if not isinstance(task, dict):
+            continue
+        for field in _PLAN_LIST_FIELDS:
+            value = task.get(field)
+            if field in task and not isinstance(value, list):
+                blank = value is None or str(value).strip().lower() in ("", "none")
+                task[field] = [] if blank else [value]
+        for field in _PLAN_TEXT_FIELDS:
+            if isinstance(task.get(field), list):
+                task[field] = format_list(task[field])
+        for field in ("role", "assigned_agent"):
+            if field in task:
+                value = "" if task[field] is None else str(task[field]).strip()
+                if value.lower() in ("", "none", "null"):
+                    del task[field]
+                else:
+                    task[field] = value
+
+
 def assign_task_ids(tasks, owner, tasks_root):
     """Generate task_id and feature_branch for each task in the plan.
 
     Task ID format: {ROLE}-{date_str}-{seq:03d}-{slug}
-    e.g. CODER-20260518-001-my-task
+    e.g. CODER-20260518-001-my-task; past 999 the sequence grows to four to
+    six digits (e.g. CODER-20260518-1000-my-task), which the canonical shape
+    accepts up to 999999 (see sequence_overflow_ids).
 
     The ``owner`` parameter is passed by ``main()`` and used in status template
     participant resolution; it is not embedded in the task ID.
+
+    The plan's slug is normalized to the shape the task ID requires (lower
+    case, every run of other characters one hyphen, no hyphen at either end)
+    and written back to the task; when nothing is left, or the plan gives no
+    slug, the task's slug is empty and the ID ends in ``task-<n>``, ``<n>``
+    the ticket's place in the plan (1 for the first). The place, not the
+    sequence number taken from the board nor the plan's ``sequence``, so a
+    stopped run of the same plan and its re-run give the ticket one name.
 
     Skips tasks that already have a task_id set (synthetic CM/HUMAN tasks
     injected by inject_cm_bookends).
@@ -820,9 +879,17 @@ def assign_task_ids(tasks, owner, tasks_root):
 
         seq_num = start_seq + seq_offset
         seq_offset += 1
-        slug = task.get("slug", f"task-{seq_num}")
+        # The slug is brought to the task-ID shape (lower case, single hyphens)
+        # and written back, so the duplicate and collision rules compare the
+        # slug on disk. An empty result stays empty in the task and the ID
+        # ends in task-<n>, n the ticket's place in the plan.
+        raw_slug = task.get("slug")
+        slug = _normalize_dedup_key(raw_slug)
+        if raw_slug and slug != raw_slug:
+            print(f"[pm-materialize] slug {raw_slug!r} normalized to {slug!r}", file=sys.stderr)
+        task["slug"] = slug
         role = (task.get("role") or "CODER").upper()
-        task_id = f"{role}-{date_str}-{seq_num:03d}-{slug}"
+        task_id = f"{role}-{date_str}-{seq_num:03d}-{slug or f'task-{seq_offset}'}"
         task["task_id"] = task_id
         task["owner"] = owner
 
@@ -834,6 +901,26 @@ def assign_task_ids(tasks, owner, tasks_root):
             task["feature_branch"] = "none"
 
     return date_str, start_seq
+
+
+# The date-stamped sequence of a minted task ID, read for the overflow check.
+_MINTED_SEQUENCE_RE = re.compile(r"^[A-Z]+-[0-9]{8}-([0-9]+)-")
+
+
+def sequence_overflow_ids(tasks) -> list:
+    """Return the task IDs in *tasks* whose sequence passes TASK_SEQUENCE_MAX.
+
+    The canonical task-ID shape holds a sequence of at most six digits
+    (999999 on one UTC day); an ID past it would be queued and never
+    dispatched. ``main`` refuses the plan before any folder is written when
+    this returns anything.
+    """
+    found = []
+    for task in tasks:
+        m = _MINTED_SEQUENCE_RE.match(task.get("task_id") or "")
+        if m and int(m.group(1)) > TASK_SEQUENCE_MAX:
+            found.append(task["task_id"])
+    return found
 
 
 def _sequence_key(value):
@@ -865,22 +952,38 @@ def resolve_prerequisites(tasks):
     dropped silently: it is returned, so the caller can refuse the plan
     (``validate_task_graph``) rather than let the dependent task run early.
 
+    A sequence several tasks carry resolves to every one of them, in task
+    order, leaving out the dependent task itself; only a task that depends
+    on its own number alone keeps itself, for ``validate_task_graph`` to
+    refuse. One line on stderr names each repeated sequence and its tasks.
+
     Returns
     -------
     list[tuple[str, object]]
         ``(task_id, depends_on_entry)`` for every unresolvable entry, in task
         order; empty when every entry resolved.
     """
-    seq_to_id = {_sequence_key(t.get("sequence")): t.get("task_id") for t in tasks if t.get("sequence") is not None}
+    seq_to_ids: dict = {}
+    for t in tasks:
+        if t.get("sequence") is not None and t.get("task_id"):
+            seq_to_ids.setdefault(_sequence_key(t.get("sequence")), []).append(t["task_id"])
+    for seq, ids in seq_to_ids.items():
+        if len(ids) > 1:
+            print(
+                f"[pm-materialize] sequence {seq!r} is carried by {len(ids)} tasks ({', '.join(ids)}); "
+                "a task that depends on it waits for all of them",
+                file=sys.stderr,
+            )
     unresolved = []
 
     for task in tasks:
         deps = task.get("depends_on", []) or []
         resolved = []
         for dep_seq in deps:
-            tid = seq_to_id.get(_sequence_key(dep_seq))
-            if tid:
-                resolved.append(tid)
+            ids = seq_to_ids.get(_sequence_key(dep_seq), [])
+            others = [tid for tid in ids if tid != task.get("task_id")]
+            if ids:
+                resolved.extend(others or ids)
             else:
                 unresolved.append((task.get("task_id") or f"seq={task.get('sequence')}", dep_seq))
 
@@ -922,8 +1025,9 @@ def normalize_workspace_value(value):
 WORKTREE_WORKING_DIRECTORY = "(assigned at dispatch — isolated worktree)"
 
 #: ``## Git Repo`` for a git-workflow task in a project that uses no remote:
-#: ``git_repo_url`` is empty or ``push_to_remote = false``.  The local
-#: repository and the branch-and-merge law still apply.
+#: ``git_repo_url`` is empty or the push decision does not push for its
+#: ``push_to_remote`` (``false``, or a refused value such as ``on``).  The
+#: local repository and the branch-and-merge law still apply.
 LOCAL_GIT_REPO = "local (no remote in use)"
 
 #: Dispatch agents the wake runs in an isolated worktree when the workflow's
@@ -976,15 +1080,18 @@ def is_worktree_dispatched(task, wf_caps):
 def render_git_repo_field(team_root):
     """Return the ``## Git Repo`` text for a git-workflow task in *team_root*.
 
-    The configured ``[project] git_repo_url`` when it is set and
-    ``push_to_remote`` is not ``false``; otherwise ``LOCAL_GIT_REPO``.  Never
-    ``"none"``: a git workflow always has the local repository.
+    The configured ``[project] git_repo_url`` when it is set and the push
+    decision pushes for ``push_to_remote``; otherwise ``LOCAL_GIT_REPO``.
+    Never ``"none"``: a git workflow always has the local repository.
 
-    ``push_to_remote`` is read by the push-decision rule
-    (``pgai_agent_kanban.lib.push_decision``): only the exact value ``false``,
-    one surrounding double quote stripped, means no push; absent or any other
-    value means push.  ``project.cfg`` is preferred over a legacy
-    ``PROJECT.cfg``; with neither, the project has no remote configured.
+    ``push_to_remote`` is answered by the push decision's own rule
+    (``pgai_agent_kanban.lib.push_decision.push_to_remote_decision``), one
+    surrounding double quote stripped: absent, blank or ``true`` pushes;
+    ``false`` and any other value (``on``, ``yes``, ``True``, which the
+    push decision refuses) do not.  The refusal is not printed here: the
+    plan is written whatever the value.  ``project.cfg`` is preferred over
+    a legacy ``PROJECT.cfg``; with neither, the project has no remote
+    configured.
     """
     cfg_file = _project_cfg.project_cfg_file(Path(team_root))
     if cfg_file is None:
@@ -992,8 +1099,7 @@ def render_git_repo_field(team_root):
     url = _project_cfg.strip_one_quote_each_side(
         _project_cfg.read_cfg_key(cfg_file, "project", "git_repo_url").strip(), "\"'"
     ).strip()
-    push = _project_cfg.strip_one_quote_each_side(_project_cfg.read_cfg_key(cfg_file, "project", "push_to_remote"), '"')
-    if url and push != "false":
+    if url and _push_to_remote_decision(cfg_file, report=False).may_push:
         return url
     return LOCAL_GIT_REPO
 
@@ -1012,6 +1118,27 @@ def prefix_bare_rc_branches(text, branch_prefix):
     return _BARE_RC_BRANCH_RE.sub(lambda _m: replacement, text)
 
 
+#: A line of plan text that a heading reader would take for a ticket field:
+#: "##" then a space or a tab, at the start of the line.
+_PLAN_TEXT_FIELD_HEADING_RE = re.compile(r"^(?=##[ \t])", re.MULTILINE)
+
+
+def indent_plan_text_headings(text):
+    """Return *text* with one space in front of every line that begins with ``## `` or ``##`` and a tab.
+
+    Plan text (goal, required output, constraints, acceptance criteria,
+    notes) is placed in a README whose fields are ``## `` headings at the
+    start of a line, and the readers that decide what a ticket does take the
+    first such heading. Indented by one space, the line still shows as the
+    same heading but is never read as the ticket's own field. This applies in
+    and outside code blocks. Text without such a line (or non-string *text*)
+    is returned unchanged.
+    """
+    if not isinstance(text, str):
+        return text
+    return _PLAN_TEXT_FIELD_HEADING_RE.sub(" ", text)
+
+
 _RECOGNIZED_MODEL_ALIASES = {"opus", "sonnet", "haiku"}
 _RECOGNIZED_MODEL_PREFIXES = ("claude-opus-", "claude-sonnet-", "claude-haiku-")
 
@@ -1025,7 +1152,7 @@ def validate_model_override(value):
       - Empty string, None, or 'none' — treated as no override (valid).
 
     Unrecognized values produce a WARNING on stderr but are still accepted
-    (warn-don't-block policy — the claude CLI will report the error at runtime).
+    (warn-don't-block policy — the active provider's CLI reports an unknown model at runtime).
 
     Returns the normalized value as a string (stripped). Returns 'none' when
     value is None, empty, or the literal string 'none'.
@@ -1041,8 +1168,8 @@ def validate_model_override(value):
     if any(lower.startswith(prefix) for prefix in _RECOGNIZED_MODEL_PREFIXES):
         return s
     print(
-        f"[pm-materialize] WARNING: unrecognized model_override value '{s}'. "
-        f"Writing to README anyway. The claude CLI will report the error at runtime.",
+        f"[pm-materialize] WARNING: model_override value '{s}' is not a Claude model name. "
+        f"Writing to README anyway. The active provider's CLI reports an unknown model at runtime.",
         file=sys.stderr,
     )
     return s
@@ -1379,58 +1506,6 @@ def determine_source_branch(task, team_root, workflow_type=None, target_version=
 _WORKTREE_REQUIRING_ROLES = frozenset({"TESTER"})
 
 
-def _read_source_branch_from_requirements(requirements_path: str) -> str:
-    """Parse the ``## Source Branch`` field from a requirements document.
-
-    Returns the first value line of the section (``task_status.first_value_line``:
-    blank, ``#`` and HTML-comment lines are skipped), or an empty string when
-    the file is absent, unreadable, or lacks the field.  The heading matches
-    in any letter case.
-
-    Parameters
-    ----------
-    requirements_path:
-        Absolute path to the requirements Markdown file, or ``"none"``/empty
-        to skip (returns ``""`` immediately).
-    """
-    if not requirements_path or requirements_path.strip().lower() == "none":
-        return ""
-    try:
-        text = Path(requirements_path).read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    return _first_value_line(_read_section(text, "Source Branch") or "")
-
-
-def _resolve_plan_source_branch(plan: dict, requirements_path: str) -> str:
-    """Return the effective plan-level source branch for default-fill propagation.
-
-    Resolution order (first non-empty, non-"none" value wins):
-      1. ``plan["source_branch"]`` — explicitly set by PM in the plan JSON.
-      2. ``## Source Branch`` field parsed from *requirements_path* — the
-         requirements document the PM read when generating the plan.
-
-    Returns an empty string when neither source provides a usable value, so
-    callers can distinguish "nothing to propagate" from "propagate this value".
-
-    Parameters
-    ----------
-    plan:
-        The top-level plan dict (deserialized plan JSON).
-    requirements_path:
-        Absolute path to the requirements doc, or ``"none"``/empty to skip.
-    """
-    # 1. Plan JSON field.
-    val = (plan.get("source_branch") or "").strip()
-    if val and val.lower() != "none":
-        return val
-    # 2. Requirements doc.
-    val = _read_source_branch_from_requirements(requirements_path)
-    if val and val.lower() != "none":
-        return val
-    return ""
-
-
 def _propagate_plan_source_branch(tasks: list, plan_source_branch: str) -> int:
     """Default-fill *plan_source_branch* onto every task that lacks an explicit value.
 
@@ -1448,8 +1523,8 @@ def _propagate_plan_source_branch(tasks: list, plan_source_branch: str) -> int:
         Mutated in-place.
     plan_source_branch:
         The plan-level source ref to fill in.  When empty, the function is a
-        no-op (returns 0) — callers may pass the result of
-        ``_resolve_plan_source_branch()`` directly.
+        no-op (returns 0) — callers may pass the resolved ``source_branch``
+        setting (``requirement_settings.resolve_settings``) directly.
     """
     if not plan_source_branch:
         return 0
@@ -1462,91 +1537,25 @@ def _propagate_plan_source_branch(tasks: list, plan_source_branch: str) -> int:
     return updated
 
 
-_HUMAN_APPROVAL_VALUES = frozenset({"required", "auto"})
-
-
-def _normalize_human_approval(raw: str, origin: str) -> str | None:
-    """Return ``"required"``, ``"auto"``, or ``None`` when *raw* states nothing.
-
-    The first whitespace-delimited token is read, case-insensitively, with any
-    surrounding backticks or asterisks dropped, so ``required``, ``**Required**``
-    and ``required — a person signs off`` all read as ``"required"``.  Any
-    other value (``yes``, ``true``, ``required.``, ``- required``) asks for
-    something other than ``auto``, so it reads as ``"required"`` -- a release
-    is never let through without a person on a value nobody recognised -- and
-    one WARNING on stderr names the value, *origin* and the reading.
-    """
-    tokens = (raw or "").split()
-    if not tokens:
-        return None
-    value = tokens[0].strip("`*").lower()
-    if value in _HUMAN_APPROVAL_VALUES:
-        return value
-    print(
-        f"[pm-materialize] WARNING: unrecognised human approval value '{raw.strip()}' in {origin}; "
-        "read as 'required' (valid values: required, auto)",
-        file=sys.stderr,
-    )
-    return "required"
-
-
-def resolve_human_approval(plan_value, requirements_text: str | None) -> str:
-    """Return the human-approval setting the materializer applies: ``"required"`` or ``"auto"``.
-
-    Combines the plan's ``human_approval_required`` field with the requirements
-    document's ``## Human Approval Required`` section: ``required`` on either
-    side wins, so a document asking for a person's sign-off gets the
-    HUMAN-APPROVE gate whatever the plan says, and a plan asking for it still
-    gets it when the document says ``auto`` or nothing.  An absent or blank
-    value on a side reads as ``auto``; an unrecognised one is warned and read
-    as ``required``.
-
-    When the two sides disagree, one stderr line names both values and the one
-    applied.  With no readable requirements document (*requirements_text* is
-    ``None``) the plan's value alone decides and no comparison is logged.
-
-    Parameters
-    ----------
-    plan_value:
-        The plan JSON's ``human_approval_required`` value (``None`` when absent).
-    requirements_text:
-        Full text of the requirements document, or ``None`` when there is no
-        readable document.
-    """
-    plan_setting = _normalize_human_approval(str(plan_value or ""), "the plan's human_approval_required")
-    if requirements_text is None:
-        return plan_setting or "auto"
-    doc_raw = _section_value(requirements_text, "Human Approval Required")
-    doc_setting = _normalize_human_approval(doc_raw, "the requirements document's ## Human Approval Required")
-    applied = "required" if "required" in (plan_setting, doc_setting) else "auto"
-    if (plan_setting or "auto") != (doc_setting or "auto"):
-        plan_shown = plan_setting or "absent"
-        doc_shown = doc_setting or "absent"
-        print(
-            f"[pm-materialize] human approval: requirements document says '{doc_shown}', "
-            f"plan says '{plan_shown}'; applying '{applied}'",
-            file=sys.stderr,
-        )
-    return applied
-
-
 def _validate_source_ref_for_worktree_roles(tasks: list, wf_caps: dict, workflow_type: str) -> None:
     """Fail-closed guard: refuse to continue when a worktree-requiring task lacks a source ref.
 
-    For every task whose role is in ``_WORKTREE_REQUIRING_ROLES`` (currently
-    ``TESTER``) and whose ``git_repo`` is not ``"none"``, the task MUST carry
-    a non-empty, non-``"none"`` ``source_branch``.  If it does not, the
-    materializer prints a diagnostic to stderr naming the offending task ID
-    and the missing field, then calls ``sys.exit(1)``.
+    In a workflow whose ``git_mode`` is not ``none``, every task whose role is
+    in ``_WORKTREE_REQUIRING_ROLES`` (currently ``TESTER``) MUST carry a
+    non-empty, non-``"none"`` ``source_branch``: the wake makes its worktree
+    from the local repository whether or not the project has a remote URL.
+    If one does not, the materializer prints a diagnostic to stderr naming the
+    offending task ID and the missing field, then calls ``sys.exit(1)``.
 
     This guard fires **before** any task folders are created, so a failure
     leaves no half-materialized output — consistent with the fail-closed,
     all-or-nothing receipt-rule inheritance the materializer applies
     elsewhere.
 
-    The guard is bypassed for release workflows: ``determine_source_branch``
-    in ``create_task_folder`` always resolves ``rc/<target_version>`` for
-    release work tasks, so per-task source_branch is irrelevant there.
+    The guard is bypassed for a plan that gets the CM bookends
+    (``_plan_gets_cm_bookends``): ``create_task_folder`` always resolves
+    ``rc/<target_version>`` for its work tasks, so per-task source_branch is
+    irrelevant there.
 
     Parameters
     ----------
@@ -1557,10 +1566,10 @@ def _validate_source_ref_for_worktree_roles(tasks: list, wf_caps: dict, workflow
         Used to check whether the workflow's ``git_mode`` requires a worktree.
     workflow_type:
         The normalised workflow-type string (e.g. ``"testing-only"``).
-        Release workflows skip this guard entirely.
+        A plan that gets the CM bookends skips this guard entirely.
     """
-    # Release workflow: determine_source_branch always supplies rc/<version>.
-    if (workflow_type or "").strip().lower() == "release":
+    # A plan wrapped in open-rc and release tickets: its tickets get rc/<version>.
+    if _plan_gets_cm_bookends(workflow_type, wf_caps):
         return
 
     # Only enforce when the workflow plugin's git_mode requires a worktree.
@@ -1579,10 +1588,6 @@ def _validate_source_ref_for_worktree_roles(tasks: list, wf_caps: dict, workflow
     for task in tasks:
         role = (task.get("role") or "").upper()
         if role not in _WORKTREE_REQUIRING_ROLES:
-            continue
-        git_repo = (task.get("git_repo") or "").strip()
-        if not git_repo or git_repo.lower() == "none":
-            # No git_repo → no worktree required → guard does not apply.
             continue
         sb = (task.get("source_branch") or "").strip()
         if not sb or sb.lower() == "none":
@@ -1684,8 +1689,84 @@ def write_marker_file(plan_dir: Path, plan_hash: str, task_ids: list) -> Path:
     lines = [f"timestamp: {timestamp}", "task_ids:"]
     for tid in task_ids:
         lines.append(f"  {tid}")
-    marker_path.write_text("\n".join(lines) + "\n")
+    _write_contract_file(marker_path, "\n".join(lines) + "\n")
     return marker_path
+
+
+def read_marker_task_ids(marker_path: Path) -> list:
+    """Return the task IDs a ``.materialized.<hash>`` receipt lists, in order.
+
+    The IDs are the indented lines below ``task_ids:`` (:func:`write_marker_file`'s
+    format); surrounding whitespace is stripped and blank lines are skipped.
+    An unreadable receipt reads as listing nothing.
+    """
+    try:
+        text = marker_path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    ids = []
+    in_ids = False
+    for line in text.splitlines():
+        if re.match(r"^\s*task_ids\s*:", line):
+            in_ids = True
+            continue
+        if not in_ids or not line.strip():
+            continue
+        if not line[:1].isspace():
+            break
+        ids.append(line.strip())
+    return ids
+
+
+def is_task_artifacts_dir(plan_dir: Path) -> bool:
+    """True when *plan_dir* is the ``artifacts/`` folder of a task folder.
+
+    A task folder is recognised by the ``status.md`` beside its ``artifacts/``.
+    A plan there belongs to that one task; any other folder (``tasks/queues/plans/``,
+    a scratch directory) may hold the plans of several versions.
+    """
+    return plan_dir.name == "artifacts" and (plan_dir.parent / "status.md").is_file()
+
+
+def receipt_tickets_in_use(marker_path: Path, tasks_root: Path) -> bool:
+    """True when the tickets *marker_path* lists are still in use.
+
+    Only listed tickets that have a folder under *tasks_root* count. They are in
+    use when at least one is in a state other than DONE or WONT-DO, or when every
+    one is DONE (the release they made shipped). They are not in use when none
+    has a folder, or when none is open and at least one is WONT-DO (the release
+    was cancelled).
+    """
+    states = []
+    for task_id in read_marker_task_ids(marker_path):
+        folder = tasks_root / task_id
+        if folder.is_dir():
+            states.append(get_task_state(folder).upper())
+    if not states:
+        return False
+    if any(state not in ("DONE", "WONT-DO") for state in states):
+        return True
+    return all(state == "DONE" for state in states)
+
+
+def find_other_receipt_in_use(plan_dir: Path, plan_hash: str, tasks_root: Path):
+    """Return the receipt of another plan in this task's folder whose tickets are in use, or ``None``.
+
+    One PM task produces one set of tickets: when *plan_dir* is a task's own
+    ``artifacts/`` folder and it holds a ``.materialized.<hash>`` receipt of a plan
+    other than *plan_hash* whose tickets :func:`receipt_tickets_in_use` reads as
+    in use, that receipt is returned and the new plan must not be used. A plan in
+    any other folder always reads ``None``.
+    """
+    if not is_task_artifacts_dir(plan_dir):
+        return None
+    own_name = f".materialized.{plan_hash}"
+    for marker in sorted(plan_dir.glob(".materialized.*")):
+        if marker.name == own_name or not marker.is_file():
+            continue
+        if receipt_tickets_in_use(marker, tasks_root):
+            return marker
+    return None
 
 
 def journal_path(plan_dir: Path, plan_hash: str) -> Path:
@@ -1695,7 +1776,8 @@ def journal_path(plan_dir: Path, plan_hash: str) -> Path:
     ID a materialization of this plan writes. It is written before the first
     task folder and removed once the ``.materialized`` marker is written, so
     it exists only while a run of this plan is unfinished -- interrupted, or
-    stopped by a collision. Its IDs are the tasks that belong to this plan.
+    stopped because a cancelled folder could not be taken over. Its IDs are
+    the tasks that belong to this plan.
     """
     return plan_dir / f".materializing.{plan_hash}"
 
@@ -1794,6 +1876,183 @@ def adopt_journal_task_ids(tasks: list, journal_ids: list) -> dict:
     return renames
 
 
+#: The states of a ticket nobody has started: an unfinished run whose tickets
+#: all read one of these (or have no folder) is replaced by a new plan.
+_UNSTARTED_STATES = frozenset({"", "BACKLOG", "WAITING", "WONT-DO"})
+
+
+def _same_release_version(left: str, right: str) -> bool:
+    """True when two ``## Release Version`` values name one version (``v`` and letter case aside)."""
+    return left.strip().lower().removeprefix("v") == right.strip().lower().removeprefix("v")
+
+
+def journal_folders_of_version(plan_dir: Path, tasks_root: Path) -> list:
+    """Return the ``artifacts/`` folders whose run journals a plan in *plan_dir* reads, its own first.
+
+    The record of a stopped run belongs to the PM task that ran it, while its
+    tickets belong to the project: after that task is reset, deleted into the
+    archive, or another PM task plans the version, the journal is still the
+    only list of what the run wrote. So beside *plan_dir* itself, the
+    ``artifacts/`` folder of every other ``PM-*`` task under *tasks_root* and
+    under the project's archive (``archive/<project>/tasks/``) is returned when
+    it holds a ``.materializing.*`` journal and that task's ``## Release
+    Version`` names the same version as the README beside *plan_dir*. Folders
+    are compared by path, since a PM task created after a delete takes the
+    deleted one's ID. A task without a release version reads its own folder
+    only. Reads only.
+    """
+    own = plan_dir.resolve()
+    folders = [plan_dir]
+    version = get_task_readme_release_version(plan_dir.parent)
+    if not version:
+        return folders
+    archive = archive_layout_for_tasks_dir(tasks_root)
+    for root in (tasks_root, None if archive is None else archive.tasks):
+        if root is None or not Path(root).is_dir():
+            continue
+        for task_dir in sorted(Path(root).glob("PM-*")):
+            artifacts = task_dir / "artifacts"
+            if not artifacts.is_dir() or artifacts.resolve() == own:
+                continue
+            if not any(artifacts.glob(".materializing.*")):
+                continue
+            if _same_release_version(get_task_readme_release_version(task_dir), version):
+                folders.append(artifacts)
+    return folders
+
+
+def unfinished_runs_of_other_plans(plan_dir: Path, plan_hash: str, tasks_root: Path) -> list:
+    """Return ``(journal, ticket IDs to retire)`` for each unstarted, unfinished run of another plan of this version.
+
+    When *plan_dir* is a task's own ``artifacts/`` folder, every
+    ``.materializing.<hash>`` journal in the folders
+    :func:`journal_folders_of_version` names is read: this task's own, and those
+    of every other PM task of the same release version, live or archived. The
+    journal of this plan in *plan_dir* is this run's own and is skipped; a
+    journal that lies beside the receipt of its own plan
+    (``.materialized.<same hash>``) belongs to a run that finished and is
+    skipped too. A run none of whose listed tickets has started -- each is
+    BACKLOG, WAITING or WONT-DO, has no ``status.md`` yet, or has no folder --
+    is returned with every ticket that has a folder, a WONT-DO one included: a
+    retirement stopped between its state write and its queue-line write leaves
+    a WONT-DO ticket with an open line, which the next retirement closes. A
+    HUMAN-APPROVE gate is never among them: only a person sets a gate's
+    State; :func:`retire_unfinished_runs` retires the gate of a replaced run
+    with a ``## Retired`` section instead. A
+    run with a started ticket is left out, and so is every journal of a folder
+    that is not a task's ``artifacts/``. Reads only.
+    """
+    if not is_task_artifacts_dir(plan_dir):
+        return []
+    own = journal_path(plan_dir, plan_hash).resolve()
+    prefix = ".materializing."
+    runs = []
+    for folder in journal_folders_of_version(plan_dir, tasks_root):
+        for journal in sorted(folder.glob(f"{prefix}*")):
+            run_hash = journal.name[len(prefix) :]
+            if journal.resolve() == own or journal.name.endswith(".tmp") or not journal.is_file():
+                continue
+            if find_existing_marker(folder, run_hash) is not None:
+                continue
+            states = {}
+            for task_id in read_materialization_journal(folder, run_hash):
+                if (tasks_root / task_id).is_dir():
+                    states[task_id] = get_task_state(tasks_root / task_id).upper()
+            if any(state not in _UNSTARTED_STATES for state in states.values()):
+                continue
+            retire = [task_id for task_id in states if task_identity(task_id)[0] != "HUMAN-APPROVE"]
+            runs.append((journal, retire))
+    return runs
+
+
+def journal_gate_ids(journal: Path) -> list:
+    """Return the approval-gate IDs (``HUMAN-APPROVE-vX.Y.Z-NNN``) *journal* lists, in order."""
+    plan_hash = journal.name.removeprefix(".materializing.")
+    listed = read_materialization_journal(journal.parent, plan_hash)
+    return [task_id for task_id in listed if _GATE_ID_RE.match(task_id)]
+
+
+def retire_unfinished_runs(runs: list, team_root: str, tasks_root: Path, note: str) -> list:
+    """Retire the tickets of each run in *runs* and remove its journal; return the IDs retired.
+
+    *runs* is :func:`unfinished_runs_of_other_plans`' answer. Each ticket goes
+    through ``ops.write.wontdo_item`` (WONT-DO with *note* as its close note,
+    queue line closed); a ticket that already reads WONT-DO (canceled by the
+    operator, or retired by a run stopped before it closed the queue line)
+    goes through it with no note, which closes its line and keeps the note it
+    has. A folder an interrupted run left without ``status.md`` gets one
+    first, since that verb needs it. Then the version of each approval gate
+    the journal lists is passed to ``cm.approval_gate.retire_gates``, the call
+    ``cancel-rc.sh`` makes: the gate's README gains ``## Retired`` and its
+    State is left alone, so it is listed as pending no more and holds no
+    release, while nobody is recorded as approving or rejecting it. A run's
+    journal is removed only once all its tickets and gates are retired, so a
+    run stopped part way here is found again by the next one. The take-over
+    of WONT-DO folders in :func:`create_task_folder` then gives the folders to
+    the new plan.
+
+    Raises:
+        OpsError: *team_root* is not ``KANBAN_ROOT/projects/NAME``, or a ticket
+            or an approval gate could not be retired.
+    """
+    located = _plan_intake_project(team_root)
+    if located is None and any(ids for _journal, ids in runs):
+        raise _OpsError(
+            f"tickets are retired through the ops verbs, which need a project root of the form "
+            f"KANBAN_ROOT/projects/NAME; {team_root} is not one"
+        )
+    retired = []
+    for journal, task_ids in runs:
+        for task_id in task_ids:
+            folder = tasks_root / task_id
+            if not (folder / "status.md").is_file():
+                role = task_identity(task_id)[0]
+                _write_contract_file(
+                    folder / "status.md",
+                    STATUS_TEMPLATE.format(task_id=task_id, participant="CLAUDE", role=role, initial_state="BACKLOG"),
+                )
+            already = get_task_state(folder).upper() == "WONT-DO"
+            _wontdo_item(_OpsContext(kanban_root=located[0]), located[1], task_id, note="" if already else note)
+            retired.append(task_id)
+        versions = {_GATE_ID_RE.match(gate_id).group("version") for gate_id in journal_gate_ids(journal)}
+        for version in sorted(versions):
+            _gates, failures = _retire_gates(
+                str(tasks_root), f"v{version}", f"the unfinished plan run of {journal.parent.parent.name}"
+            )
+            if failures:
+                raise _OpsError("; ".join(failures))
+        journal.unlink(missing_ok=True)
+    return retired
+
+
+def role_slug_collisions(tasks: list, tasks_root: Path, retiring=frozenset()) -> list:
+    """Return ``(task ID, colliding folder, its state)`` for each ticket an unfinished task holds back.
+
+    The whole-plan form of :func:`create_task_folder`'s collision rule, run
+    before the first write so a plan is written whole or not at all: a ticket
+    collides with a task folder of the same role and slug
+    (:func:`find_collision_folder`) whose state is neither DONE nor WONT-DO; a
+    folder without ``status.md`` reads as state unknown and collides. Not
+    checked: the HUMAN-APPROVE gate (its ID has its own rule,
+    :func:`claim_human_approve_ids`), a ticket without a slug, a ticket whose
+    own folder exists (a resumed run adopts it), and a colliding folder named
+    in *retiring* (a ticket of an unfinished run this run retires). Reads only.
+    """
+    collisions = []
+    for task in tasks:
+        task_id = task.get("task_id") or ""
+        slug = task.get("slug", "")
+        if task.get("_human_approve") or not slug or (task_id and (tasks_root / task_id).is_dir()):
+            continue
+        folder = find_collision_folder(tasks_root, task.get("role", "CODER"), slug)
+        if folder is None or folder.name in retiring:
+            continue
+        state = get_task_state(folder)
+        if state not in ("DONE", "WONT-DO"):
+            collisions.append((task_id, folder.name, state or "unknown"))
+    return collisions
+
+
 def collect_existing_role_slugs(tasks_root: Path) -> set:
     """Scan existing task folders and return a set of (role, slug) pairs.
 
@@ -1857,14 +2116,19 @@ def check_role_slug_duplicate(role: str, slug: str, existing_role_slugs: set) ->
 def find_collision_folder(tasks_root: Path, role: str, slug: str):
     """Return the Path of an existing task folder matching (role, slug), or None.
 
-    Scans *tasks_root* for any task folder whose parsed (role, slug) matches
-    the given pair.  Returns the first match found, or None if no match.
+    Scans *tasks_root* for every task folder whose parsed (role, slug) matches
+    the given pair. When several match, an unfinished one (any state but DONE
+    and WONT-DO, an unreadable one included) is chosen over a finished one,
+    and among those equal in that the newest date and sequence win, so the
+    answer never depends on the order the file system lists folders in.
+    ``status.md`` is read for matching folders only.
 
     Accepts the current format (ROLE-YYYYMMDD-NNN-slug).
     """
     role_upper = role.upper()
     if not tasks_root.is_dir():
         return None
+    matches = []
     for d in tasks_root.iterdir():
         if not d.is_dir():
             continue
@@ -1880,8 +2144,10 @@ def find_collision_folder(tasks_root: Path, role: str, slug: str):
         if not (1 <= len(seq_candidate) <= 6 and seq_candidate.isdigit()):
             continue
         if d_role == role_upper and d_slug == slug:
-            return d
-    return None
+            matches.append((date_candidate, int(seq_candidate), d))
+    if not matches:
+        return None
+    return max(matches, key=lambda m: (get_task_state(m[2]) not in ("DONE", "WONT-DO"), m[0], m[1]))[2]
 
 
 def get_task_state(task_dir: Path) -> str:
@@ -2082,12 +2348,16 @@ def recycle_cancelled_folder(
 
     Steps:
     1. Rename the folder from OLD path to NEW path (sibling of old_dir).
-    2. Write readme_content to README.md — fully rendered from the current task
+    2. Remove stale artifact files from artifacts/ (leave the directory).
+    3. Write readme_content to README.md — fully rendered from the current task
        dict via TASK_README_TEMPLATE; not a surgical edit of the prior corpse.
-    3. Write status_content to status.md — fresh-task shape (State=BACKLOG)
+    4. Write status_content to status.md, last — fresh-task shape (State=BACKLOG)
        rendered via STATUS_TEMPLATE; not a surgical edit of the prior corpse.
-    4. Remove stale artifact files from artifacts/ (leave the directory).
     5. Leave logs/ untouched — prior-life log evidence is preserved in place.
+
+    Each file is replaced in one step (``_write_contract_file``). Until step 4
+    the folder's status.md still names the cancelled ticket, so a run stopped
+    part way leaves a takeover ``_complete_task_folder`` finishes on the re-run.
 
     Args:
         old_dir:        Path to the existing WONT-DO task folder.
@@ -2107,29 +2377,28 @@ def recycle_cancelled_folder(
         file=sys.stderr,
     )
 
-    # --- Write fresh contract files from the current task dict ---
-    # Overwrite (or create) README.md and status.md with current-generation
-    # content.  The prior corpse bytes are discarded; what lands on disk is
-    # identical to what a fresh folder creation would produce for the same
-    # task dict.
-    (new_dir / "README.md").write_text(readme_content, encoding="utf-8")
-    (new_dir / "status.md").write_text(status_content, encoding="utf-8")
-
-    # --- Clear stale artifacts ---
-    # artifacts/ is cleared so the incoming agent starts from a clean slate.
-    # logs/ is left untouched — the prior-life log evidence moves with the
-    # folder rename and is preserved for audit purposes.
-    artifacts_dir = new_dir / "artifacts"
-    if artifacts_dir.is_dir():
-        for artifact in artifacts_dir.iterdir():
-            if artifact.is_file():
-                artifact.unlink()
-            elif artifact.is_dir():
-                import shutil
-
-                shutil.rmtree(artifact)
-
+    _finish_takeover(new_dir, readme_content, status_content)
     return new_dir
+
+
+def _finish_takeover(task_dir: Path, readme_content: str, status_content: str) -> None:
+    """Make the folder *task_dir* took over from a cancelled ticket the new ticket's.
+
+    artifacts/ is cleared so the incoming agent starts from a clean slate (a
+    link in it is removed, never followed; an entry that cannot be removed is
+    one warning); logs/ is left untouched — the prior-life log evidence moves with the
+    folder rename and is preserved for audit purposes. Then README.md and
+    status.md are overwritten with current-generation content, status.md
+    last: what lands on disk is identical to what a fresh folder creation
+    would produce for the same task dict.
+    """
+    artifacts_dir = task_dir / "artifacts"
+    if artifacts_dir.is_dir():
+        _clear_directory_contents(artifacts_dir)
+    else:
+        artifacts_dir.mkdir()
+    _write_contract_file(task_dir / "README.md", readme_content)
+    _write_contract_file(task_dir / "status.md", status_content)
 
 
 def apply_rename_map_globally(tasks_root: Path, rename_map: dict, known_old_ids: set = None) -> None:
@@ -2176,7 +2445,7 @@ def apply_rename_map_globally(tasks_root: Path, rename_map: dict, known_old_ids:
                 original = fpath.read_text(encoding="utf-8")
                 rewritten = _apply_rename_map_to_prerequisites(original, rename_map, known_old_ids=known_old_ids)
                 if rewritten != original:
-                    fpath.write_text(rewritten, encoding="utf-8")
+                    _write_contract_file(fpath, rewritten)
                     print(
                         f"[pm-materialize] INFO: updated cross-task references in " f"{task_dir.name}/{fname}",
                         file=sys.stderr,
@@ -2199,8 +2468,8 @@ def validate_team_root(team_root_path):
     Returns True if valid, False if it appears to be inside a task directory.
     """
     parts = Path(team_root_path).resolve().parts
-    # Current format: ROLE-YYYYMMDD-NNN-
-    _task_dir_pattern = re.compile(r"^[A-Z]+-\d{8}-\d{3}-")
+    # Current format: ROLE-YYYYMMDD-NNN- (NNN: the task-ID sequence field)
+    _task_dir_pattern = re.compile(rf"^[A-Z]+-\d{{8}}-{TASK_SEQUENCE_FIELD}-")
     for part in parts:
         if _task_dir_pattern.match(part):
             return False
@@ -2277,19 +2546,67 @@ def apply_targeted_test_policy(task, task_id, role, acceptance_criteria, constra
     return result.acceptance_criteria, result.constraints, notes
 
 
+#: Name prefix of the scratch file ``_write_contract_file`` renames into place.
+_CONTRACT_TMP_PREFIX = ".pm_materialize_tmp_"
+
+
+def _write_contract_file(path: Path, content: str) -> None:
+    """Replace *path* with *content* in one step, so the file is either absent or whole.
+
+    Written through ``atomic_write``: an existing file keeps its mode, and a
+    new one gets the mode a plain write gives it (0644 under umask 022)
+    rather than the scratch file's 0600.
+    """
+    path = Path(path)
+    is_new = not path.exists()
+    _atomic_write(path, content, prefix=_CONTRACT_TMP_PREFIX, preserve_mode=True)
+    if is_new:
+        os.chmod(path, _plain_write_mode())
+
+
+def _takeover_unfinished(task_dir: Path) -> bool:
+    """Whether *task_dir*'s status.md still names the cancelled ticket the folder was renamed from.
+
+    That is a task ID under ``## Task`` with the folder's role and slug and
+    another date or sequence: ``recycle_cancelled_folder`` writes status.md
+    last, so a run stopped part way leaves the old ID there. Any other text
+    under ``## Task`` (a worked ticket may hold free text there) is not a
+    takeover.
+    """
+    try:
+        text = (task_dir / "status.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    named = _first_value_line(_read_section(text, "Task") or "").strip()
+    return (
+        named != task_dir.name
+        and _DATED_TASK_ID_RE.match(named) is not None
+        and task_identity(named) == task_identity(task_dir.name)
+    )
+
+
 def _complete_task_folder(task_dir: Path, readme_content: str, status_content: str) -> list:
     """Write whatever of a task folder's layout is missing; return the file names written.
 
     An existing README.md or status.md is never touched: the task may have
-    been worked since the folder was written.
+    been worked since the folder was written. The one exception is a
+    takeover of a cancelled ticket's folder that a stopped run left
+    unfinished (``_takeover_unfinished``): it is finished as
+    ``recycle_cancelled_folder`` would have, artifacts cleared and both
+    files written. A scratch file a stopped write left behind is removed.
     """
     for sub in ("artifacts", "logs"):
         (task_dir / sub).mkdir(exist_ok=True)
+    for leftover in task_dir.glob(f"{_CONTRACT_TMP_PREFIX}*"):
+        leftover.unlink(missing_ok=True)
+    if _takeover_unfinished(task_dir):
+        _finish_takeover(task_dir, readme_content, status_content)
+        return ["README.md", "status.md"]
     written = []
     for name, content in (("README.md", readme_content), ("status.md", status_content)):
         path = task_dir / name
         if not path.is_file():
-            path.write_text(content)
+            _write_contract_file(path, content)
             written.append(name)
     return written
 
@@ -2339,7 +2656,9 @@ def create_task_folder(
 
     Whatever wf_caps says, the prose fields (Goal, Required Output,
     Constraints, Acceptance Criteria, Notes) have bare ``rc/v...`` branches
-    rewritten to the project's prefixed form (``prefix_bare_rc_branches``);
+    rewritten to the project's prefixed form (``prefix_bare_rc_branches``)
+    and every line that begins with ``## `` indented by one space
+    (``indent_plan_text_headings``), so plan text never stands for a field;
     ``## Source Branch`` is resolved by ``determine_source_branch`` alone.
     """
     # tasks_root is required — no environment variable fallback is used.
@@ -2371,13 +2690,18 @@ def create_task_folder(
     )
 
     # Prose names RC branches the way the repository does: a bare
-    # "rc/vX.Y.Z" contradicts a prefixed ## Source Branch.
+    # "rc/vX.Y.Z" contradicts a prefixed ## Source Branch. A "## " line in
+    # the prose is indented so it is never read as one of the ticket's fields.
     _branch_prefix = _resolve_branch_prefix(team_root)
-    goal = prefix_bare_rc_branches(goal, _branch_prefix)
-    required_output = prefix_bare_rc_branches(required_output, _branch_prefix)
-    constraints = [prefix_bare_rc_branches(c, _branch_prefix) for c in (constraints or [])]
-    acceptance_criteria = [prefix_bare_rc_branches(c, _branch_prefix) for c in (acceptance_criteria or [])]
-    notes = prefix_bare_rc_branches(notes, _branch_prefix)
+
+    def _plan_prose(text):
+        return indent_plan_text_headings(prefix_bare_rc_branches(text, _branch_prefix))
+
+    goal = _plan_prose(goal)
+    required_output = _plan_prose(required_output)
+    constraints = [_plan_prose(c) for c in (constraints or [])]
+    acceptance_criteria = [_plan_prose(c) for c in (acceptance_criteria or [])]
+    notes = _plan_prose(notes)
 
     # Prepend requirements_path to inputs when provided, so every task knows
     # which requirements doc it derives from.
@@ -2452,18 +2776,20 @@ def create_task_folder(
 
     # Determine source branch using RC-aware three-tier precedence:
     # (1) explicit task source_branch, (2) active RC from release-state.md, (3) main
-    # For release workflows, rc/<target_version> always wins for work tasks.
+    # For a plan wrapped in open-rc and release tickets, rc/<target_version>
+    # always wins for work tasks, whatever the workflow is named.
     # The CM-open task is excluded from the override — it sources main because it creates the RC.
     #
-    # Always exercise determine_source_branch for release workflows, regardless
-    # of git_repo.  Non-release workflows fall back to normalize_workspace_value
-    # when git_repo is "none".
-    _wt_lower = (workflow_type or "").strip().lower()
-    if _wt_lower == "release" or git_repo.lower() != "none":
+    # Always exercise determine_source_branch for such a plan and for a git
+    # workflow (git_mode rw or ro), with or without a remote URL: the wake
+    # makes the worktree from the local repository.  Other workflows fall back
+    # to normalize_workspace_value when git_repo is "none".
+    _gets_rc = _plan_gets_cm_bookends(workflow_type, wf_caps)
+    if _gets_rc or _workflow_uses_git(wf_caps) or git_repo.lower() != "none":
         source_branch = determine_source_branch(
             task,
             team_root,
-            workflow_type=workflow_type,
+            workflow_type="release" if _gets_rc else workflow_type,
             target_version=release_version,
         )
     else:
@@ -2535,7 +2861,11 @@ def create_task_folder(
         else:
             # (dry-run): check role+slug duplicate with collision state awareness
             task_slug_dr = task.get("slug", "")
-            if existing_role_slugs and check_role_slug_duplicate(role, task_slug_dr, existing_role_slugs):
+            if (
+                task_slug_dr
+                and existing_role_slugs
+                and check_role_slug_duplicate(role, task_slug_dr, existing_role_slugs)
+            ):
                 _dtr = Path(tasks_root)
                 _cf = find_collision_folder(_dtr, role, task_slug_dr)
                 _cs = get_task_state(_cf) if _cf else ""
@@ -2598,8 +2928,9 @@ def create_task_folder(
     #
     # Never silently skip: every collision must produce either consistent state
     # (Option A / Option C) or a clean caller-visible error (Option B / None return).
+    # An empty slug names nothing, so it never collides with another task.
     task_slug = task.get("slug", "")
-    if existing_role_slugs and check_role_slug_duplicate(role, task_slug, existing_role_slugs):
+    if task_slug and existing_role_slugs and check_role_slug_duplicate(role, task_slug, existing_role_slugs):
         _effective_tasks_root_for_collision = Path(tasks_root)
         collision_folder = find_collision_folder(_effective_tasks_root_for_collision, role, task_slug)
         collision_state = get_task_state(collision_folder) if collision_folder else ""
@@ -2678,8 +3009,8 @@ def create_task_folder(
     task_dir.mkdir(parents=True, exist_ok=True)
     artifacts_dir.mkdir(exist_ok=True)
     logs_dir.mkdir(exist_ok=True)
-    readme_path.write_text(readme_content)
-    status_path.write_text(status_content)
+    _write_contract_file(readme_path, readme_content)
+    _write_contract_file(status_path, status_content)
 
     # Register newly created task in existing_role_slugs so subsequent tasks
     # in the same materialization run don't create the same (role, slug).
@@ -2690,7 +3021,7 @@ def create_task_folder(
     return task_id
 
 
-def validate_and_normalize_queue(queue_path):
+def validate_and_normalize_queue(queue_path, *, lock_held=False):
     """Re-read a queue file and rewrite any non-canonical marker lines in place.
 
     Canonical format is exactly:
@@ -2707,11 +3038,32 @@ def validate_and_normalize_queue(queue_path):
     Any rewritten line produces a WARNING on stderr.  Lines that are blank or
     do not look like marker lines at all are passed through unchanged.
 
+    The read and the rewrite are made holding the queue lock
+    (``ops.write.queue_update``), so a marker another writer sets meanwhile
+    is kept.
+
     Args:
         queue_path: pathlib.Path pointing to the queue file.
+        lock_held:  The caller already holds the queue lock for *queue_path*
+                    (:func:`update_backlog`); the lock is not re-entrant, so
+                    it is not taken again.
 
     Returns:
         int: number of lines that were rewritten.
+    """
+    if not queue_path.is_file():
+        return 0
+    if lock_held:
+        return _normalize_queue_lines(queue_path)
+    with _queue_update(queue_path, holder=_QUEUE_LOCK_HOLDER, op="validate_and_normalize_queue"):
+        return _normalize_queue_lines(queue_path)
+
+
+def _normalize_queue_lines(queue_path):
+    """The rewrite :func:`validate_and_normalize_queue` makes, holding the queue lock.
+
+    Returns:
+        int: number of lines that were rewritten; 0 when the file is absent.
     """
     if not queue_path.is_file():
         return 0
@@ -2728,7 +3080,8 @@ def validate_and_normalize_queue(queue_path):
         r"(?P<trail>.*)?$"  # optional trailing text
     )
 
-    lines = queue_path.read_text().splitlines()
+    text = queue_path.read_text()
+    lines = text.splitlines()
     rewritten = 0
     normalized = []
 
@@ -2739,20 +3092,10 @@ def validate_and_normalize_queue(queue_path):
             normalized.append(line)
             continue
 
+        # The marker is kept as it is: [B] is the one the wake writes for a
+        # BLOCKED task, and every other marker is the wake's to set.
         marker = m.group("marker")
         task_id = m.group("task_id")
-
-        # [B] is not a valid queue marker. BLOCKED is a runtime task state
-        # recorded in status.md, not a queue state. If a [B] marker appears
-        # (from operator typo, doc confusion, or upstream bug),
-        # normalize it to [ ] so the wake script's pickup regex matches.
-        if marker.strip() == "B":
-            print(
-                f"[pm-materialize] WARNING: queue marker '[B]' is not valid; "
-                f"normalizing to '[ ]' for {task_id} in {queue_path.name}",
-                file=sys.stderr,
-            )
-            marker = " "
 
         canonical = f"- [{marker}] {task_id}"
 
@@ -2769,7 +3112,7 @@ def validate_and_normalize_queue(queue_path):
             normalized.append(line)
 
     if rewritten:
-        queue_path.write_text("\n".join(normalized) + "\n")
+        _commit_queue_text(queue_path, text, "\n".join(normalized) + "\n", "validate_and_normalize_queue")
 
     return rewritten
 
@@ -2814,6 +3157,10 @@ def update_backlog(tasks, team_root, dry_run=False):
 
     Tasks are grouped by their target queue so each file is written once.
     HUMAN-role gate tasks route to tasks/queues/human_backlog.md.
+
+    Each queue's read, append and normalization pass are made holding one
+    queue lock (``ops.write.queue_update``), so a marker another writer sets
+    at the same moment is kept and no line is lost.
     """
     # Group (task_id, marker) pairs by their target queue path
     queue_map: dict = {}
@@ -2846,36 +3193,46 @@ def update_backlog(tasks, team_root, dry_run=False):
             continue
 
         queue_path.parent.mkdir(parents=True, exist_ok=True)
+        with _queue_update(queue_path, holder=_QUEUE_LOCK_HOLDER, op="update_backlog"):
+            _append_backlog_entries(queue_path, task_entries)
 
-        existing = ""
-        if queue_path.is_file():
-            existing = queue_path.read_text()
 
-        # Idempotency guard: only append task IDs not already present in the queue.
-        new_entries_list = [(tid, m) for tid, m in task_entries if tid not in existing]
-        skipped = len(task_entries) - len(new_entries_list)
-        if skipped:
-            print(
-                f"[pm-materialize] Skipping {skipped} already-present task ID(s) in {queue_path.name}",
-                file=sys.stderr,
-            )
+def _append_backlog_entries(queue_path, task_entries):
+    """Append the ``(task_id, marker)`` entries not yet in *queue_path*, then normalize it.
 
-        if not new_entries_list:
-            continue
+    The body of :func:`update_backlog` for one queue file; the caller holds
+    the queue lock across the whole call.
+    """
+    existing = None
+    if queue_path.is_file():
+        existing = queue_path.read_text()
 
-        new_entries = "\n".join(f"- [{m}] {tid}" for tid, m in new_entries_list)
-        separator = "\n" if existing and not existing.endswith("\n") else ""
-        queue_path.write_text(existing + separator + new_entries + "\n")
+    # Idempotency guard: only append task IDs not already present in the queue.
+    new_entries_list = [(tid, m) for tid, m in task_entries if tid not in (existing or "")]
+    skipped = len(task_entries) - len(new_entries_list)
+    if skipped:
+        print(
+            f"[pm-materialize] Skipping {skipped} already-present task ID(s) in {queue_path.name}",
+            file=sys.stderr,
+        )
 
-        print(f"[pm-materialize] Added {len(new_entries_list)} tasks to backlog: {queue_path}", file=sys.stderr)
+    if not new_entries_list:
+        return
 
-        # Post-write validation pass — normalize any non-canonical marker lines.
-        rewritten = validate_and_normalize_queue(queue_path)
-        if rewritten:
-            print(
-                f"[pm-materialize] Normalized {rewritten} non-canonical line(s) in {queue_path}",
-                file=sys.stderr,
-            )
+    new_entries = "\n".join(f"- [{m}] {tid}" for tid, m in new_entries_list)
+    separator = "\n" if existing and not existing.endswith("\n") else ""
+    new_text = (existing or "") + separator + new_entries + "\n"
+    _commit_queue_text(queue_path, existing, new_text, "update_backlog")
+
+    print(f"[pm-materialize] Added {len(new_entries_list)} tasks to backlog: {queue_path}", file=sys.stderr)
+
+    # Post-write validation pass — normalize any non-canonical marker lines.
+    rewritten = validate_and_normalize_queue(queue_path, lock_held=True)
+    if rewritten:
+        print(
+            f"[pm-materialize] Normalized {rewritten} non-canonical line(s) in {queue_path}",
+            file=sys.stderr,
+        )
 
 
 def topological_order(tasks):
@@ -3010,11 +3367,14 @@ def validate_task_graph(tasks, unresolved_depends_on=()):
 def version_slug(version):
     """Return *version* as it appears in a task slug and folder name: ``v0.4.0`` -> ``0-4-0``.
 
-    The synthetic open-rc, verify and release tasks carry this form in both
-    their ``slug`` and their task ID, so the (role, slug) read back from a
-    task folder name matches the slug the materializer built.
+    A leading ``v`` is dropped and the rest takes the task-ID shape: lower
+    case, every run of characters outside ``a-z0-9`` one hyphen, no hyphen at
+    either end (``Field_Check-1`` -> ``field-check-1``). The synthetic
+    open-rc, verify and release tasks carry this form in both their ``slug``
+    and their task ID, so the (role, slug) read back from a task folder name
+    matches the slug the materializer built.
     """
-    return version.lstrip("v").replace(".", "-")
+    return _normalize_dedup_key(version.lstrip("v"))
 
 
 def build_cm_task_ids(version, start_seq, date_str):
@@ -3028,7 +3388,9 @@ def build_cm_task_ids(version, start_seq, date_str):
         HUMAN-APPROVE: HUMAN-APPROVE-<version>-<seq+2>   (HUMAN is not an agent)
         CM-release:    CM-<date>-<seq+3>-release-<version>
     """
-    # Kebab-case version (v0.4.0 -> 0-4-0) so IDs match ^[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$
+    # Kebab-case version (v0.4.0 -> 0-4-0) so IDs match the canonical shape
+    # ^(CLAUDE-)?[A-Z]+-[0-9]{8}-([0-9]{3}|[1-9][0-9]{3,5})-[a-z0-9-]+$ (the
+    # sequence is three digits, or four to six past 999).
     ver_clean = version_slug(version)
     cm_open_id = f"CM-{date_str}-{start_seq:03d}-open-rc-{ver_clean}"
     tester_id = f"TESTER-{date_str}-{start_seq + 1:03d}-verify-{ver_clean}"
@@ -3196,7 +3558,7 @@ def inject_cm_bookends(
     collide with the work task seq numbers assigned by assign_task_ids().
 
     human_approval_required controls whether a HUMAN-APPROVE gate is injected.
-    main() passes the value resolve_human_approval() combined from the
+    main() passes the value requirement_settings.resolve_settings() combined from the
     requirements document and the plan:
         'required' — inject HUMAN-APPROVE between TESTER and CM-release.
         'auto'     — skip HUMAN-APPROVE; CM-release depends only on TESTER.
@@ -3578,9 +3940,7 @@ def inject_document_workflow_tasks(tasks, sections, date_str, base_seq, owner, g
     # outline.md at materialize time.
     section_draft_ids = []
     section_draft_tasks = []
-    for section_name in sections:
-        slug_section = re.sub(r"[^a-z0-9]+", "-", section_name.lower()).strip("-")
-        slug_section = slug_section[:25]  # keep slug short
+    for section_name, slug_section in zip(sections, section_slugs(sections)):
         # New format: WRITER-DATE-NNN-slug (no owner prefix)
         section_id = f"WRITER-{date_str}-{seq:03d}-section-draft-{slug_section}"
         seq += 1
@@ -3617,7 +3977,7 @@ def inject_document_workflow_tasks(tasks, sections, date_str, base_seq, owner, g
     integrate_id = f"WRITER-{date_str}-{seq:03d}-integrate"
     seq += 1
     # Inputs: all section deliverables
-    section_deliverables = [f"section-{re.sub(r'[^a-z0-9]+', '-', s.lower()).strip('-')[:25]}.md" for s in sections]
+    section_deliverables = [f"section-{slug}.md" for slug in section_slugs(sections)]
     integrate_task = {
         "task_id": integrate_id,
         "slug": "integrate",
@@ -3757,6 +4117,48 @@ def inject_document_workflow_tasks(tasks, sections, date_str, base_seq, owner, g
     return all_synthetic
 
 
+def refuse_unusable_workflow_type(workflow_type: str, plan_path: Path, requirements_path: str, team_root: str) -> None:
+    """Refuse the plan dual-channel and exit 1 unless *workflow_type* names an installed, ready workflow.
+
+    The check is ``create-project.sh``'s (:func:`pgai_agent_kanban.ops.projects._check_workflow`):
+    an unknown type, a ``status = scaffold`` type and a broken one are each
+    refused with their own message, which names the type (and, for an
+    unknown one, the ready types). The workflows are looked up under the
+    kanban root's ``workflows/``, else beside this script's own tree. Called
+    before anything is written, so the refusal leaves no task folder.
+    """
+    own_tree = Path(__file__).resolve().parent.parent
+    try:
+        kanban_root = str(_resolve_kanban_root())
+    except RuntimeError:
+        kanban_root = str(own_tree)
+    try:
+        _check_workflow(kanban_root, str(own_tree / "scripts"), workflow_type)
+        return
+    except _ProjectRefusal as refusal:
+        reason = str(refusal).removeprefix("ERROR: ")
+    print(f"[pm-materialize] ERROR: {reason}", file=sys.stderr)
+    _plan_abs = plan_path.resolve()
+    rerun = f"python3 {Path(__file__).resolve()} {_plan_abs} --team-root {team_root}"
+    if requirements_path and requirements_path.lower() != "none":
+        remedy = (
+            f"Write an installed workflow type, for example release, under ## Workflow Type in "
+            f"{requirements_path}, then re-run: {rerun} --requirements-path {requirements_path}"
+        )
+    else:
+        remedy = f"Set workflow_type in {_plan_abs} to an installed type, for example release, then re-run: {rerun}"
+    # BLOCK-WORTHY: every ticket of a plan whose workflow cannot be loaded is
+    # refused at dispatch, after its release candidate is open, so nothing of
+    # it could ever run; nothing has been written when this fires.
+    _emit_error_contract(
+        "materialize.workflow-type-unusable",
+        f"pm_materialize refused {_plan_abs}: {reason}. No task folder was written.",
+        remedy,
+    )
+    # CENSUS-ANCHOR: pm-materialize-10
+    sys.exit(1)
+
+
 def load_workflow_capabilities(workflow_type: str, kanban_root=None) -> dict:
     """Read the [capabilities] section of a workflow plugin's workflow.cfg manifest.
 
@@ -3778,9 +4180,10 @@ def load_workflow_capabilities(workflow_type: str, kanban_root=None) -> dict:
 
     When the plugin directory or manifest file is not found in either location,
     returns an empty dict so callers can distinguish "plugin present, field
-    absent" from "plugin not found."  Callers that need to fail-closed on a
-    missing manifest should check ``bool(result)`` and handle the empty-dict
-    case explicitly.
+    absent" from "plugin not found."  ``main`` never plans a type with no
+    installed, ready workflow: :func:`refuse_unusable_workflow_type` refuses
+    it before this is called, so an empty dict there means a manifest whose
+    ``[capabilities]`` sets none of those keys.
 
     Parameters
     ----------
@@ -3797,7 +4200,10 @@ def load_workflow_capabilities(workflow_type: str, kanban_root=None) -> dict:
     -------
     dict
         Capabilities dict (keys: git_mode, finalize, agents, version_semantics).
-        Empty dict when the manifest cannot be read.
+        Empty dict when the manifest has no ``[capabilities]`` section or
+        sets none of those keys there. Each key is read line by line
+        (``ini.get_value``): a line that is not a setting is skipped with one
+        notice on stderr, the first value of a key counts.
     """
     if kanban_root is None:
         try:
@@ -3820,21 +4226,14 @@ def load_workflow_capabilities(workflow_type: str, kanban_root=None) -> dict:
     if cfg_path is None:
         return {}
 
-    try:
-        parser = _ini.load(cfg_path)
-    except _ini.IniError:
-        return {}
-
-    caps = {}
-    _SECTION = "capabilities"
-    if parser.has_section(_SECTION):
-        for key in ("git_mode", "finalize", "agents", "version_semantics"):
-            try:
-                caps[key] = parser.get(_SECTION, key).strip()
-            except _ini.NoOptionError:
-                caps[key] = ""
-    else:
-        # Section missing — return empty dict (manifest is malformed or pre-schema)
+    # Each key is read line by line, as the bash scripts read the manifest:
+    # a line that is not a setting is skipped, the first value of a key counts.
+    caps = {
+        key: _ini.get_value(cfg_path, "capabilities", key)
+        for key in ("git_mode", "finalize", "agents", "version_semantics")
+    }
+    if not any(caps.values()):
+        # No [capabilities] section, or none of its keys set: pre-schema.
         return {}
     return caps
 
@@ -3847,16 +4246,17 @@ def _workflow_requires_cm_bookends(caps: dict) -> bool:
     Both conditions must hold; a read-only or no-git plugin never needs
     CM-open-rc / CM-release tasks.
 
-    When *caps* is empty (manifest not found), the function defaults to
-    True — the conservative fallback ensures backward-compatibility with
-    unknown workflow types that predate the plugin manifest contract.
+    When *caps* is empty the function answers True. An unknown workflow
+    type never reaches it: ``main`` refuses such a plan first
+    (:func:`refuse_unusable_workflow_type`), so empty *caps* come from a
+    manifest whose ``[capabilities]`` sets none of its keys.
 
     Parameters
     ----------
     caps:
         Capabilities dict from :func:`load_workflow_capabilities`.
-        Empty dict means "manifest not found" — handled as conservative
-        fallback (emit bookends).
+        Empty dict means the capabilities are unknown — answered
+        True (emit bookends).
 
     Returns
     -------
@@ -3865,11 +4265,29 @@ def _workflow_requires_cm_bookends(caps: dict) -> bool:
         False — the workflow does not require CM bookend tasks.
     """
     if not caps:
-        # No manifest found — fall back conservatively (emit bookends).
+        # Capabilities not readable — emit bookends.
         return True
     git_mode = caps.get("git_mode", "").strip().lower()
     finalize = caps.get("finalize", "").strip().lower()
     return git_mode == "rw" and finalize in {"tag", "publish"}
+
+
+def _plan_gets_cm_bookends(workflow_type, caps) -> bool:
+    """Return True when a plan of *workflow_type* is wrapped in open-rc and release tickets.
+
+    ``release`` always is, whatever its manifest says; ``document`` and
+    ``feature`` never are; any other type is when its capabilities call for
+    the bookends (:func:`_workflow_requires_cm_bookends`); a type with no
+    installed workflow is refused before this is asked
+    (:func:`refuse_unusable_workflow_type`). Such a plan's work lands on the release
+    candidate's branch, so its tickets get that branch whatever the type is named.
+    """
+    wt = (workflow_type or "").strip().lower()
+    if wt == "release":
+        return True
+    if wt in ("document", "feature"):
+        return False
+    return _workflow_requires_cm_bookends(caps or {})
 
 
 def _parse_manifest_roster(caps: dict) -> list:
@@ -3902,18 +4320,21 @@ def _parse_manifest_roster(caps: dict) -> list:
 def _check_plan_roster_against_manifest(tasks: list, manifest_roster: list, workflow_type: str) -> None:
     """Fail loudly when a plan task requests an agent outside the plugin roster.
 
-    Iterates over the plan tasks and checks each task's role against the
-    ``manifest_roster`` list.  When a role is not in the roster, prints an
-    actionable error to stderr and calls ``sys.exit(1)`` with a message that
-    names both the offending agent and the full roster.
+    Iterates over the plan tasks and checks each task's ``role`` and
+    ``assigned_agent`` (the field that decides the queue a ticket lands in)
+    against the ``manifest_roster`` list.  When either names an agent outside
+    the roster, prints an actionable error to stderr naming the field, the
+    value and the full roster, and calls ``sys.exit(1)`` before anything is
+    written.  An absent ``assigned_agent`` (``normalize_plan_task_fields``
+    removes a blank, ``null`` or ``none`` one) is not checked.
 
     Synthetic tasks (``_synthetic=True``) are skipped — they are materializer-
     injected and not subject to PM's roster.
 
-    When ``manifest_roster`` is empty (manifest not found or agents field
-    absent), the check is skipped silently with a warning so that unknown
-    plugin types do not false-positive.  This is the conservative open-plugin
-    fallback: unknown plugins pass the guard.
+    When ``manifest_roster`` is empty (the manifest's capabilities could not
+    be read), the check is skipped with a warning.  An unknown workflow type
+    never gets here: ``main`` refuses it first
+    (:func:`refuse_unusable_workflow_type`).
 
     Parameters
     ----------
@@ -3938,16 +4359,17 @@ def _check_plan_roster_against_manifest(tasks: list, manifest_roster: list, work
         # Skip materializer-injected synthetic tasks.
         if task.get("_synthetic"):
             continue
-        role = (task.get("role") or "").strip().upper()
-        if role and role not in manifest_roster:
-            print(
-                f"[pm-materialize] ERROR: ROSTER GUARD — plan requests role '{role}' "
-                f"but workflow_type '{workflow_type}' plugin roster is: {roster_display}. "
-                f"Remove the out-of-roster task (slug={task.get('slug', '?')!r}) or "
-                f"switch to a workflow type whose roster includes '{role}'.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+        for field in ("role", "assigned_agent"):
+            agent = str(task.get(field) or "").strip().upper()
+            if agent and agent not in manifest_roster:
+                print(
+                    f"[pm-materialize] ERROR: ROSTER GUARD — plan requests {field} '{agent}' "
+                    f"but workflow_type '{workflow_type}' plugin roster is: {roster_display}. "
+                    f"Remove the out-of-roster task (slug={task.get('slug', '?')!r}) or "
+                    f"switch to a workflow type whose roster includes '{agent}'.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
 
 def inject_simple_tester_task(
@@ -4330,6 +4752,37 @@ def _resolve_step_input_templates(inputs: list, step_deliverables: dict) -> list
     return resolved
 
 
+def section_slugs(sections) -> list:
+    """Return one slug per name in *sections*, telling differently named sections apart.
+
+    A section's slug is its name lower-cased with every run of characters
+    outside ``a-z0-9`` made one hyphen, cut to 25 characters, with no hyphen
+    at either end (a cut that ends in one drops it, so the slug is compared
+    with the earlier ones in the form the dedupe step reads). When that is
+    empty, or an earlier section with a different name already has it, the
+    section's position in the list (counted from 1) is appended after a
+    hyphen, or used alone when the slug is empty, and appended again while
+    the result is still taken. A name listed twice word for word gets the
+    same slug both times, so the dedupe step still plans it as one task.
+    """
+    owners: dict = {}  # slug -> the section name that holds it
+    by_name: dict = {}  # section name -> its slug
+    slugs = []
+    for position, name in enumerate(sections, start=1):
+        if name in by_name:
+            slugs.append(by_name[name])
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:25].strip("-")
+        if not slug:
+            slug = str(position)
+        while slug in owners:
+            slug = f"{slug}-{position}"
+        owners[slug] = name
+        by_name[name] = slug
+        slugs.append(slug)
+    return slugs
+
+
 def inject_document_workflow_tasks(
     tasks,
     workflow_def,
@@ -4342,6 +4795,7 @@ def inject_document_workflow_tasks(
     project_cfg_path=None,
     artifact_name="",
     resolved_source_paths=None,
+    bundled_item_paths=None,
 ):
     """Inject the document pipeline tasks, evaluating when: predicates.
 
@@ -4418,6 +4872,12 @@ def inject_document_workflow_tasks(
         section-draft) and stored on the task dict so ``create_task_folder``
         can render a ``## Source Documents`` section in the task README.
         ``None`` or empty list means no source documents (start-fresh path).
+    bundled_item_paths:
+        Optional list of the item files the requirement lists under
+        ``## Bundled Items`` (the bugs or priority items a bundle carries).
+        They head the ``inputs`` of every WRITER task the pipeline creates,
+        so those tasks name, and so cover, each bundled item. ``None`` or an
+        empty list adds nothing.
     """
     # Normalise sections: empty list → short-form path.
     if not sections:
@@ -4426,6 +4886,13 @@ def inject_document_workflow_tasks(
     # Normalise optional document-workflow params.
     artifact_name = (artifact_name or "").strip()
     resolved_source_paths = list(resolved_source_paths or [])
+    bundled_item_paths = list(bundled_item_paths or [])
+
+    def _with_bundled_items(role: str, inputs: list) -> list:
+        """*inputs* headed by the bundled item paths when *role* is WRITER."""
+        if (role or "").strip().upper() != "WRITER":
+            return inputs
+        return _merge_inputs(bundled_item_paths, inputs)
 
     # Content-creation steps that receive source document paths as inputs.
     # These are the steps that WRITER reads to understand what to transform.
@@ -4488,9 +4955,7 @@ def inject_document_workflow_tasks(
 
             batch_ids = []
             batch_deliverables = []
-            for section_name in sections:
-                slug_section = re.sub(r"[^a-z0-9]+", "-", section_name.lower()).strip("-")
-                slug_section = slug_section[:25]
+            for section_name, slug_section in zip(sections, section_slugs(sections)):
                 section_deliverable = f"section-{slug_section}.md"
                 # New format: WRITER-DATE-NNN-slug (no owner prefix)
                 task_id = f"WRITER-{date_str}-{seq:03d}-{step_name}-{slug_section}"
@@ -4519,7 +4984,7 @@ def inject_document_workflow_tasks(
                     "source_branch": "none",
                     "feature_branch": "none",
                     "goal": f"Write a draft for the '{section_name}' section.",
-                    "inputs": _section_inputs,
+                    "inputs": _with_bundled_items(step.role, _section_inputs),
                     "context_paths": [],
                     "required_output": section_deliverable,
                     "constraints": [],
@@ -4620,7 +5085,7 @@ def inject_document_workflow_tasks(
             "source_branch": "none",
             "feature_branch": "none",
             "goal": f"Execute the '{step_name}' step of the document pipeline.",
-            "inputs": _step_inputs,
+            "inputs": _step_inputs if cm_operation else _with_bundled_items(role, _step_inputs),
             "context_paths": [],
             "required_output": step.deliverable if step.deliverable else f"{step_name}.md",
             "constraints": extra_constraints,
@@ -4677,12 +5142,17 @@ def _gate_folder_is_for_plan(task_dir, task):
     gates named their open task (or a *task* with no open id) is *task*'s
     when its ``## Prerequisites`` list one of *task*'s prerequisite ids --
     those ids carry the plan's date and sequences, which no other cut shares.
-    A gate retired by a cancel is no cut's: its RC is gone.
+    A gate retired by a cancel is no cut's: its RC is gone. A gate folder with
+    no README is one a stopped run left part written; it belongs to no other
+    cut, so it is *task*'s, and the re-run completes it.
     """
     if _gate_retired(task_dir):
         return False
+    readme = Path(task_dir) / "README.md"
+    if not readme.is_file():
+        return True
     try:
-        text = (Path(task_dir) / "README.md").read_text(encoding="utf-8", errors="replace")
+        text = readme.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     recorded = _first_value_line(_read_section(text, _GATE_OPEN_TASK_SECTION) or "").strip()
@@ -4832,8 +5302,8 @@ def create_human_approve_folder(task, team_root, dry_run=False, tasks_root=None)
     task_dir.mkdir(parents=True, exist_ok=True)
     artifacts_dir.mkdir(exist_ok=True)
     logs_dir.mkdir(exist_ok=True)
-    (task_dir / "README.md").write_text(readme_content)
-    (task_dir / "status.md").write_text(status_content)
+    _write_contract_file(task_dir / "README.md", readme_content)
+    _write_contract_file(task_dir / "status.md", status_content)
 
     print(f"[pm-materialize] Created HUMAN-APPROVE task: {task_id}", file=sys.stderr)
     return task_id
@@ -5408,6 +5878,68 @@ def apply_plan_intake_fields(intake: "PlanIntake") -> list:
     return lines
 
 
+#: The close note a bundle gets when every item it carries waits on an operator question.
+QUESTION_ONLY_CLOSE_NOTE = (
+    "Every bundled item waits for an operator answer (needs-operator); no task was planned. "
+    "An answered item returns to open and the next discovery pass bundles it again."
+)
+
+
+def is_question_only_plan(plan: dict, requirements_path: str, intake) -> bool:
+    """True when *plan* tickets nothing and its questions park every bundled item.
+
+    The plan's ``tasks`` list is empty, it carries at least one checked
+    ``needs_operator`` entry, the requirement lists at least one item under
+    ``## Bundled Items``, and every listed item resolved to a
+    ``needs_operator`` entry (or an accepted ride-along). Reads only.
+    """
+    if plan.get("tasks") or intake is None or not intake.needs_operator:
+        return False
+    if not listed_bundled_item_paths(requirements_path):
+        return False
+    return not uncovered_bundled_items({"tasks": []}, requirements_path, intake)
+
+
+def record_question_only_plan(intake: "PlanIntake", requirements_path: str, dry_run: bool = False) -> list:
+    """Park every item of a plan that only asks questions and, when it bundles items, close its bundle ``wont-do``.
+
+    Each ``needs_operator`` item is set ``needs-operator`` with its question
+    in the operator inbox (``ops.write.set_needs_operator``, which adds no
+    second entry for the same question). A requirement that lists items
+    under ``## Bundled Items`` is then closed ``wont-do`` with
+    :data:`QUESTION_ONLY_CLOSE_NOTE` (``ops.write.close_item``); one that
+    lists none keeps its status, since closing it would drop its own work.
+    Ride-along entries are not recorded: no ticket would carry them.
+
+    Returns:
+        One narration line per write (or, with *dry_run*, per intended write).
+
+    Raises:
+        OpsError: the first write that failed; the ones before it stand.
+    """
+    requirement = Path(requirements_path)
+    lines = []
+    for item, question in intake.needs_operator:
+        if dry_run:
+            lines.append(f"needs-operator (dry-run): would park {item} on the question {question!r}")
+            continue
+        entry = _set_needs_operator(intake.ctx, intake.project, item, question)
+        lines.append(f"needs-operator: {entry.source} parked on inbox entry {entry.entry_id}")
+    if intake.ride_along:
+        lines.append(
+            f"ride-along: {len(intake.ride_along)} entry(ies) not recorded; the plan has no ticket to carry them"
+        )
+    if not listed_bundled_item_paths(requirements_path):
+        lines.append(f"keep: {requirement.name} bundles no item and keeps its status")
+        return lines
+    if dry_run:
+        lines.append(f"close (dry-run): would close {requirement.name} wont-do")
+        return lines
+    _close_item(intake.ctx, intake.project, requirement.stem, state="wont-do", note=QUESTION_ONLY_CLOSE_NOTE)
+    lines.append(f"close: {requirement.name} closed wont-do; every bundled item waits for the operator")
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # Bundled-item coverage: every bundled item is ticketed or asked about
 # ---------------------------------------------------------------------------
@@ -5456,6 +5988,28 @@ def _item_citation_re(name: str):
     return re.compile(rf"(?<![A-Za-z0-9]){re.escape(stem)}(?![A-Za-z0-9])", re.IGNORECASE)
 
 
+def listed_bundled_item_paths(requirements_path: str) -> list:
+    """The item paths the requirement lists under ``## Bundled Items``.
+
+    Read by ``lib.bundle_items.parse_bundled_item_paths``, in listed order,
+    one path per item file name (a repeat of a name is dropped). Empty when
+    the requirement is ``none`` or unreadable, or lists no item.
+    """
+    if not requirements_path or requirements_path.strip().lower() == "none":
+        return []
+    try:
+        text = Path(requirements_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    paths, names = [], set()
+    for item_path in _parse_bundled_item_paths(text):
+        name = Path(item_path).name
+        if name and name not in names:
+            names.add(name)
+            paths.append(str(item_path))
+    return paths
+
+
 def uncovered_bundled_items(plan: dict, requirements_path: str, intake=None) -> list:
     """The requirement's ``## Bundled Items`` the plan leaves unassigned.
 
@@ -5478,17 +6032,7 @@ def uncovered_bundled_items(plan: dict, requirements_path: str, intake=None) -> 
         The uncovered item file names in listed order, repeats dropped. Empty
         when the requirement is ``none`` or unreadable, or lists no item.
     """
-    if not requirements_path or requirements_path.strip().lower() == "none":
-        return []
-    try:
-        text = Path(requirements_path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    listed = []
-    for item_path in _parse_bundled_item_paths(text):
-        name = Path(item_path).name
-        if name and name not in listed:
-            listed.append(name)
+    listed = [Path(item_path).name for item_path in listed_bundled_item_paths(requirements_path)]
     if not listed:
         return []
     covered = set()
@@ -5503,21 +6047,102 @@ def uncovered_bundled_items(plan: dict, requirements_path: str, intake=None) -> 
     ]
 
 
+def distinguish_repeated_tickets(tasks: list, requirements_path: str) -> list:
+    """Give a new slug to each ticket that repeats an earlier one but names a further bundled item.
+
+    Two plan tickets with the same role and slug (the identity
+    :func:`_worker_dedup_key` reads, which the dedupe step drops a repeat
+    by) that name different ``## Bundled Items`` entries are different work.
+    A ticket that names an item no earlier ticket of that identity names
+    gets its position in *tasks* (counted from 1) appended to its slug, and
+    appended again while the result is still taken. A ticket that names no
+    further item keeps its slug, so the dedupe step still drops a repeat.
+    Changes ``slug`` in place.
+
+    Returns one narration line per renamed ticket; empty when the
+    requirement lists no bundled item.
+    """
+    names = [Path(item_path).name for item_path in listed_bundled_item_paths(requirements_path)]
+    if not names:
+        return []
+    taken = {_worker_dedup_key(task) for task in tasks}
+    named_by_key: dict = {}  # (role, identity) -> the item names its tickets name
+    lines = []
+    for position, task in enumerate(tasks, start=1):
+        key = _worker_dedup_key(task)
+        text = _ticket_text(task)
+        cited = {name for name in names if _item_citation_re(name).search(text)}
+        further = cited - named_by_key.get(key, cited)
+        if not further:
+            named_by_key.setdefault(key, set()).update(cited)
+            continue
+        role, slug = key
+        while (role, slug) in taken:
+            slug = f"{slug}-{position}" if slug else str(position)
+        taken.add((role, slug))
+        named_by_key[(role, slug)] = cited
+        task["slug"] = slug
+        further_ids = ", ".join(sorted(map(bundled_item_id, further)))
+        lines.append(
+            f"ticket {position} repeats the slug {key[1]!r} but names {further_ids}, "
+            f"which no earlier ticket with that slug names; its slug is now {slug!r}"
+        )
+    return lines
+
+
+def refuse_uncovered_bundled_items(uncovered: list, plan_path: Path, requirements_path: str, team_root: str) -> None:
+    """Refuse the plan dual-channel, naming the *uncovered* bundled items, and exit 1.
+
+    Called before anything is written, so the refusal leaves no task folder.
+    """
+    _plan_abs = plan_path.resolve()
+    _example_id = bundled_item_id(uncovered[0])
+    # BLOCK-WORTHY: an invariant by design -- a bundled item no ticket
+    # names and no question parks would go running with the RC and
+    # reach the operator only as a generic carried item, with no PM
+    # question; nothing has been written when this fires.
+    _emit_error_contract(
+        "materialize.bundled_item_unassigned",
+        f"pm_materialize refused {_plan_abs}: {len(uncovered)} item(s) listed under "
+        f"## Bundled Items in {requirements_path} are named by no ticket and not listed "
+        f"under needs_operator — {', '.join(uncovered)}. Every bundled item is either "
+        f"named (by its ID) in at least one ticket that is created or parked on an operator "
+        f"question. No task folder was written.",
+        f"Name {_example_id} in a ticket of {_plan_abs}, or add "
+        f'{{"item": "{_example_id}", "question": "What should the fix for {_example_id} do?"}} '
+        f"under needs_operator, and the same for every other item named above, then re-run: "
+        f"python3 {Path(__file__).resolve()} {_plan_abs} --team-root {team_root} "
+        f"--requirements-path {requirements_path}",
+    )
+    # CENSUS-ANCHOR: pm-materialize-05
+    sys.exit(1)
+
+
 def main():
     """Run the materializer CLI: turn a PM plan JSON into task folders and queue lines.
 
     ``PLAN_FILE [--team-root ROOT] [--owner NAME] [--dry-run]
     [--requirements-path PATH]``. Exit codes: 0 materialized, or nothing to do
-    (an empty plan, or a requirements bundle already in a terminal state);
+    (an empty plan, a question-only plan whose bundle it closed, or a
+    requirements bundle already in a terminal state);
     1 a materialization failure (missing plan file, invalid plan, unresolvable
-    source branch, ...), named on stderr; 2 the plan was already materialized
-    (an idempotent no-op the wake logs as INFO) or argparse rejected the
-    arguments.
+    source branch, a ticket colliding with an unfinished task of the same role
+    and slug, ...), named on stderr; every check that refuses the plan runs
+    before the first write, so a refused plan writes nothing; 2 the plan was already materialized
+    (an idempotent no-op the wake logs as INFO), the plan was left unused
+    because its task's ``artifacts/`` folder already holds the receipt of
+    another plan whose tickets are still in use (:func:`find_other_receipt_in_use`;
+    the receipt is named on stderr and nothing is written), or argparse
+    rejected the arguments.
 
-    A run of the same plan after an interrupted or collision-stopped one
-    resumes it: the tasks take the IDs that run recorded in
-    ``<plan-dir>/.materializing.<hash>``, folders it wrote are adopted, and only
-    what is missing (folders, files, queue lines, the marker) is written.
+    A run of the same plan after an interrupted one resumes it: the tasks
+    take the IDs that run recorded in ``<plan-dir>/.materializing.<hash>``,
+    folders it wrote are adopted, and only what is missing (folders, files,
+    queue lines, the marker) is written. A run of a different plan, or of this
+    plan in another PM task of the same release version (live, reset or
+    archived), replaces an unfinished run none of whose tickets has started
+    (:func:`unfinished_runs_of_other_plans`): its tickets are retired and their
+    folders taken over.
     """
     parser = argparse.ArgumentParser(description="Materialize a task plan into kanban folders")
     parser.add_argument("plan_file", help="Path to plan JSON from pm subagent")
@@ -5565,90 +6190,85 @@ def main():
     if not validate_team_root(team_root):
         print(
             f"[pm-materialize] WARNING: --team-root '{team_root}' appears to be inside a task directory. "
-            f"Falling back to config-derived KANBAN_ROOT to prevent nesting tasks inside task folders.",
+            f"Falling back to PGAI_PROJECT_ROOT when it is set, else the kanban root, "
+            f"to prevent nesting tasks inside task folders.",
             file=sys.stderr,
         )
-        # Re-derive from config WITHOUT the CLI override
+        # Re-derive from config WITHOUT the CLI override: one root for tickets,
+        # queue lines and project.cfg, the one a run without --team-root uses.
         cfg_fallback = get_config(kanban_root=None)
-        team_root = str(Path(cfg_fallback["KANBAN_ROOT"]).resolve())
+        team_root = str(Path((_pgai_project_root or "").strip() or cfg_fallback["KANBAN_ROOT"]).resolve())
         tasks_root = Path(cfg_fallback["PGAI_TASKS_DIR"]).resolve()
     else:
         tasks_root = Path(cfg["PGAI_TASKS_DIR"]).resolve()
 
     tasks = plan.get("tasks", [])
+    # Every reader of a ticket field comes after this pass, so each one sees
+    # the documented shape: lists as lists, text as text, a blank agent absent.
+    normalize_plan_task_fields(tasks)
 
-    # Peek at workflow_type to decide whether an empty tasks list is valid.
+    # Read requirements_path using three-tier precedence:
+    #   1. --requirements-path CLI value (authoritative when provided), else
+    #   2. the plan JSON's requirements_path field, else
+    #   3. "none".
+    # The CLI value makes the path available independent of the plan JSON so it
+    # cannot be silently lost when PM omits the field (document workflows need
+    # this to avoid WRITER running without context).
+    _cli_req_path = (getattr(args, "requirements_path", None) or "").strip()
+    _plan_req_path = (plan.get("requirements_path") or "").strip()
+    if _cli_req_path:
+        requirements_path = _cli_req_path
+        print(
+            f"[pm-materialize] Requirements path (from --requirements-path CLI): {requirements_path}",
+            file=sys.stderr,
+        )
+    elif _plan_req_path and _plan_req_path.lower() != "none":
+        requirements_path = _plan_req_path
+        print(
+            f"[pm-materialize] Requirements path (from plan JSON): {requirements_path}",
+            file=sys.stderr,
+        )
+    else:
+        requirements_path = "none"
+        print("[pm-materialize] Requirements path: none (not provided via CLI or plan JSON)", file=sys.stderr)
+
+    # The requirement is read once, here, before any setting is used; its text
+    # stays None when there is no readable requirement, which the resolver
+    # takes as "the plan alone decides". Every run setting then comes from one
+    # table (lib/requirement_settings.py): the requirement decides target
+    # version, workflow type, test required and parent branch, and a plan
+    # value that differs is named in one difference line, printed here,
+    # before any of the values is used.
+    _req_path = Path(requirements_path) if requirements_path.lower() != "none" else None
+    _req_text = None
+    if _req_path is not None and _req_path.is_file():
+        _req_text = _req_path.read_text(encoding="utf-8", errors="replace")
+    _resolved = _settings.resolve_settings(plan, _req_text)
+    workflow_type = _resolved["workflow_type"].value
+
+    # The resolved workflow type decides whether an empty tasks list is valid.
     # For document workflows, the pipeline is fully synthetic — PM produces
     # no tasks of its own, so an empty tasks list is expected and must not exit early.
-    _peek_workflow_type = (plan.get("workflow_type") or "release").strip().lower()
+    # A plan with no tasks but needs_operator entries is read on: when its
+    # questions park every bundled item, it records them and closes the
+    # bundle (Step 0c below).
     _fully_synthetic_workflows = {"document"}
-    if not tasks and _peek_workflow_type not in _fully_synthetic_workflows:
+    if not tasks and workflow_type not in _fully_synthetic_workflows and not plan.get("needs_operator"):
         print("[pm-materialize] No tasks in plan. Nothing to do.", file=sys.stderr)
         sys.exit(0)
-    elif not tasks and _peek_workflow_type in _fully_synthetic_workflows:
+    elif not tasks and workflow_type not in _fully_synthetic_workflows:
         print(
-            f"[pm-materialize] No PM tasks in plan (expected for {_peek_workflow_type} workflow — "
+            "[pm-materialize] No tasks in plan; reading its needs_operator entries before deciding.",
+            file=sys.stderr,
+        )
+    elif not tasks and workflow_type in _fully_synthetic_workflows:
+        print(
+            f"[pm-materialize] No PM tasks in plan (expected for {workflow_type} workflow — "
             "pipeline is fully synthetic). Proceeding.",
             file=sys.stderr,
         )
 
     project_name = plan.get("project_name", "unnamed-project")
-
-    # Cross-check plan.project_name against the resolved team_root.
-    #
-    # When pm-agent.sh incorrectly places the PM task under the default project
-    # (pgai-agent-kanban) instead of the target project, the wake script's
-    # auto-materialization call receives the wrong --team-root. This guard detects
-    # that mismatch and overrides team_root / tasks_root to the correct project path
-    # so that task folders and queue markers land under the right project directory.
-    #
-    # Correction logic:
-    #   - Only fires when plan.project_name is a non-empty, non-sentinel value.
-    #   - Only fires when the resolved team_root does NOT already contain the
-    #     expected "projects/<project_name>" path segment (i.e., there is a mismatch).
-    #   - Correction is only attempted in multi-project layout: team_root.parent
-    #     must be a directory named "projects". In single-project layout
-    #     (team_root IS the kanban root with no projects/ subdirectory) the check
-    #     is skipped — no auto-correction is applied and a warning is emitted.
-    #   - Self-build (kanban-self, project_name="pgai-agent-kanban") passes
-    #     this check naturally because team_root is already
-    #     <kanban_root>/projects/pgai-agent-kanban which contains
-    #     "projects/pgai-agent-kanban".
-    _plan_project_name = (project_name or "").strip()
-    if _plan_project_name and _plan_project_name != "unnamed-project":
-        _expected_segment = f"projects/{_plan_project_name}"
-        _team_root_resolved = Path(team_root).resolve()
-        if _expected_segment not in str(_team_root_resolved):
-            # Mismatch detected. Check if we are in multi-project layout.
-            _parent_dir = _team_root_resolved.parent
-            if _parent_dir.name == "projects" and _parent_dir.is_dir():
-                # Multi-project layout: team_root is <kanban_root>/projects/<wrong_name>.
-                # Correct by replacing the trailing project name with the plan's project.
-                _corrected_root = str(_parent_dir / _plan_project_name)
-                print(
-                    f"[pm-materialize] WARNING: team_root '{team_root}' does not match "
-                    f"plan project_name '{_plan_project_name}' "
-                    f"(expected path segment '{_expected_segment}' not found). "
-                    f"Overriding team_root to '{_corrected_root}' to prevent task folders "
-                    f"and queue markers from landing in the wrong project. "
-                    f"Root cause: pm-agent.sh may have created the PM task under the "
-                    f"default project instead of '{_plan_project_name}'.",
-                    file=sys.stderr,
-                )
-                team_root = _corrected_root
-                tasks_root = Path(_corrected_root) / "tasks"
-            else:
-                # Cannot auto-correct (no projects/ parent directory found).
-                # Warn loudly so the operator can investigate.
-                print(
-                    f"[pm-materialize] WARNING: team_root '{team_root}' does not match "
-                    f"plan project_name '{_plan_project_name}' "
-                    f"(expected path segment '{_expected_segment}' not found). "
-                    f"Cannot auto-correct: parent directory '{_parent_dir}' is not a "
-                    f"'projects' directory (legacy layout or unexpected structure). "
-                    f"Proceeding with original team_root — verify invocation is correct.",
-                    file=sys.stderr,
-                )
 
     # Approach A: Plan-content hash idempotency guard.
     #
@@ -5684,32 +6304,24 @@ def main():
         else:
             print(f"[dry-run] No existing marker — would proceed with materialization.")
 
-    # Read requirements_path using three-tier precedence:
-    #   1. --requirements-path CLI value (authoritative when provided), else
-    #   2. the plan JSON's requirements_path field, else
-    #   3. "none".
-    # The CLI value makes the path available independent of the plan JSON so it
-    # cannot be silently lost when PM omits the field (document workflows need
-    # this to avoid WRITER running without context).
-    # Read this BEFORE checking target_version so a refusal's remedy can name
-    # the requirements file whose ## Target Version holds the explicit value.
-    _cli_req_path = (getattr(args, "requirements_path", None) or "").strip()
-    _plan_req_path = (plan.get("requirements_path") or "").strip()
-    if _cli_req_path:
-        requirements_path = _cli_req_path
+    # One PM task produces one set of tickets. A different plan written into a
+    # task's artifacts/ beside the receipt of a plan whose tickets are still in
+    # use (a session that ended after materializing, then reworded its plan) is
+    # left unused, with the same exit 2 as a plan already materialized, so the
+    # wake leaves the PM task DONE instead of queueing a second ticket set.
+    other_receipt = find_other_receipt_in_use(plan_dir, plan_hash, tasks_root)
+    if other_receipt is not None:
+        _verb = "Would leave" if args.dry_run else "Left"
         print(
-            f"[pm-materialize] Requirements path (from --requirements-path CLI): {requirements_path}",
+            f"[pm-materialize] {_verb} this plan unused: this task already materialized another plan, "
+            f"whose tickets are still in use (receipt: {other_receipt}). "
+            f"One PM task produces one set of tickets; {plan_path} creates nothing.",
             file=sys.stderr,
         )
-    elif _plan_req_path and _plan_req_path.lower() != "none":
-        requirements_path = _plan_req_path
-        print(
-            f"[pm-materialize] Requirements path (from plan JSON): {requirements_path}",
-            file=sys.stderr,
-        )
-    else:
-        requirements_path = "none"
-        print("[pm-materialize] Requirements path: none (not provided via CLI or plan JSON)", file=sys.stderr)
+        if args.dry_run:
+            print(f"[dry-run] Another plan's receipt is in use ({other_receipt}). Would skip.")
+        else:
+            sys.exit(2)
 
     # Terminal-state guard: refuse to (re-)materialize an intake item whose
     # ## Status is a terminal state (done or wont-do).  A terminal item is
@@ -5717,36 +6329,31 @@ def main():
     # explicit close decision and re-arm the bug this guard protects against.
     #
     # Fail-loud: emit the skip line and exit non-zero.  Never silently proceed.
-    # The document text stays None when there is no readable document, which
-    # the human-approval resolution below reads as "the plan alone decides".
-    _req_text = None
-    if requirements_path and requirements_path.lower() != "none":
-        _req_path = Path(requirements_path)
-        if _req_path.is_file():
-            _req_text = _req_path.read_text(encoding="utf-8", errors="replace")
-            # First whitespace-delimited token of the ## Status value.
-            _status_tokens = _section_value(_req_text, "Status").split()
-            if _status_tokens:
-                _req_status_raw = _status_tokens[0]
-                if _bundle_is_terminal(_req_status_raw):
-                    print(
-                        f"[pm-materialize] skipping {_req_path.name}: " f"terminal state '{_req_status_raw.lower()}'",
-                        file=sys.stderr,
-                    )
-                    sys.exit(0)
+    if _req_text is not None:
+        # First whitespace-delimited token of the ## Status value.
+        _status_tokens = _section_value(_req_text, "Status", closed_fences=True).split()
+        if _status_tokens:
+            _req_status_raw = _status_tokens[0]
+            if _bundle_is_terminal(_req_status_raw):
+                print(
+                    f"[pm-materialize] skipping {_req_path.name}: " f"terminal state '{_req_status_raw.lower()}'",
+                    file=sys.stderr,
+                )
+                sys.exit(0)
 
     # Human approval: the requirements document's ## Human Approval Required
     # and the plan's human_approval_required field combine, and 'required' on
     # either side injects the HUMAN-APPROVE gate.  Absent values read as 'auto';
     # unrecognised ones are warned and read as 'required'.  With no readable
     # document the plan's value alone decides.
-    human_approval_required = resolve_human_approval(plan.get("human_approval_required"), _req_text)
+    human_approval_required = _resolved["human_approval_required"].value
     print(f"[pm-materialize] human_approval_required: {human_approval_required}", file=sys.stderr)
 
-    # Read workflow_type from the plan. Controls which workflow pipeline is executed.
-    # Default: 'release' when absent or empty.
-    workflow_type = (plan.get("workflow_type") or "release").strip().lower()
+    # The resolved workflow_type controls which workflow pipeline is executed.
     print(f"[pm-materialize] Workflow type: {workflow_type}", file=sys.stderr)
+    # Only an installed, ready workflow is planned: an unknown, scaffold or
+    # broken type is refused here, before anything reads its manifest.
+    refuse_unusable_workflow_type(workflow_type, plan_path, requirements_path, team_root)
     # Load the pipeline definition from workflows/<type>/pipeline.yaml, constructed
     # from the type string.  The path is resolved generically by load_workflow —
     # no per-type path constants, no enumeration of type names here.
@@ -5815,22 +6422,15 @@ def main():
             f"agents={_wf_caps.get('agents', '?')!r}",
             file=sys.stderr,
         )
-    else:
-        print(
-            f"[pm-materialize] WARNING: workflow.cfg manifest not found for "
-            f"workflow_type '{workflow_type}'; defaulting to release-shaped behavior.",
-            file=sys.stderr,
-        )
 
-    # Read target_version from the plan (PM copies it from ## Target Version in
-    # the requirements doc). Discovery has already resolved any auto-sentinel
-    # there and written the explicit version, so the plan must carry an
-    # explicit value; refuse_non_explicit_target_version refuses a sentinel
+    # The resolved target_version: the requirement's ## Target Version, where
+    # discovery has already written the explicit version, else the plan's.
+    # refuse_non_explicit_target_version refuses a sentinel or an absent one
     # before anything is written. Release-shaped means the bookend branch
     # below will inject CM-open/CM-release, which are named after the version.
-    _release_shaped = workflow_type not in ("document", "feature") and _workflow_requires_cm_bookends(_wf_caps)
+    _release_shaped = _plan_gets_cm_bookends(workflow_type, _wf_caps)
     target_version = refuse_non_explicit_target_version(
-        plan.get("target_version") or "",
+        _resolved["target_version"].value,
         release_shaped=_release_shaped,
         plan_path=str(plan_path.resolve()),
         team_root=team_root,
@@ -5838,16 +6438,16 @@ def main():
     )
     print(f"[pm-materialize] Target version: {target_version}", file=sys.stderr)
 
-    # Read source_branch (required for feature workflows).
-    # Falls back to active RC from release-state.md when not set in the plan.
-    _plan_source_branch = (plan.get("source_branch") or "").strip()
-    if workflow_type == "feature" and (not _plan_source_branch or _plan_source_branch.lower() == "none"):
-        # Try active RC as fallback
+    # The resolved source branch (the plan's, else the requirement's) is a
+    # feature plan's shared branch and every ticket's default (Step 4a). A
+    # feature plan where neither side states one falls back to the active RC.
+    feature_source_branch = _resolved["source_branch"].value
+    if workflow_type == "feature" and not feature_source_branch:
         _active_rc = get_active_rc(team_root)
         if _active_rc:
-            _plan_source_branch = f"rc/{_active_rc}"
+            feature_source_branch = f"{_resolve_branch_prefix(team_root)}rc/{_active_rc}"
             print(
-                f"[pm-materialize] source_branch not set; using active RC as fallback: {_plan_source_branch}",
+                f"[pm-materialize] source_branch not set; using active RC as fallback: {feature_source_branch}",
                 file=sys.stderr,
             )
         else:
@@ -5857,19 +6457,16 @@ def main():
                 file=sys.stderr,
             )
             sys.exit(1)
-    feature_source_branch = _plan_source_branch
 
-    # Read test_required from the plan. Controls whether a TESTER task is appended.
-    # Default: True.
-    _raw_tr = (plan.get("test_required") or "true").strip().lower()
-    test_required = _raw_tr not in ("false", "0", "no")
+    # The resolved test_required controls whether a TESTER task is appended:
+    # false, "no" and "0" leave it out; anything else, or neither side
+    # stating one, keeps it.
+    test_required = _resolved["test_required"].value
     print(f"[pm-materialize] test_required: {test_required}", file=sys.stderr)
 
-    # Read parent_branch (used by feature workflow create-shared-branch ticket).
-    # Default: 'main'.
-    parent_branch = (plan.get("parent_branch") or "main").strip()
-    if not parent_branch or parent_branch.lower() == "none":
-        parent_branch = "main"
+    # The resolved parent_branch (used by feature workflow create-shared-branch
+    # ticket); 'main' when neither side states one.
+    parent_branch = _resolved["parent_branch"].value
     print(f"[pm-materialize] parent_branch: {parent_branch}", file=sys.stderr)
 
     # Step 0: the plan's needs_operator and ride_along fields. Checked here,
@@ -5907,30 +6504,65 @@ def main():
     # Step 0b: every item the requirement lists under ## Bundled Items is
     # named by a ticket, parked under needs_operator, or a ride-along.
     # Checked before anything is written, like Step 0; a requirement without
-    # ## Bundled Items passes untouched.
-    _uncovered = uncovered_bundled_items(plan, requirements_path, _plan_intake)
+    # ## Bundled Items passes untouched. A document plan's pipeline WRITER
+    # tasks list every bundled item under ## Inputs, so they cover them all,
+    # unless the plan only asks questions (Step 0c).
+    _question_only = is_question_only_plan(plan, requirements_path, _plan_intake)
+    if workflow_type in _fully_synthetic_workflows and not _question_only:
+        _uncovered = []
+    else:
+        _uncovered = uncovered_bundled_items(plan, requirements_path, _plan_intake)
     if _uncovered:
-        _plan_abs = plan_path.resolve()
-        _example_id = bundled_item_id(_uncovered[0])
-        # BLOCK-WORTHY: an invariant by design -- a bundled item no ticket
-        # names and no question parks would go running with the RC and
-        # reach the operator only as a generic carried item, with no PM
-        # question; nothing has been written when this fires.
-        _emit_error_contract(
-            "materialize.bundled_item_unassigned",
-            f"pm_materialize refused {_plan_abs}: {len(_uncovered)} item(s) listed under "
-            f"## Bundled Items in {requirements_path} are named by no ticket and not listed "
-            f"under needs_operator — {', '.join(_uncovered)}. Every bundled item is either "
-            f"named (by its ID) in at least one ticket or parked on an operator question. "
-            f"No task folder was written.",
-            f"Name {_example_id} in a ticket of {_plan_abs}, or add "
-            f'{{"item": "{_example_id}", "question": "What should the fix for {_example_id} do?"}} '
-            f"under needs_operator, and the same for every other item named above, then re-run: "
-            f"python3 {Path(__file__).resolve()} {_plan_abs} --team-root {team_root} "
-            f"--requirements-path {requirements_path}",
-        )
-        # CENSUS-ANCHOR: pm-materialize-05
-        sys.exit(1)
+        refuse_uncovered_bundled_items(_uncovered, plan_path, requirements_path, team_root)
+
+    # Step 0c: a plan that tickets nothing and parks every bundled item on an
+    # operator question records the questions, closes the bundle wont-do and
+    # creates no task, whatever its workflow type. No plan marker is written:
+    # a re-run finds the bundle closed and exits 0 at the terminal-state guard.
+    # A plan that tickets nothing for a requirement bundling no item (not a
+    # document plan, whose pipeline makes its tasks) records its questions
+    # the same way and leaves the requirement as it is; a re-run records
+    # nothing twice.
+    _asks_only = (
+        not tasks
+        and workflow_type not in _fully_synthetic_workflows
+        and _plan_intake is not None
+        and bool(_plan_intake.needs_operator)
+    )
+    if _question_only or _asks_only:
+        try:
+            for _line in record_question_only_plan(_plan_intake, requirements_path, dry_run=args.dry_run):
+                print(f"[pm-materialize] {_line}", file=sys.stderr)
+        except _OpsError as _q_err:
+            _plan_abs = plan_path.resolve()
+            # BLOCK-WORTHY: a question-only plan whose questions or bundle
+            # close could not be written leaves the bundle running with no
+            # task and no question; the writes are idempotent, so a re-run
+            # repeats nothing already done.
+            _emit_error_contract(
+                "materialize.question_only_record_failed",
+                f"pm_materialize could not record the question-only plan {_plan_abs}: {_q_err}. "
+                f"No task folder was written.",
+                f"Fix the cause above, then re-run: python3 {Path(__file__).resolve()} {_plan_abs} "
+                f"--team-root {team_root} --requirements-path {requirements_path}",
+            )
+            # CENSUS-ANCHOR: pm-materialize-07
+            sys.exit(1)
+        if _question_only:
+            print(
+                "[pm-materialize] Every bundled item waits for an operator answer; no task created.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[pm-materialize] No tasks in plan; its operator questions "
+                f"{'would be' if args.dry_run else 'were'} recorded and {Path(requirements_path).name} stays as it is.",
+                file=sys.stderr,
+            )
+        sys.exit(0)
+    if not tasks and workflow_type not in _fully_synthetic_workflows:
+        print("[pm-materialize] No tasks in plan, and no operator question. Nothing to do.", file=sys.stderr)
+        sys.exit(0)
 
     # Step 1a: roster guard — verify every plan task's role is in the plugin's
     # declared agents roster.  This is the fail-closed mirror to capability-gated
@@ -5942,6 +6574,17 @@ def main():
     _manifest_roster = _parse_manifest_roster(_wf_caps)
     _check_plan_roster_against_manifest(tasks, _manifest_roster, workflow_type)
 
+    # A document plan is assembled whole from its pipeline: tasks the plan
+    # carries are left out here, before a workspace is looked up for them,
+    # so a document project needs no dev tree.
+    if workflow_type in _fully_synthetic_workflows and tasks:
+        print(
+            f"[pm-materialize] WARNING: {len(tasks)} PM-supplied task(s) left out — they are not part of "
+            f"the {workflow_type} pipeline, which is assembled whole from its pipeline.yaml.",
+            file=sys.stderr,
+        )
+        tasks.clear()
+
     # Step 1: assign default workspace if needed (before assigning IDs).
     # Synthetic CM/HUMAN tasks have working_directory="none" intentionally;
     # they are not yet in the list at this point so no filtering needed.
@@ -5949,17 +6592,25 @@ def main():
         ensure_default_workspace(team_root, project_name, tasks)
     else:
         # In dry-run, simulate the same dev-tree-vs-workspaces decision that
-        # ensure_default_workspace() uses, without creating directories.
-        _dry_dev_tree = _resolve_dev_tree_path(team_root)
-        _dry_dev_tree_path = Path(_dry_dev_tree)
-        _dry_use_dev_tree = _dry_dev_tree_path.is_dir() and (_dry_dev_tree_path / ".git").exists()
-        _dry_default = (
-            _dry_dev_tree_path if _dry_use_dev_tree else Path(team_root) / "workspaces" / "projects" / project_name
-        )
-        for task in tasks:
-            wd = normalize_workspace_value(task.get("working_directory"))
-            if wd.lower() in ("none", ""):
+        # ensure_default_workspace() uses, without creating directories: the
+        # dev tree is looked up only when a ticket needs the default directory.
+        _dry_needs_default = [
+            task for task in tasks if normalize_workspace_value(task.get("working_directory")).lower() in ("none", "")
+        ]
+        if _dry_needs_default:
+            _dry_dev_tree_path = Path(_resolve_dev_tree_path(team_root))
+            _dry_use_dev_tree = _dry_dev_tree_path.is_dir() and (_dry_dev_tree_path / ".git").exists()
+            _dry_default = (
+                _dry_dev_tree_path if _dry_use_dev_tree else Path(team_root) / "workspaces" / "projects" / project_name
+            )
+            for task in _dry_needs_default:
                 task["working_directory"] = str(_dry_default)
+
+    # A ticket repeating an earlier role and slug but naming a further bundled
+    # item is different work: it gets a slug of its own here, before the slug
+    # becomes part of its task ID, so the dedupe step below keeps it.
+    for _line in distinguish_repeated_tickets(tasks, requirements_path):
+        print(f"[pm-materialize] {_line}", file=sys.stderr)
 
     # Step 2: assign task IDs and feature branches to the original work tasks.
     # Returns (date_str, start_seq) so we can compute non-colliding CM seq numbers.
@@ -6022,46 +6673,35 @@ def main():
     # legitimately emit more than one distinct-purpose TESTER task.
     _emit_cm_bookends = False
     if workflow_type == "document":
-        # Read sections from the plan — empty list → short-form, non-empty → long-form.
-        _doc_sections = plan.get("sections") or []
-        if not isinstance(_doc_sections, list):
+        # The resolved sections: the plan's non-empty list, else the requirement's
+        # own ## Sections. Empty → short-form, non-empty → long-form.
+        _doc_sections, _doc_sections_source = _resolved["sections"].value, _resolved["sections"].source
+        if not _doc_sections:
             print(
-                f"[pm-materialize] WARNING: 'sections' field is not a list "
-                f"(got {type(_doc_sections).__name__}); treating as empty (short-form path).",
-                file=sys.stderr,
-            )
-            _doc_sections = []
-
-        # --- ## Artifact Name ---
-        # Read from the plan; fall back to deriving from the requirements filename.
-        _raw_artifact_name = (plan.get("artifact_name") or "").strip()
-        if _raw_artifact_name:
-            _doc_artifact_name = _raw_artifact_name
-            print(
-                f"[pm-materialize] Artifact name (from plan): {_doc_artifact_name}",
+                "[pm-materialize] Sections: none (the plan has no sections and the requirement lists "
+                "no ## Sections entry); short pipeline: outline, draft, polish.",
                 file=sys.stderr,
             )
         else:
-            _doc_artifact_name = _derive_artifact_name(requirements_path)
             print(
-                f"[pm-materialize] Artifact name (derived from filename): {_doc_artifact_name}",
+                f"[pm-materialize] Sections ({len(_doc_sections)}, from the {_doc_sections_source}): "
+                + ", ".join(str(s) for s in _doc_sections),
                 file=sys.stderr,
             )
 
+        # --- ## Artifact Name ---
+        # The resolved name (the plan's, else the requirement's single word), else
+        # the name made from the requirement's file name; the line names the source.
+        # A "/" becomes "-": the name is published as one file name.
+        _artifact = _resolved["artifact_name"]
+        _doc_artifact_name = (_artifact.value or _derive_artifact_name(requirements_path)).replace("/", "-")
+        _artifact_from = _artifact.source if _artifact.value else "file name"
+        print(f"[pm-materialize] Artifact name (from the {_artifact_from}): {_doc_artifact_name}", file=sys.stderr)
+
         # --- ## Source Documents ---
-        # Read from the plan; resolve each slug to an absolute path under
-        # projects/<proj>/artifacts/.  Absent = start-fresh, no resolution.
-        _raw_source_docs = plan.get("source_documents") or []
-        if isinstance(_raw_source_docs, str):
-            # Tolerate a single string value by wrapping it.
-            _raw_source_docs = [_raw_source_docs] if _raw_source_docs.strip() else []
-        if not isinstance(_raw_source_docs, list):
-            print(
-                f"[pm-materialize] WARNING: 'source_documents' field is not a list "
-                f"(got {type(_raw_source_docs).__name__}); treating as empty.",
-                file=sys.stderr,
-            )
-            _raw_source_docs = []
+        # The plan's list only; each slug resolves to an absolute path under
+        # projects/<proj>/artifacts/.  Empty = start-fresh, no resolution.
+        _raw_source_docs = _resolved["source_documents"].value
 
         _doc_resolved_sources: list = []
         if _raw_source_docs:
@@ -6116,6 +6756,7 @@ def main():
             project_cfg_path=_doc_cfg_path,
             artifact_name=_doc_artifact_name,
             resolved_source_paths=_doc_resolved_sources,
+            bundled_item_paths=listed_bundled_item_paths(requirements_path),
         )
         if synthetic:
             _labels = [t["task_id"] for t in synthetic]
@@ -6349,6 +6990,15 @@ def main():
         f"({_pre_dedupe_count} emitted -> {len(ordered_tasks)} kept) in this materialization.",
         file=sys.stderr,
     )
+    # Step 0b asked about the plan as PM wrote it; ask again about the plan's
+    # own tickets that are written, since the dedupe step may have dropped the
+    # only ticket naming an item. The tickets the workflow adds itself are left
+    # out, and a document plan covers its items through its writer tickets.
+    if workflow_type not in _fully_synthetic_workflows:
+        _kept_plan_tickets = [_task for _task in ordered_tasks if not _task.get("_synthetic")]
+        _uncovered = uncovered_bundled_items({"tasks": _kept_plan_tickets}, requirements_path, _plan_intake)
+        if _uncovered:
+            refuse_uncovered_bundled_items(_uncovered, plan_path, requirements_path, team_root)
 
     # Step 3c: fail-closed graph check on the final task list, before any
     # folder is written. A self-reference or a cycle can never be promoted
@@ -6371,11 +7021,31 @@ def main():
         # CENSUS-ANCHOR: pm-materialize-02
         sys.exit(1)
 
+    # Step 3d: every minted ID keeps a sequence the canonical shape accepts.
+    _overflow_ids = sequence_overflow_ids(ordered_tasks)
+    if _overflow_ids:
+        _plan_abs = plan_path.resolve()
+        # BLOCK-WORTHY: an invariant by design -- an ID past sequence 999999
+        # fails the canonical task-ID shape, so its task would be queued and
+        # never dispatched; nothing has been written when this fires.
+        _emit_error_contract(
+            "materialize.task-sequence-exhausted",
+            f"pm_materialize refused {_plan_abs}: {len(_overflow_ids)} task ID(s) would carry a "
+            f"sequence above {TASK_SEQUENCE_MAX}, the highest the canonical task-ID shape accepts "
+            f"on one UTC day — {', '.join(_overflow_ids[:3])}. No task folder was written.",
+            f"Re-run after 00:00 UTC, when the sequence starts again at 001: python3 "
+            f"{Path(__file__).resolve()} {_plan_abs} --team-root {team_root}",
+        )
+        # CENSUS-ANCHOR: pm-materialize-06
+        sys.exit(1)
+
     # Step 4a: default-fill plan-level source_branch onto every ticket that lacks one.
     # This ensures tickets emitted by PM without an explicit source_branch (including
     # synthetic TESTER tasks created with "source_branch": "none") inherit the plan's
-    # shared source ref.  Per-ticket explicit values are never overwritten.
-    _effective_plan_sb = _resolve_plan_source_branch(plan, requirements_path)
+    # shared source ref.  Per-ticket explicit values are never overwritten.  A
+    # feature plan's default is its shared branch, the active RC included when
+    # neither the plan nor the requirement names one.
+    _effective_plan_sb = feature_source_branch
     if _effective_plan_sb:
         _sb_updated = _propagate_plan_source_branch(ordered_tasks, _effective_plan_sb)
         print(
@@ -6442,7 +7112,108 @@ def main():
         )
         sys.exit(1)
 
-    # Step 4c: record the plan's needs_operator and ride_along entries, after
+    # Step 4d: resume an unfinished run of this same plan.  Its journal lists
+    # the task IDs that run wrote (or was about to write); each task takes the
+    # recorded ID of the same role and slug, so its folder -- whatever state it
+    # has reached since -- is adopted rather than duplicated or collided with,
+    # and a folder the run never reached is created under the recorded name.
+    # A task of the same role and slug from any other plan is not in the
+    # journal and goes through the collision rules below as before.
+    # A canceled run is not resumed: when every ticket of the journal that has
+    # a folder reads WONT-DO, the plan is written anew under fresh IDs and the
+    # take-over of WONT-DO folders in create_task_folder gives those folders
+    # to it. A journal none of whose tickets has a folder is resumed.
+    _journal_ids = read_materialization_journal(plan_dir, plan_hash)
+    _journal_states = [get_task_state(tasks_root / tid).upper() for tid in _journal_ids if (tasks_root / tid).is_dir()]
+    if _journal_states and all(state == "WONT-DO" for state in _journal_states):
+        print(
+            f"[pm-materialize] Not resuming the unfinished materialization of this plan "
+            f"({journal_path(plan_dir, plan_hash).name}): every ticket it wrote is WONT-DO; "
+            f"the plan is written anew.",
+            file=sys.stderr,
+        )
+        _journal_ids = []
+    if _journal_ids:
+        _adopted = adopt_journal_task_ids(ordered_tasks, _journal_ids)
+        print(
+            f"[pm-materialize] Resuming an unfinished materialization of this plan "
+            f"({journal_path(plan_dir, plan_hash).name}, {len(_journal_ids)} task ID(s)): "
+            f"{len(_adopted)} task(s) take their recorded ID.",
+            file=sys.stderr,
+        )
+
+    # Step 4e: an unfinished run of another plan of this version (a session
+    # stopped half way, then wrote its plan anew; a PM task reset or deleted
+    # after such a stop; another PM task of the version) is replaced by this
+    # plan when none of its tickets has started. Only found here; its tickets
+    # are retired after the collision check below, so a refused plan leaves
+    # them as they are.
+    _replaced_runs = unfinished_runs_of_other_plans(plan_dir, plan_hash, tasks_root)
+    _replaced_ids = [task_id for _journal, ids in _replaced_runs for task_id in ids]
+    for _journal, _ids in _replaced_runs:
+        print(
+            f"[pm-materialize] {'Would replace' if args.dry_run else 'Replacing'} an unfinished run of another "
+            f"plan of this version ({_journal.parent.parent.name}/{_journal.parent.name}/{_journal.name}); "
+            f"no ticket of it has started. "
+            f"Ticket(s) to retire: {', '.join(_ids) or 'none'}.",
+            file=sys.stderr,
+        )
+
+    # Step 4f: a plan is written whole or not at all. Every ticket that collides
+    # with an unfinished task of the same role and slug is named here, before
+    # the first write; --dry-run gives the same answer.
+    _collisions = role_slug_collisions(ordered_tasks, tasks_root, retiring=frozenset(_replaced_ids))
+    if _collisions:
+        _plan_abs = plan_path.resolve()
+        _req_arg = f" --requirements-path {requirements_path}" if requirements_path.lower() != "none" else ""
+        # BLOCK-WORTHY: writing the rest of the plan would queue a release
+        # missing a ticket, with tasks waiting for one that is never created;
+        # nothing has been written when this fires.
+        _emit_error_contract(
+            "materialize.role-slug-collision",
+            f"pm_materialize refused {_plan_abs}: {len(_collisions)} ticket(s) collide with an unfinished "
+            f"task of the same role and slug — "
+            + "; ".join(f"{new} with {old} (state: {state})" for new, old, state in _collisions)
+            + ". No task folder was written.",
+            f"Wait until {_collisions[0][1]} and every other task named above is DONE or WONT-DO, then re-run: "
+            f"python3 {Path(__file__).resolve()} {_plan_abs} --team-root {team_root}{_req_arg}",
+        )
+        # CENSUS-ANCHOR: pm-materialize-08
+        sys.exit(1)
+    if args.dry_run:
+        for _task_id in _replaced_ids:
+            print(f"[dry-run] Would retire {_task_id} (WONT-DO): this plan replaces the unfinished run it belongs to")
+        for _journal, _ids in _replaced_runs:
+            for _gate_id in journal_gate_ids(_journal):
+                print(f"[dry-run] Would retire approval gate {_gate_id} (## Retired, State kept) with its run")
+        existing_role_slugs -= {task_identity(_task_id) for _task_id in _replaced_ids}
+    elif _replaced_runs:
+        try:
+            _retired = retire_unfinished_runs(
+                _replaced_runs,
+                team_root,
+                tasks_root,
+                note=f"Replaced by a new plan of {plan_dir.parent.name}; the run that created it never finished.",
+            )
+        except _OpsError as _retire_error:
+            _plan_abs = plan_path.resolve()
+            # BLOCK-WORTHY: taking over a ticket of the unfinished run that
+            # could not be retired would collide with it part way through the
+            # plan; no task folder has been written when this fires, and the
+            # run's journal stays, so a re-run retries.
+            _emit_error_contract(
+                getattr(_retire_error, "error", "materialize.unfinished-run-retire-failed"),
+                f"pm_materialize stopped before writing any task folder for {_plan_abs}: retiring the "
+                f"tickets of an unfinished run of another plan failed: "
+                f"{getattr(_retire_error, 'message', _retire_error)}",
+                f"Fix the cause, then re-run (tickets already retired stay retired): "
+                f"python3 {Path(__file__).resolve()} {_plan_abs} --team-root {team_root}",
+            )
+            # CENSUS-ANCHOR: pm-materialize-09
+            sys.exit(1)
+        print(f"[pm-materialize] Retired {len(_retired)} ticket(s) of the replaced run(s).", file=sys.stderr)
+
+    # Step 4g: record the plan's needs_operator and ride_along entries, after
     # every fail-closed check above and before the first task folder. Both
     # ops verbs are idempotent, so a re-run after a failure here repeats
     # nothing already written.
@@ -6471,23 +7242,6 @@ def main():
             )
             # CENSUS-ANCHOR: pm-materialize-04
             sys.exit(1)
-
-    # Step 4d: resume an unfinished run of this same plan.  Its journal lists
-    # the task IDs that run wrote (or was about to write); each task takes the
-    # recorded ID of the same role and slug, so its folder -- whatever state it
-    # has reached since -- is adopted rather than duplicated or collided with,
-    # and a folder the run never reached is created under the recorded name.
-    # A task of the same role and slug from any other plan is not in the
-    # journal and goes through the collision rules below as before.
-    _journal_ids = read_materialization_journal(plan_dir, plan_hash)
-    if _journal_ids:
-        _adopted = adopt_journal_task_ids(ordered_tasks, _journal_ids)
-        print(
-            f"[pm-materialize] Resuming an unfinished materialization of this plan "
-            f"({journal_path(plan_dir, plan_hash).name}, {len(_journal_ids)} task ID(s)): "
-            f"{len(_adopted)} task(s) take their recorded ID.",
-            file=sys.stderr,
-        )
 
     # A HUMAN-APPROVE gate belongs to one cut: claim this cut's gate id (a
     # fresh one when an earlier cut's gate holds the natural name) and point
@@ -6549,8 +7303,9 @@ def main():
         print(f"[pm-materialize]   {i}. {task['task_id']}", file=sys.stderr)
 
     if option_b_blocked:
-        # FATAL: one or more tasks blocked by active (non-terminal) collisions.
-        # The journal stays, so the re-run after the collision is resolved
+        # FATAL: a cancelled folder could not be taken over (every other
+        # collision is refused whole before the first write, Step 4f).
+        # The journal stays, so the re-run after the cause is fixed
         # adopts every folder this run wrote.  The marker is NOT written — it is a success receipt; a run with blocked
         # tasks is not a successful materialization.  Leaving the marker absent
         # ensures the operator can fix the collision and re-materialize without

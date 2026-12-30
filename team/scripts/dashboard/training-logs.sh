@@ -7,8 +7,8 @@
 # every projects/*/logs/training/ tree and renders the newest task notes per agent
 # per project, sorted by modification time (most recent first / newest at top).
 #
-# When PGAI_REASONING_TRACE=1 (global override), all projects are treated as
-# active regardless of per-project config.
+# PGAI_REASONING_TRACE=1 is deprecated and still works: it treats every
+# project as active regardless of per-project config.
 #
 # When neither flag is on and no project has a task-notes folder, shows a placeholder and
 # exits.
@@ -36,7 +36,8 @@
 #
 # Environment:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
-#   PGAI_REASONING_TRACE         — set to 1 to activate trace display globally
+#   PGAI_REASONING_TRACE         — deprecated; 1 still shows every project (use
+#                                  [training] reasoning_trace = true instead)
 #   NO_COLOR                     — set to 1 to disable color
 
 # -h/--help prints the header comment above and exits 0 before anything
@@ -92,7 +93,7 @@ source "${_SCRIPT_DIR}/../lib/projects.sh"
 unset _SCRIPT_DIR
 
 # ---------------------------------------------------------------------------
-# Global PGAI_REASONING_TRACE gate
+# Global PGAI_REASONING_TRACE gate (deprecated; still honoured)
 # ---------------------------------------------------------------------------
 REASONING_TRACE="${PGAI_REASONING_TRACE:-}"
 
@@ -100,7 +101,7 @@ REASONING_TRACE="${PGAI_REASONING_TRACE:-}"
 # Enumerate projects and build the list of active training roots
 # ---------------------------------------------------------------------------
 # A project is "active" for training display when:
-#   1. PGAI_REASONING_TRACE=1 (global override), OR
+#   1. PGAI_REASONING_TRACE=1 (deprecated global override), OR
 #   2. pp_reasoning_trace <project> returns 'true', OR
 #   3. The project's per-project task-notes folder already exists
 #      (i.e., traces were written before the flag was configured).
@@ -125,7 +126,7 @@ done < <(projects_cfg_list 2>/dev/null)
 # If nothing is active anywhere, show the disabled placeholder and exit
 # ---------------------------------------------------------------------------
 if [[ ${#ACTIVE_PROJECTS[@]} -eq 0 ]]; then
-  printf '\n  [training-logs] (reasoning trace disabled — set PGAI_REASONING_TRACE=1 or enable [training] reasoning_trace = true in a project.cfg to activate)\n\n'
+  printf '\n  [training-logs] (reasoning trace disabled — enable [training] reasoning_trace = true in a project.cfg to activate)\n\n'
   exit 0
 fi
 

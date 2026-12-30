@@ -30,6 +30,8 @@
 #                          or one that does not resolve, the pane prints
 #                          "<queue_name>: empty (queue file not found)" and
 #                          exits 0; it never picks a registered project itself.
+#                          --project with no value or an empty one is refused,
+#                          exit 1.
 #   --kanban-root <path>   Override the kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH,
 #                          else this install's shell-env)
 #   -h, --help             Show this help and exit
@@ -106,6 +108,15 @@ while [[ $_i -lt ${#_args[@]} ]]; do
     --project)
       _next=$(( _i + 1 ))
       PROJECT_ARG="${_args[$_next]:-}"
+      if [[ -z "$PROJECT_ARG" || "$PROJECT_ARG" == --* ]]; then
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would show another project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_queue_pane.project_needs_value" \
+          "queue-pane.sh: --project needs a value (see queue-pane.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: dashboard-queue-pane-project-needs-value-01
+        exit 1
+      fi
       _i=$_next
       ;;
     -*)

@@ -24,6 +24,11 @@ Coverage:
     the other removes it from both homes: the record keeps the name while
     a home still holds the file.
   - A root with no staged agent files is refused dual-channel, exit 1.
+  - With a python3 older than 3.12 first on PATH, a deploy, a dry run and
+    ``--list`` each print the python_version_guard.too_old refusal as their
+    only error, write nothing and exit non-zero; on a supported python3, an
+    agent home that cannot be created is install_agents.home_unwritable,
+    exit 1.
   - Usage errors exit 2 with a dual-channel block and write nothing.
   - ``--help`` lists exactly the census row's flags.
   - The default homes the script lists equal the shared provider-home rule,
@@ -324,6 +329,49 @@ def test_root_with_no_staged_agent_files_is_refused(sandbox: Sandbox) -> None:
     assert contract is not None and contract["error"] == "install_agents.staging_missing", diagnostic(result)
     assert contract["remedy"].endswith(f"{sandbox.root}/scripts/upgrade.sh"), contract["remedy"]
     assert _snapshot(sandbox.tmp) == before
+
+
+def _error_lines(result: subprocess.CompletedProcess) -> list[str]:
+    """The error-contract ``error:`` lines in a run's combined output."""
+    return [line for line in (result.stdout + result.stderr).splitlines() if line.startswith("error:")]
+
+
+@pytest.mark.parametrize("args", [[], ["--list"], ["--dry-run"]], ids=["deploy", "list", "dry-run"])
+def test_older_python3_prints_the_guard_refusal_as_the_only_error(sandbox: Sandbox, args: list[str]) -> None:
+    log = sandbox.tmp / "python39.log"
+    stub = sandbox.bin / "python3"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        'if [[ "${1:-}" == "--version" ]]; then echo "Python 3.9.18"; exit 0; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    before = _snapshot(sandbox.root)
+
+    result = sandbox.run(*args)
+    assert result.returncode != 0, diagnostic(result)
+    assert _error_lines(result) == ["error:   python_version_guard.too_old"], diagnostic(result)
+    assert "install_agents.home_unwritable" not in result.stdout + result.stderr, diagnostic(result)
+    assert not (sandbox.home / ".claude").exists() and not (sandbox.home / ".codex").exists()
+    assert _snapshot(sandbox.root) == before
+    assert set(log.read_text(encoding="utf-8").splitlines()) == {"--version"}, diagnostic(result)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can create directories under a read-only HOME")
+def test_agent_home_that_cannot_be_created_on_a_supported_python3_is_home_unwritable(sandbox: Sandbox) -> None:
+    sandbox.home.chmod(0o555)
+    try:
+        result = sandbox.run("--provider", "claude")
+    finally:
+        sandbox.home.chmod(0o755)
+    assert result.returncode == 1, diagnostic(result)
+    assert _error_lines(result) == ["error:   install_agents.home_unwritable"], diagnostic(result)
+    contract = parse_error_contract(result.stderr)
+    assert contract is not None, diagnostic(result)
+    assert str(sandbox.default_home("claude")) in contract["message"], contract["message"]
+    assert contract["remedy"] == f"ls -ld {shlex.quote(str(sandbox.home / '.claude'))}", contract["remedy"]
 
 
 # ---------------------------------------------------------------------------

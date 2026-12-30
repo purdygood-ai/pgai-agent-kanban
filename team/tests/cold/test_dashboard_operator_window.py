@@ -62,9 +62,11 @@ import pathlib
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
+from tests.fixtures.base_image_probe import environmental_build_gap
 from tests.fixtures.binary_guard import require_docker_daemon
 from tests.fixtures.docker_cli_pins import cli_pins_build_args
 
@@ -159,7 +161,9 @@ def operator_test_image(operator_container_tier: None) -> str:
 
     Skips (with narration) without the operator's container-tier
     authorization (operator_container_tier, tests/cold/conftest.py) -- checked
-    before any docker command -- or when Docker is unavailable.
+    before any docker command -- or when Docker is unavailable. A failed
+    build skips only when a base image it names cannot be pulled
+    (tests/fixtures/base_image_probe.py); otherwise it fails.
     Builds once per test session; tears down in finally.
 
     We use the debian flavor because it is the canonical smoke flavor and the
@@ -203,7 +207,14 @@ def operator_test_image(operator_container_tier: None) -> str:
             f"\n[dashboard-operator-coverage] BUILD STDERR:\n{build_result.stderr}",
             flush=True,
         )
-        pytest.fail(f"docker build [debian] exited {build_result.returncode}; see output above")
+        gap_reason = environmental_build_gap("docker", SimpleNamespace(name="debian", dockerfile=_SMOKE_DOCKERFILE))
+        if gap_reason is not None:
+            print(f"\n[dashboard-operator-coverage] SKIP — {gap_reason}", flush=True)
+            pytest.skip(gap_reason)
+        pytest.fail(
+            f"docker build [debian] exited {build_result.returncode} and every base image it names "
+            f"pulled, so the Dockerfile is at fault; see output above"
+        )
 
     print(
         f"[dashboard-operator-coverage] Image built: {_SMOKE_IMAGE_TAG}",
@@ -538,11 +549,21 @@ def test_operator_window_is_first_new_window_after_session_creation() -> None:
     )
 
 
+def _new_window_start(content: str, window_name: str) -> int:
+    """Offset in *content* of the ``tmux new-window`` call that names its
+    window *window_name* with ``-n``, or -1 when there is none. Whatever
+    options stand between ``new-window`` and ``-n`` (an environment array,
+    ``-t``, ``-d``) are skipped, so the match tracks the window's name, not
+    the command's option layout."""
+    match = re.search(rf'tmux new-window\b[^\n]*\s-n\s+"{re.escape(window_name)}"', content)
+    return match.start() if match else -1
+
+
 def _operator_section(content: str) -> str:
     """create.sh's operator-window section: from its new-window call to the
     visibility window's."""
-    operator_start = content.find('tmux new-window -t "${SESSION_NAME}" -n "operator"')
-    visibility_start = content.find('tmux new-window -t "${SESSION_NAME}" -n "visibility"')
+    operator_start = _new_window_start(content, "operator")
+    visibility_start = _new_window_start(content, "visibility")
     assert operator_start != -1, "operator new-window not found in create.sh"
     assert visibility_start != -1, "visibility new-window not found in create.sh"
     assert operator_start < visibility_start, "operator window section comes after visibility in create.sh"
@@ -562,7 +583,7 @@ def _operator_shell_init_body() -> str:
 def _visibility_section(content: str) -> str:
     """create.sh's visibility-window section: from its new-window call to the
     next window's."""
-    visibility_start = content.find('tmux new-window -t "${SESSION_NAME}" -n "visibility"')
+    visibility_start = _new_window_start(content, "visibility")
     assert visibility_start != -1, "visibility new-window not found in create.sh"
     next_window = re.compile(r"tmux new-window\b").search(content, visibility_start + 1)
     end = next_window.start() if next_window else len(content)

@@ -21,7 +21,8 @@
 #      (lib/container_mounts.sh): $HOME, the kanban root and the kanban's
 #      temp root (created with mode 700 when absent), each bind-mounted at
 #      the same path and exported as HOME, PGAI_AGENT_KANBAN_ROOT_PATH and
-#      PGAI_AGENT_KANBAN_TEMP_DIR. Without --build or --rebuild it never
+#      PGAI_AGENT_KANBAN_TEMP_DIR, and each registered project's dev tree
+#      outside them, bind-mounted at its own path. Without --build or --rebuild it never
 #      builds or pulls: a missing image is an error whose remedy is the
 #      same command with --build. --build first builds a missing kanban
 #      image (pgai-kanban:TAG) through this root's scripts/container-build.sh
@@ -39,7 +40,9 @@
 #      session's pane and appended to logs/pseudocron.log (docs/docker.md,
 #      "Start exactly one scheduler") -- and waits, bounded by
 #      --heartbeat-timeout, for its first heartbeat (a "fired (minute=NN)"
-#      line written after the start).
+#      line written after the start, which counts only while a scheduler of
+#      this root runs inside the container: every scheduler of the root
+#      writes to that log).
 #
 # Idempotent: a container of that name already running with a live
 # scheduler is reported and left alone (exit 0, no run, no second scheduler);
@@ -86,8 +89,9 @@
 #      is missing, or the temp root cannot be created; the image is missing
 #      (without --build), cannot be built (not a kanban image name, or its
 #      build failed) or is not a kanban image (its entrypoint is not
-#      /entrypoint.sh); the engine is not on PATH or one of its commands
-#      failed; or no heartbeat was seen within --heartbeat-timeout (the
+#      /entrypoint.sh); the container of that name was started for another
+#      kanban root (it is left as it is); the engine is not on PATH or one of
+#      its commands failed; or no heartbeat was seen within --heartbeat-timeout (the
 #      container and its scheduler are left running for inspection)
 #   2  usage error (unknown option, missing or malformed value, malformed
 #      --mount, --flavor with --image-tag)
@@ -137,8 +141,9 @@ Usage: ${_SCRIPT_NAME} [OPTIONS]
 
 Run the kanban detached in one named container and start its scheduler
 (the tmux session "pseudocron") inside it, then confirm the scheduler's
-first heartbeat. Already running with a live scheduler: says so, exits 0.
-A stopped container of that name is removed and recreated.
+first heartbeat while a scheduler of this root runs inside it. Already
+running with a live scheduler: says so, exits 0. A stopped container of
+that name is removed and recreated.
 
 Refuses (status 1) while the host crontab carries this kanban root's wake
 lines: the host runs on cron or the container runs on pseudocron, never
@@ -177,8 +182,11 @@ container-shell.sh):
   PGAI_AGENT_KANBAN_ROOT_PATH and PGAI_AGENT_KANBAN_TEMP_DIR. The temp root
   is \$PGAI_AGENT_KANBAN_TEMP_DIR, else kanban.cfg [paths] tmp_root /
   tmp_subdir, else the default temp root; one that does not exist is created
-  with mode 700 first. A running container keeps the mounts it was started
-  with: to change them, run container-down.sh, then this command.
+  with mode 700 first. Each registered project's dev tree outside those
+  folders and any --mount target is bind-mounted at its own path too. A
+  running container keeps the mounts it was started with: to change them,
+  or to mount a project registered since, run container-down.sh, then this
+  command.
 
 The detached run passes --init: the engine's init runs as PID 1 and reaps
 orphaned processes, so none stays a zombie whatever the entrypoint ends in.
@@ -209,8 +217,8 @@ declared flavor.
 Exit codes: 0 running with a confirmed heartbeat, already running, or
 skipped; 1 refused (this root's host cron wake lines, missing kanban root or HOME, temp
 root not creatable, missing image, image not buildable, build failed, not a
-kanban image, engine failure) or no heartbeat within the timeout; 2 usage
-error.
+kanban image, a container of another kanban root's, engine failure) or no
+heartbeat within the timeout; 2 usage error.
 EOF
 )"
 
@@ -238,6 +246,18 @@ _refuse_engine() {
     # BLOCK-WORTHY: the container cannot be brought up; the engine's own error is named.
     pgai_emit_error_contract "container_up.engine_failed" "${message}" "${3}"
     # CENSUS-ANCHOR: container-up-engine-failed-01
+    exit 1
+}
+
+# _refuse_other_root OTHER_ROOT
+# Container ${NAME} was started for another kanban root that exists on
+# this host (lib/container_common.sh calls this): it is that install's
+# container, so this one leaves it as it is.
+_refuse_other_root() {
+    # BLOCK-WORTHY: invariant by design -- starting a scheduler in, or removing, another install's container would take over that install's board.
+    pgai_emit_error_contract "container_up.container_of_another_root" \
+        "$(container_other_root_message "$1")" "$(container_other_root_remedy)"
+    # CENSUS-ANCHOR: container-up-other-root-01
     exit 1
 }
 
@@ -376,7 +396,7 @@ if [[ "${_wake_rc}" -eq 0 ]]; then
     _backup="${HOME}/crontab-before-container-up.bak"
     # The wake lines are counted, never echoed: a crontab line may carry an
     # operator's environment assignments.
-    _message="${_SCRIPT_NAME} refused: the crontab of user ${USER:-$(id -un 2>/dev/null || echo unknown)} carries ${_wake_count} kanban wake line(s) of this kanban root (${_CRON_ROOT}/scripts/wake-batch.sh), so cron already drives this kanban and a container scheduler would be a second heartbeat on the same board (cron XOR pseudocron). Nothing was started. The remedy saves the crontab to ${_backup}, then reinstalls it without this kanban's job lines -- its wake, scripts/overwatch-sweep.sh and scripts/cleanup/ jobs, which the container's pseudocron runs instead -- keeping another kanban root's lines and every other line; run container-up.sh again afterwards. A plain upgrade.sh run does not put them back (it changes the crontab only to repair its PATH line); only upgrade.sh --wake-tier small, medium or large or install-crontab.sh reinstalls them."
+    _message="${_SCRIPT_NAME} refused: the crontab of user ${USER:-$(id -un 2>/dev/null || echo unknown)} carries ${_wake_count} kanban wake line(s) of this kanban root (${_CRON_ROOT}/scripts/wake-batch.sh), so cron already drives this kanban and a container scheduler would be a second heartbeat on the same board (cron XOR pseudocron). Nothing was started. The remedy saves the crontab to ${_backup}, then reinstalls it without this kanban's job lines -- its wake, scripts/overwatch-sweep.sh and scripts/cleanup/ jobs, which the container's pseudocron runs instead -- keeping another kanban root's lines and every other line; run container-up.sh again afterwards. A line it leaves because its variable is also assigned for another kanban root's lines, which grep cannot tell apart, is deleted by hand with crontab -e. A plain upgrade.sh run does not put them back (it changes the crontab only to repair its PATH line); only upgrade.sh --wake-tier small, medium or large or install-crontab.sh reinstalls them."
     # The pattern is single-quoted for the shell, each quote it holds as '\''.
     _quoted_pattern="'${_removal_pattern//\'/\'\\\'\'}'"
     _remedy="$(printf 'crontab -l > %q && crontab -l | grep -Ev %s | crontab -' "${_backup}" "${_quoted_pattern}")"
@@ -468,14 +488,31 @@ _scheduler_session_command() {
 }
 
 # _start_scheduler: starts the one pseudocron tmux session; sets _SINCE to
-# the start time, before which no heartbeat counts.
+# the start time, before which no heartbeat counts. It is called only when
+# no scheduler process runs, yet the session can outlive its scheduler: a
+# job the scheduler started keeps tee, and with it the session, open (see
+# _scheduler_session_command). A start refused as a duplicate session
+# therefore closes that leftover session -- the job runs in a session of
+# its own and goes on, still copied to the log -- and starts once more.
 _start_scheduler() {
     mkdir -p "${_KANBAN_ROOT}/logs"
     _SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    local command rc=0
+    local command rc=0 krc=0
     command="$(_scheduler_session_command)"
     pgai_docker "${ENGINE}" exec -w "${_KANBAN_ROOT}" "${NAME}" \
         tmux new -d -s "${_SCHEDULER_SESSION}" "${command}" 2>"${_WORK}/tmux.err" || rc=$?
+    if [[ "${rc}" -ne 0 ]] && grep -qi "duplicate session" "${_WORK}/tmux.err"; then
+        echo "${_SCRIPT_NAME}: closing the tmux session '${_SCHEDULER_SESSION}' its last scheduler left open (a job it started may still run, and goes on)"
+        pgai_docker "${ENGINE}" exec "${NAME}" tmux kill-session -t "${_SCHEDULER_SESSION}" \
+            >/dev/null 2>"${_WORK}/tmux-kill.err" || krc=$?
+        if [[ "${krc}" -ne 0 ]]; then
+            _refuse_engine "closing the leftover tmux session '${_SCHEDULER_SESSION}' in container '${NAME}'" \
+                "$(container_first_line "${_WORK}/tmux-kill.err")" "$(printf '%q logs %q' "${ENGINE}" "${NAME}")"
+        fi
+        rc=0
+        pgai_docker "${ENGINE}" exec -w "${_KANBAN_ROOT}" "${NAME}" \
+            tmux new -d -s "${_SCHEDULER_SESSION}" "${command}" 2>"${_WORK}/tmux.err" || rc=$?
+    fi
     if [[ "${rc}" -ne 0 ]]; then
         _refuse_engine "starting the scheduler (tmux session '${_SCHEDULER_SESSION}') in container '${NAME}'" \
             "$(container_first_line "${_WORK}/tmux.err")" "$(printf '%q logs %q' "${ENGINE}" "${NAME}")"
@@ -485,6 +522,9 @@ _start_scheduler() {
 
 # _confirm_heartbeat: polls the pseudocron log (on the shared kanban root)
 # for a heartbeat at or after _SINCE, for at most HEARTBEAT_TIMEOUT seconds.
+# Every scheduler of the root appends to that log, so a heartbeat confirms
+# the start only while a scheduler of this root runs inside the container;
+# one seen without it keeps the wait going.
 _confirm_heartbeat() {
     local log="${_KANBAN_ROOT}/logs/pseudocron.log"
     local deadline=$(( $(date +%s) + HEARTBEAT_TIMEOUT )) out rc now wait
@@ -493,8 +533,11 @@ _confirm_heartbeat() {
         rc=0
         out="$(pp_run_ops "${_MODULE}" heartbeat --kanban-root "${_KANBAN_ROOT}" --since "${_SINCE}" 2>/dev/null)" || rc=$?
         if [[ "${rc}" -eq 0 ]]; then
-            echo "${_SCRIPT_NAME}: heartbeat confirmed at $(container_kv_get last_fired_at "${out}"); container '${NAME}' is up"
-            return 0
+            _query_scheduler
+            if [[ -n "${_SCHEDULER_PIDS}" ]]; then
+                echo "${_SCRIPT_NAME}: heartbeat confirmed at $(container_kv_get last_fired_at "${out}"); container '${NAME}' is up"
+                return 0
+            fi
         fi
         now="$(date +%s)"
         (( now >= deadline )) && break
@@ -502,7 +545,7 @@ _confirm_heartbeat() {
         (( wait > _HEARTBEAT_POLL_SECONDS )) && wait="${_HEARTBEAT_POLL_SECONDS}"
         sleep "${wait}"
     done
-    local message="${_SCRIPT_NAME}: no scheduler heartbeat (a 'fired (minute=NN)' line in ${log}) appeared within ${HEARTBEAT_TIMEOUT}s of starting the scheduler in container '${NAME}'. The container and its tmux session '${_SCHEDULER_SESSION}' are left running: read the log. A fault shows as an 'ERROR pseudocron' line (an unresolved kanban root or a missing pseudocron.cfg) or as '0 jobs loaded' (nothing is scheduled to fire); '0 vars loaded from' is not one, since the installed pseudocron.env sets nothing and the jobs run on the scheduler's own environment. Fix a fault and stop the container, or wait for a later minute."
+    local message="${_SCRIPT_NAME}: no scheduler heartbeat (a 'fired (minute=NN)' line in ${log}) appeared within ${HEARTBEAT_TIMEOUT}s of starting the scheduler in container '${NAME}' while a scheduler of this kanban root ran inside the container; a heartbeat counts only then, since every scheduler of the root writes to that log. The container and its tmux session '${_SCHEDULER_SESSION}' are left running: read the log. A fault shows as an 'ERROR pseudocron' line (an unresolved kanban root or a missing pseudocron.cfg), as a 'pseudocron.already_running' error (another scheduler of this root, on the host or in another container, holds its lock: stop it, then run container-up.sh again) or a 'pseudocron.lock_unavailable' error (the scheduler's start was refused), or as '0 jobs loaded' (nothing is scheduled to fire); '0 vars loaded from' is not one, since the installed pseudocron.env sets nothing and the jobs run on the scheduler's own environment. Fix a fault and stop the container, or wait for a later minute."
     local remedy
     remedy="$(printf 'tail -n 20 %q' "${log}")"
     # BLOCK-WORTHY: verification unable to confirm the scheduler runs, so "up" is not claimed.
@@ -532,7 +575,9 @@ case "${_STATE}" in
             if [[ "${_SCHEDULER_PIDS}" == *,* ]]; then
                 echo "${_SCRIPT_NAME}: WARNING: more than one scheduler runs in '${NAME}' (pids ${_SCHEDULER_PIDS}); exactly one may run -- stop the extra ones" >&2
             fi
-            if [[ -n "${_STATE_IMAGE}" && "${_STATE_IMAGE}" != "${IMAGE}" ]]; then
+            # Podman prints a local image as localhost/NAME: one leading
+            # "localhost/" is dropped from each name before they are compared.
+            if [[ -n "${_STATE_IMAGE}" && "${_STATE_IMAGE#localhost/}" != "${IMAGE#localhost/}" ]]; then
                 echo "${_SCRIPT_NAME}: note: it runs ${_STATE_IMAGE}, not ${IMAGE}; stop and remove it first to switch images"
             fi
             _note_build_not_run

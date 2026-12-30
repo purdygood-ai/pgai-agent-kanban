@@ -3,8 +3,9 @@
 # Single dispatcher for all operator reset operations.
 #
 # DESIGN PHILOSOPHY: operator power tool — assumes intent, refuses only
-# filesystem races (WORKING state, ambiguous key), warns-and-proceeds on
-# everything else. No confirmation prompts.
+# filesystem races (WORKING state, a stale worktree without --force,
+# ambiguous key), warns-and-proceeds on everything else. No confirmation
+# prompts.
 #
 # Usage:
 #   reset.sh --project <name> --key <CODER-YYYYMMDD-NNN[-slug]>  (agent task, role in key prefix)
@@ -24,22 +25,34 @@
 #   --key <key>        Full item key (task ID, BUG-NNNN, PRIORITY-NNNN, or version)
 #
 # Optional flags (agent-task resets only):
-#   --keep-artifacts   Preserve artifacts/ contents (default: clear them)
+#   --keep-artifacts   Preserve artifacts/ contents (default: clear them,
+#                      except a saved patch of uncommitted work in
+#                      artifacts/block-evidence/ and the journal of a plan
+#                      run that never finished (.materializing.<hash>
+#                      without its .materialized.<hash>), which are kept)
 #   --force            Clear stale worktree (registration and/or on-disk path)
 #                      before resetting; required when a prior run left a stale
-#                      worktree that would block the reset.  Without --force,
-#                      a stale worktree causes a warning and non-zero exit.
+#                      worktree that would block the reset.  Its uncommitted
+#                      changes are saved to artifacts/block-evidence/dirty.patch
+#                      first (not with --discard-branch); a file that cannot be
+#                      saved stops the reset before anything is removed.
+#                      Without --force, a stale worktree causes a warning and
+#                      non-zero exit.
 #   --discard-branch   Delete the task's feature branch even when it holds
 #                      unmerged commits ("discarding N commits at <hash>").
 #                      Without it such a branch is kept, its tip and commit
-#                      count are printed, and the task resumes from it.
+#                      count are printed, and the task resumes from it.  It
+#                      also deletes a saved patch of uncommitted work.
 #
 # Optional flags (all modes):
 #   --help, -h         Show this help and exit 0
 #
 # Agent-task actions on accepted reset (delegated to Python reset_item):
 #   1. Regenerate status.md from template (State=BACKLOG, clean slate)
-#   2. Clear artifacts/ and task's logs/ (skip artifacts with --keep-artifacts)
+#   2. Clear artifacts/ and task's logs/ (skip artifacts with --keep-artifacts;
+#      a saved patch in artifacts/block-evidence/ is kept and named, unless
+#      --discard-branch; the journal of a plan run that never finished is
+#      kept, so the next plan of its version replaces the tickets it left)
 #   3. Flip queue marker to [ ] in the <agent>_backlog.md queue file
 #   4. Delete feature/<AGENT>-<task-id> branch from the project dev tree (local only)
 #      when every commit on it is on another branch.  A branch holding
@@ -76,7 +89,8 @@
 #
 # Exit codes:
 #   0  reset completed
-#   1  usage error or missing argument
+#   1  usage error or missing argument; or --force could not save the
+#      worktree's uncommitted changes, or left the worktree registered
 #   2  ambiguous key; WORKING state refusal (agent-task resets only); or stale
 #      worktree detected without --force (removal recipe printed to stderr;
 #      agent-task resets only)
@@ -109,10 +123,12 @@ source "${_SCRIPT_DIR}/lib/script_common.sh"
 OPERATOR_VALID_FLAGS=(project key keep-artifacts force discard-branch help)
 
 # --keep-artifacts and --discard-branch are outside the canonical vocabulary,
-# so their help lines are given here.
+# so their help lines are given here; --project overrides the built-in line
+# because reset takes no $PGAI_PROJECT_NAME fallback.
 declare -A OPERATOR_FLAG_HELP=(
-    [keep-artifacts]="  --keep-artifacts   Preserve the task's artifacts/ contents (default: clear them; agent-task resets only)"
-    [discard-branch]="  --discard-branch   Delete the task's feature branch even when it holds unmerged commits (default: keep it and resume from it; agent-task resets only)"
+    [project]="  --project NAME     Project the item lives in (required; \$PGAI_PROJECT_NAME is not read)"
+    [keep-artifacts]="  --keep-artifacts   Preserve the task's artifacts/ contents (default: clear them, keeping a saved patch of uncommitted work and the journal of a plan run that never finished; agent-task resets only)"
+    [discard-branch]="  --discard-branch   Delete the task's feature branch even when it holds unmerged commits, and a saved patch of uncommitted work (default: keep both and resume; agent-task resets only)"
 )
 
 # ---------------------------------------------------------------------------
@@ -124,9 +140,12 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "Reset agent tasks or intake items to re-pickable state (operator power tool)." \
     OPERATOR_VALID_FLAGS \
     "  (--force is the stale-worktree cleanup flag: clears any residual" \
-    "   worktree registration and on-disk path before resetting the task;" \
-    "   without --force a detected stale worktree causes a warning and" \
-    "   non-zero exit.  Agent-task resets only.)" \
+    "   worktree registration and on-disk path before resetting the task," \
+    "   first saving the worktree's uncommitted changes to the task's" \
+    "   artifacts/block-evidence/dirty.patch (not with --discard-branch);" \
+    "   a file it cannot save stops it with exit 1 before anything is" \
+    "   removed.  Without --force a detected stale worktree causes a" \
+    "   warning and non-zero exit.  Agent-task resets only.)" \
     "  (A feature branch holding commits no other branch has is kept by" \
     "   default: the reset prints its tip and commit count, keeps the" \
     "   task's logs/progress.log, and the next dispatch resumes from the" \
@@ -150,7 +169,8 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "" \
     "Exit codes:" \
     "  0  reset completed" \
-    "  1  usage error or missing argument" \
+    "  1  usage error or missing argument; or --force could not save the" \
+    "     uncommitted work, or left the worktree registered" \
     "  2  ambiguous key; WORKING state refusal (agent-task resets only); or" \
     "     stale worktree detected without --force (recipe printed to stderr)" \
     "  3  key not found" \

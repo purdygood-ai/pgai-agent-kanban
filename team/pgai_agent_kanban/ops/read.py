@@ -53,7 +53,7 @@ import time
 from typing import Any, NamedTuple
 
 from pgai_agent_kanban.lib import ini
-from pgai_agent_kanban.lib.error_contract import format_error_contract
+from pgai_agent_kanban.lib.error_contract import format_error_contract, record_refusal_text
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.ops.errors import (
     Ambiguous,
@@ -341,6 +341,8 @@ class TaskDocument(NamedTuple):
         ambiguity:  The resolver's ambiguity message, or ``""``.
         archived:   True when the key matched nothing live and the item was
                     read from the project's archive.
+        not_utf8:   True when the document is not valid UTF-8; ``text`` and
+                    ``fields`` then show each undecodable byte as U+FFFD.
     """
 
     key: str
@@ -352,6 +354,7 @@ class TaskDocument(NamedTuple):
     candidates: tuple[pathlib.Path, ...]
     ambiguity: str
     archived: bool = False
+    not_utf8: bool = False
 
     def ambiguity_notice(self) -> str:
         """The stderr lines a CLI prints when the key was ambiguous, or ``""``.
@@ -376,6 +379,18 @@ class TaskDocument(NamedTuple):
             return ""
         item = self.path.parent if self.item_type == "task" else self.path
         return f"archived: {self.key} is not in the live project; read from the archive: {item}\n"
+
+    def encoding_notice(self) -> str:
+        """The stderr line marking a document that is not valid UTF-8, or ``""``.
+
+        ``show.sh: <path> is not valid UTF-8; undecodable bytes are shown as
+        U+FFFD`` -- printed by show.sh and carried in GET /show's ``stderr``
+        beside the document, which is emitted with U+FFFD in place of each
+        undecodable byte.
+        """
+        if not self.not_utf8:
+            return ""
+        return f"show.sh: {self.path} is not valid UTF-8; undecodable bytes are shown as U+FFFD\n"
 
 
 def _ambiguity_notice(
@@ -418,6 +433,10 @@ def get_task_status(
     read from the archive and the result's ``archived`` is True
     (:meth:`TaskDocument.archived_notice` is the line callers print). A
     live item always wins over an archived one.
+
+    A document that is not valid UTF-8 is still read: each undecodable byte
+    becomes U+FFFD in ``text`` and ``fields``, and the result's ``not_utf8``
+    is True (:meth:`TaskDocument.encoding_notice` is the line callers print).
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
@@ -462,10 +481,16 @@ def get_task_status(
     from pm_status import get_status_fields  # type: ignore[import-not-found]
 
     try:
-        text = document.read_bytes().decode("utf-8", errors="replace")
+        raw = document.read_bytes()
         fields = get_status_fields(document)
     except OSError as exc:
         raise IoError(f"Cannot read {document} for key {key!r}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+        not_utf8 = False
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+        not_utf8 = True
 
     return TaskDocument(
         key=key,
@@ -477,6 +502,7 @@ def get_task_status(
         candidates=candidates,
         ambiguity=ambiguity,
         archived=resolved.archived,
+        not_utf8=not_utf8,
     )
 
 
@@ -994,9 +1020,9 @@ def get_status(ctx: OpsContext, project: str) -> Any:
     unambiguous prefix); a name no entry matches is refused, so a typing
     mistake never reads as an idle project. A registered project with no
     directory reads as empty: zero counts, no RC, ``v0.0.0`` released, the
-    posture from kanban.cfg alone. Nothing is written, except the one
-    operator inbox entry the posture resolver leaves for a project whose
-    ship_posture is absent or unrecognized.
+    posture from kanban.cfg alone. Nothing is written: the operator inbox
+    question about a ship_posture that is absent or unrecognized is filed by
+    the OVERWATCH sweep and the release, never by a status read.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
@@ -1046,7 +1072,7 @@ def get_status(ctx: OpsContext, project: str) -> Any:
     halt_flag, _halt_text = halt_flag_and_text(ctx.project_root(project), ctx.kanban_root)
     tasks_dir = ctx.tasks_dir(project)
     posture_notice = io.StringIO()
-    ship_posture = resolve_ship_posture(project, str(ctx.kanban_root), stream=posture_notice)
+    ship_posture = resolve_ship_posture(project, str(ctx.kanban_root), stream=posture_notice, inbox=False)
     return StatusSnapshot(
         project=project,
         kanban_version=kanban_version(ctx.kanban_root),
@@ -1517,8 +1543,9 @@ def list_rejected(ctx: OpsContext, project: str | None = None) -> list[Any]:
     directory they came from -- ``priority``, ``bugs``, ``requirements``,
     then ``rejected`` for files of unknown origin -- each in name order,
     with their quarantine time and reason
-    (``dashboard.rejected_listing.rejection_reason``). An origin with no
-    such file contributes no section.
+    (``dashboard.rejected_listing.rejection_reason``, given the reason the
+    file's ``.reason`` sidecar records). An origin with no such file
+    contributes no section.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
@@ -1531,7 +1558,13 @@ def list_rejected(ctx: OpsContext, project: str | None = None) -> list[Any]:
         CliRefusal: the kanban root has no ``projects/`` directory, or
             *project* names no directory under it (exit 1).
     """
-    from pgai_agent_kanban.dashboard._rejected import INTAKE_DIRS, UNKNOWN_ORIGIN, quarantined_files
+    from pgai_agent_kanban.dashboard._rejected import (
+        INTAKE_DIRS,
+        UNKNOWN_ORIGIN,
+        quarantined_files,
+        read_reason_sidecar,
+        sidecar_path_for,
+    )
     from pgai_agent_kanban.dashboard.rejected_listing import (
         RejectedFile,
         RejectedSection,
@@ -1571,7 +1604,11 @@ def list_rejected(ctx: OpsContext, project: str | None = None) -> list[Any]:
                         project=name,
                         directory=directory,
                         files=tuple(
-                            RejectedFile(path.name, _quarantine_timestamp(path), rejection_reason(path.name))
+                            RejectedFile(
+                                path.name,
+                                _quarantine_timestamp(path),
+                                rejection_reason(path.name, read_reason_sidecar(sidecar_path_for(path))["reason"]),
+                            )
                             for path in paths
                         ),
                     )
@@ -1579,19 +1616,26 @@ def list_rejected(ctx: OpsContext, project: str | None = None) -> list[Any]:
     return sections
 
 
-def render_rejected(ctx: OpsContext, project: str | None = None, *, environ: Any = None) -> ReadOutput:
+def render_rejected(
+    ctx: OpsContext, project: str | None = None, *, environ: Any = None, use_color: bool | None = None
+) -> ReadOutput:
     """Return what ``list-rejected.sh [--project P]`` prints, over :func:`list_rejected`.
 
-    Colour follows ``dashboard.rejected_listing.listing_color_enabled`` on
-    *environ* (default: this process's environment).
+    *use_color* is the caller's decision, since only the caller knows where
+    the text goes: the CLI passes whether its stdout is a terminal the
+    colour rule allows, ``GET /rejected`` passes ``False``. Left ``None``,
+    colour follows ``dashboard.rejected_listing.listing_color_enabled`` on
+    *environ* (default: this process's environment) alone. The nothing-found
+    line names *project* when one was asked for.
     """
     from pgai_agent_kanban.dashboard.rejected_listing import listing_color_enabled, render_rejected_listing
 
     env = os.environ if environ is None else environ
+    colour = listing_color_enabled(env) if use_color is None else use_color
 
     def _render() -> tuple[str, str, int]:
         sections = list_rejected(ctx, project)
-        return render_rejected_listing(sections, use_color=listing_color_enabled(env)), "", 0
+        return render_rejected_listing(sections, use_color=colour, project=project or None), "", 0
 
     return _script_output(_render)
 
@@ -1623,6 +1667,13 @@ _CLI_USAGE = (
     "         list_rejected KANBAN_ROOT [PROJECT]"
 )
 
+def _render_rejected_for_stdout(ctx: OpsContext, project: str) -> ReadOutput:
+    """``list_rejected`` as the CLI prints it: coloured only when stdout is a terminal the colour rule allows."""
+    from pgai_agent_kanban.dashboard.rejected_listing import listing_color_enabled
+
+    return render_rejected(ctx, project, use_color=listing_color_enabled(os.environ, sys.stdout))
+
+
 #: Script-shaped verbs: name -> (accepted argument counts, ReadOutput producer).
 _SCRIPT_VERBS: dict[str, tuple[tuple[int, ...], Any]] = {
     "get_status": ((3,), lambda ctx, a: render_status(ctx, a[1], no_color=a[2] == "1")),
@@ -1630,7 +1681,7 @@ _SCRIPT_VERBS: dict[str, tuple[tuple[int, ...], Any]] = {
     "get_deep_verify_status": ((2,), lambda ctx, a: render_deep_verify_status(ctx, a[1])),
     "get_test_report": ((3,), lambda ctx, a: render_test_report(ctx, a[1], a[2])),
     "get_task_readme": ((3,), lambda ctx, a: render_task_readme(ctx, a[1], a[2])),
-    "list_rejected": ((1, 2), lambda ctx, a: render_rejected(ctx, a[1] if len(a) == 2 else "")),
+    "list_rejected": ((1, 2), lambda ctx, a: _render_rejected_for_stdout(ctx, a[1] if len(a) == 2 else "")),
 }
 
 
@@ -1692,7 +1743,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     ``list_rejected KANBAN_ROOT [PROJECT]``
         Prints the quarantine inventory :func:`render_rejected` renders --
         the output of ``list-rejected.sh``; an empty or absent PROJECT
-        lists every project.
+        lists every project. Coloured only when stdout is a terminal.
 
     The six script-shaped verbs print their stderr, then their stdout,
     and exit with the code their script has always exited with.
@@ -1700,6 +1751,11 @@ def _cli_main(argv: list[str] | None = None) -> int:
     Exit codes: 0 success; 1 usage error or a generic OpsError; otherwise
     ``ops.errors.cli_exit_code`` for the error raised (NotFound 3,
     IoError 4). The error message goes to stderr.
+
+    A refusal -- a script-shaped verb's non-zero exit, or an OpsError --
+    whose text carries a dual-channel block is also recorded in the refusal
+    ledger of ``PGAI_PROJECT_NAME``'s project under KANBAN_ROOT; the printed
+    text and the exit code are not altered.
     """
     args = sys.argv[1:] if argv is None else argv
     verb, rest = (args[0], args[1:]) if args else ("", [])
@@ -1716,6 +1772,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             document = get_task_status(ctx, rest[1], rest[2], rest[3] if len(rest) == 4 else "status")
             sys.stderr.write(document.ambiguity_notice())
             sys.stderr.write(document.archived_notice())
+            sys.stderr.write(document.encoding_notice())
             _write_stdout(document.text)
 
         elif verb == "get_queues":
@@ -1737,6 +1794,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 print(f"read {verb}: wrong number of arguments\n{_CLI_USAGE}", file=sys.stderr)
                 return 1
             output = produce(OpsContext(kanban_root=pathlib.Path(rest[0])), rest)
+            if output.exit_code != 0:
+                record_refusal_text(output.stderr, kanban_root=rest[0])
             sys.stderr.write(output.stderr)
             sys.stderr.flush()
             _write_stdout(output.stdout)
@@ -1747,6 +1806,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             return 1
 
     except OpsError as exc:
+        record_refusal_text(str(exc), kanban_root=rest[0] if rest and rest[0] else None)
         print(exc, file=sys.stderr)
         return cli_exit_code(exc)
 

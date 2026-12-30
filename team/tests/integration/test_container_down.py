@@ -361,6 +361,41 @@ def test_running_overwatch_sweep_keeps_the_container_busy_until_it_exits(sandbox
     _assert_stopped_then_removed(sandbox)
 
 
+def _block_triage_sweep(sb: _Sandbox, polls: int | None) -> None:
+    """A running container whose one busy process is the sweep a wake starts
+    after blocking a task: ``bash <root>/scripts/wake/../overwatch-sweep.sh``,
+    the path wake_project.sh builds from its own folder."""
+    sweep = wake_driver_process(
+        _SWEEP_PID,
+        sb.root,
+        script="wake/../overwatch-sweep.sh",
+        args="--only block-triage --lock-wait 60",
+        exits_after_polls=polls,
+    )
+    sb.scenario(containers={_NAME: container(processes=[scheduler_process(_SCHEDULER_PID, sb.root), sweep])})
+
+
+def test_sweep_started_through_the_wake_folder_keeps_the_container_busy_until_it_exits(sandbox):
+    _block_triage_sweep(sandbox, polls=3)
+    result = sandbox.down("--progress-interval", "1")
+
+    assert result.returncode == 0, _diagnostic(result)
+    commands = sandbox.commands()
+    assert commands[: commands.index("stop")].count("exec ps") >= 4, commands
+    assert f"waiting for {_SWEEP_PROGRESS}" in result.stdout, _diagnostic(result)
+    _assert_stopped_then_removed(sandbox)
+
+
+def test_now_names_a_sweep_started_through_the_wake_folder(sandbox):
+    _block_triage_sweep(sandbox, polls=None)
+    result = sandbox.down("--now")
+
+    assert result.returncode == 0, _diagnostic(result)
+    stopping = "--now: stopping with 1 OVERWATCH sweep(s) still running: overwatch-sweep.sh pid 90"
+    assert stopping in result.stdout, _diagnostic(result)
+    _assert_stopped_then_removed(sandbox)
+
+
 def test_no_session_and_no_wake_driver_reads_idle_at_once(sandbox):
     sandbox.running(with_agent=False)
     result = sandbox.down("--progress-interval", "1")
@@ -497,6 +532,65 @@ def test_stopped_container_is_removed_without_a_stop(sandbox):
     assert sandbox.calls_named("stop") == []
     assert sandbox.calls_named("rm") == [["rm", _NAME]]
     assert not sandbox.container_exists()
+
+
+def _container_of_root(sb: _Sandbox, root: pathlib.Path | str, *, status: str = "running") -> None:
+    """A container started for *root* (its PGAI_AGENT_KANBAN_ROOT_PATH), running a
+    wake of that root and its own scheduler."""
+    processes = [scheduler_process(_SCHEDULER_PID, root), wake_driver_process(_DRIVER_PID, root)]
+    sb.scenario(
+        containers={_NAME: container(status=status, processes=processes, env=[f"PGAI_AGENT_KANBAN_ROOT_PATH={root}"])}
+    )
+
+
+@pytest.mark.parametrize("args", [(), ("--now",)], ids=["soft", "now"])
+@pytest.mark.parametrize("status", ["running", "exited"])
+def test_container_of_another_install_is_neither_stopped_nor_removed(sandbox, args, status):
+    other = sandbox.tmp / "other install"
+    other.mkdir()
+    _container_of_root(sandbox, other, status=status)
+
+    result = sandbox.down(*args)
+
+    assert result.returncode == 1, _diagnostic(result)
+    fields = _contract(result.stderr)
+    assert fields.get("error") == "container_down.container_of_another_root", _diagnostic(result)
+    assert str(other) in fields["message"] and "container_name" in fields["message"], fields
+    assert "--name" in fields["message"], fields
+    assert not {"stop", "rm", "exec kill", "exec tmux", "exec pkill"} & set(sandbox.commands()), sandbox.commands()
+    assert sandbox.container_exists()
+
+    # The remedy runs as printed: a name of this install's own, which no container has yet.
+    rerun = subprocess.run(
+        ["bash", "-c", fields["remedy"]], capture_output=True, text=True, env=sandbox.env(), timeout=60
+    )
+    assert rerun.returncode == 0, _diagnostic(rerun)
+    assert "does not exist; nothing to stop" in rerun.stdout, _diagnostic(rerun)
+    assert sandbox.container_exists()
+
+
+def test_container_of_this_root_named_through_a_symlink_waits_then_stops_as_before(sandbox):
+    link = sandbox.tmp / "root-link"
+    link.symlink_to(sandbox.root)
+    processes = [
+        scheduler_process(_SCHEDULER_PID, sandbox.root),
+        wake_driver_process(_DRIVER_PID, sandbox.root, exits_after_polls=5),
+    ]
+    sandbox.scenario(containers={_NAME: container(processes=processes, env=[f"PGAI_AGENT_KANBAN_ROOT_PATH={link}"])})
+
+    result = sandbox.down("--progress-interval", "1")
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert _DRIVER_PROGRESS in result.stdout, _diagnostic(result)
+    _assert_stopped_then_removed(sandbox)
+
+
+def test_container_naming_a_root_that_is_not_on_the_host_is_stopped_as_before(sandbox):
+    _container_of_root(sandbox, sandbox.tmp / "gone")
+    result = sandbox.down("--now")
+
+    assert result.returncode == 0, _diagnostic(result)
+    _assert_stopped_then_removed(sandbox)
 
 
 def test_kanban_cfg_names_the_container_and_name_flag_overrides_it(sandbox):

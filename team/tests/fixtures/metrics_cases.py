@@ -54,7 +54,11 @@ case names a path and query parameters. :func:`run_cli_case` and
 :func:`run_rest_case` return one normalised outcome each -- exit code,
 stdout and stderr for a CLI run; HTTP status and body for a request. The
 tree root, the script path, the build day and the costs pane's "updated"
-stamp are replaced by placeholders so the outcome is stable.
+stamp are replaced by placeholders so the outcome is stable. A CLI case runs
+with the tree's build day as its UTC calendar day: a ``date`` shim ahead of
+the toolchain on the case's PATH answers ``date -u +%Y-%m-%d`` with that day
+(every other ``date`` call reaches the real one), so the costs pane reads the
+day the tree was built for whatever the wall-clock date when the case runs.
 
 ``tests/fixtures/golden/metrics_costs_cli.json`` holds the outcomes as the
 scripts and routes produced them before the metrics and cost logic moved
@@ -70,6 +74,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -960,10 +965,17 @@ def normalise(text: str, root: pathlib.Path, today: datetime.date, script: pathl
     return text.replace(today.isoformat(), "<TODAY>")
 
 
-def cli_env(root: pathlib.Path, home: pathlib.Path, scratch: pathlib.Path, extra: dict[str, str]) -> dict[str, str]:
-    """The explicit environment every CLI case runs under."""
+def cli_env(
+    root: pathlib.Path,
+    home: pathlib.Path,
+    scratch: pathlib.Path,
+    extra: dict[str, str],
+    path_dirs: tuple[pathlib.Path, ...] = (),
+) -> dict[str, str]:
+    """The explicit environment every CLI case runs under; *path_dirs* go ahead of the toolchain on PATH."""
     env = build_scrubbed_env(
         home_dir=home,
+        extra_path_dirs=path_dirs,
         extra_env={
             "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
             "PGAI_AGENT_KANBAN_TEMP_DIR": str(scratch),
@@ -973,8 +985,44 @@ def cli_env(root: pathlib.Path, home: pathlib.Path, scratch: pathlib.Path, extra
     return env
 
 
+_PINNED_DATE_SHIM = r"""#!/bin/bash
+# date, with the UTC calendar day pinned to {day}: "date -u +%Y-%m-%d" (or
+# +%F) prints it; any other call runs the real date unchanged.
+utc=no day_format=no
+for arg in "$@"; do
+    case "$arg" in
+        -u | --utc | --universal) utc=yes ;;
+        +%Y-%m-%d | +%F) day_format=yes ;;
+        *) exec {real_date} "$@" ;;
+    esac
+done
+if [[ "$utc" == yes && "$day_format" == yes ]]; then
+    echo {day}
+    exit 0
+fi
+exec {real_date} "$@"
+"""
+
+
+def pinned_day_dir(work: pathlib.Path, day: datetime.date) -> pathlib.Path:
+    """A folder under *work* holding a ``date`` whose UTC calendar day is *day*.
+
+    Put it first on a CLI case's PATH: the costs pane takes "today" from
+    ``date -u +%Y-%m-%d`` and has no option to name a day.
+    """
+    real_date = shutil.which("date", path=os.pathsep.join(("/usr/local/bin", "/usr/bin", "/bin")))
+    if real_date is None:
+        raise FileNotFoundError("no date binary on /usr/local/bin, /usr/bin or /bin for the pinned-day shim")
+    folder = work / f"pinned-day-{day.isoformat()}"
+    folder.mkdir(parents=True, exist_ok=True)
+    shim = folder / "date"
+    shim.write_text(_PINNED_DATE_SHIM.format(day=day.isoformat(), real_date=shlex.quote(real_date)), encoding="utf-8")
+    shim.chmod(0o755)
+    return folder
+
+
 def run_cli_case(case: tuple, root: pathlib.Path, work: pathlib.Path, today: datetime.date) -> dict[str, Any]:
-    """Run one CLI case against *root*; return its normalised outcome."""
+    """Run one CLI case against *root* with *today* as its UTC day; return its normalised outcome."""
     label, script_key, argv, extra = case
     script = SCRIPTS[script_key]
     home = work / "home"
@@ -985,7 +1033,7 @@ def run_cli_case(case: tuple, root: pathlib.Path, work: pathlib.Path, today: dat
     completed = subprocess.run(
         ["bash", str(script), *args],
         cwd=str(scratch),
-        env=cli_env(root, home, scratch, extra),
+        env=cli_env(root, home, scratch, extra, path_dirs=(pinned_day_dir(work, today),)),
         capture_output=True,
         text=True,
         timeout=120,

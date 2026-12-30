@@ -148,9 +148,9 @@ act on with your rights. Read it before you drop it in.
 - **tmux ≥ 3.1** — the dashboard's layout uses `split-window -l N%`
   sizing, and the dashboard launcher refuses to start below 3.1, naming
   the version it found.
-- **Python 3.12 or newer** — `install.sh` warns on an older interpreter,
-  and the wake, the OVERWATCH sweep, the cleanup scripts and every
-  operator command refuse to run on one. Also `git`, `bash`, and `curl`.
+- **Python 3.12 or newer** — `install.sh` refuses an older interpreter
+  before it writes anything, and the wake, the OVERWATCH sweep, the
+  cleanup scripts and every operator command refuse to run on one. Also `git`, `bash`, and `curl`.
 - **cron** — the pipeline is driven by cron ticks. Container hosts
   without cron can substitute the bundled scheduler, installed with
   `install-pseudocron.sh`; see [docs/pseudocron.md](docs/pseudocron.md).
@@ -207,8 +207,10 @@ The kanban checks out branches there: before a dispatch the wake moves it off
 the task's branch and back after, files that appear in it during a task are
 moved to `<temp root>/pollution/`, and CM's release steps check out branches
 in it. A tree with uncommitted changes or on a branch the kanban did not create
-is left alone by the wake, but the release steps still use it. Do your own
-work in a separate clone.
+is left alone by the wake, but the release steps still use it: a release sets
+uncommitted changes to tracked files aside in a git stash and puts them back
+when it exits, keeping the stash and leaving an operator inbox entry when they
+no longer apply. Do your own work in a separate clone.
 
 **What to expect after intake.** Nothing visible happens until the next
 wake tick. A default install wakes each pipeline agent every five
@@ -228,9 +230,9 @@ figures below come from this project's own release history.
      generate_measured_pace_docs.py' (from the repo root) and
      commit the result instead. -->
 
-**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 451 RC(s), 3905 task(s), window = every rollup available at render time (v1.27.1 .. v4.0.1). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
+**Per-task wall time (measured):** 5.4–272.3 min, median 18.0 min. Sample: 486 RC(s), 4368 task(s), window = every rollup available at render time (v1.27.1 .. v4.3.11). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
 
-**Composed RC cost (estimate, not measured):** ~162 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
+**Composed RC cost (estimate, not measured):** ~172 min = 1.0×pm bookend + 4.5×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
 
 <!-- MEASURED-PACE-GENERATED:END -->
 
@@ -408,7 +410,7 @@ project — there is no special flag, no special mode:
 
   ```
   projects/<name>/hooks/
-  ├── cm-release-pre-squash.sh   # before the squash to develop
+  ├── cm-release-pre-squash.sh   # before the squash to main
   ├── cm-release-pre-tag.sh      # before the tag
   └── cm-release-post-tag.sh     # after the tag (best-effort)
   ```
@@ -434,8 +436,8 @@ project — there is no special flag, no special mode:
   this release — SSH is the authentication.
 - **Not multi-tenant.** One operator per install. Any auth story is
   future work, not a shipping feature.
-- **Not no-code.** You write requirements documents and YAML pipelines,
-  and tune role files.
+- **Not no-code.** You write requirements documents, YAML pipelines
+  and each project's own README (`projects/<name>/README.md`).
 - **Not infinitely parallel.** Single-threaded per repository, on
   purpose. One RC at a time is the reliability mechanism.
 - **Not TLS-terminated.** Traffic on the loopback socket doesn't leave

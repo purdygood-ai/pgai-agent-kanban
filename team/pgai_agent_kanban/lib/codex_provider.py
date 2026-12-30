@@ -11,28 +11,41 @@ Usage:
     python3 -m pgai_agent_kanban.lib.codex_provider capture-stdin [--prefix TEXT]
     python3 -m pgai_agent_kanban.lib.codex_provider preflight-error MODEL CLI_EXIT [JSONL_FILE]
     python3 -m pgai_agent_kanban.lib.codex_provider config-model CONFIG_FILE
+    python3 -m pgai_agent_kanban.lib.codex_provider key-provider [CONFIG_FILE]
     python3 -m pgai_agent_kanban.lib.codex_provider parse-jsonl JSONL_FILE RESULT_TEXT_FILE
     python3 -m pgai_agent_kanban.lib.codex_provider stamp-model USAGE_JSON MODEL
     python3 -m pgai_agent_kanban.lib.codex_provider record-session SESSIONS_FILE STARTED [JSONL_FILE]
 
 Verbs:
   capture-stdin    Copy stdin, byte for byte, into a new file in the kanban
-                   temp root (``resolve_temp_root()``, created when missing)
-                   named ``<prefix>XXXXXXXX`` (default prefix
+                   temp root (``resolve_temp_root()``, created mode 0700
+                   when missing) named ``<prefix>XXXXXXXX`` (default prefix
                    ``pf_jsonl_``), and print its path. The file is kept.
-                   Exit 0; exit 1 when the file cannot be created.
-  preflight-error  Scan a preflight's whole JSONL output for a rejection.
-                   Print the message and exit 0 when an ``error`` or
-                   ``turn.failed`` event comes before any ``turn.completed``
-                   event, or when the CLI exited non-zero with neither a
+                   Exit 0; exit 1 when the file cannot be created or the
+                   temp root is another user's folder.
+  preflight-error  Scan a preflight's whole JSONL output for a failure.
+                   Print the message and exit 0 when the stream holds an
+                   ``error`` or ``turn.failed`` event and no
+                   ``turn.completed`` event (the first such event's
+                   message), or when the CLI exited non-zero with neither a
                    failure event nor a completed turn (no output, plain
                    text only, or progress events only); print nothing and
-                   exit 1 when the model was accepted. An empty, blank-only
+                   exit 1 when the model was accepted -- a completed turn
+                   passes whatever error events came before it. An empty, blank-only
                    or unreadable JSONL_FILE reads as no output. Output that
                    is not UTF-8 exits 1 with one stderr line.
   config-model     Print the ``model = ...`` value of a codex TOML config,
                    or ``unknown`` when the file is missing, unreadable or
                    has no such key. Exit 0.
+  key-provider     Say whether a codex TOML config selects a key-based
+                   model provider (:func:`key_provider_variable`). Print
+                   the name of the variable its ``env_key`` names and exit
+                   0 when it does; print nothing and exit 1 when it does
+                   not. A file that is not valid TOML exits 1 with one
+                   ``WARNING:`` line naming the file on stderr. CONFIG_FILE
+                   defaults to the file the Codex CLI reads in this
+                   environment (:func:`codex_config_path`). The value of
+                   the variable is never read.
   parse-jsonl      Write the agent's text from a ``codex exec --json``
                    stream to RESULT_TEXT_FILE and print the flat usage
                    record as one line of JSON (see
@@ -67,6 +80,9 @@ Public API:
     copy_stream_to_temp_file(stream, prefix=DEFAULT_CAPTURE_PREFIX) -> str
     preflight_error_message(model, cli_exit, jsonl_path) -> str | None
     read_config_model(config_path) -> str
+    codex_config_path(env=None) -> pathlib.Path
+    key_provider_variable(config_path) -> str
+    ConfigFileError
     main(argv=None) -> int
 """
 
@@ -79,6 +95,8 @@ import pathlib
 import re
 import sys
 import tempfile
+import tomllib
+from collections.abc import Mapping
 from typing import BinaryIO, Union
 
 # Run by file path, this module has no parent package and only its own
@@ -91,12 +109,16 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.lib import dispatch_prompt, provider_usage  # noqa: E402
+from pgai_agent_kanban.lib.provider_home import provider_home_dir  # noqa: E402
 from pgai_agent_kanban.lib.subcommand_cli import subcommand_main  # noqa: E402
-from pgai_agent_kanban.lib.temp_root import resolve_temp_root  # noqa: E402
+from pgai_agent_kanban.lib.temp_root import ensure_temp_root  # noqa: E402
 
 __all__ = [
     "DEFAULT_CAPTURE_PREFIX",
+    "ConfigFileError",
+    "codex_config_path",
     "copy_stream_to_temp_file",
+    "key_provider_variable",
     "main",
     "preflight_error_message",
     "read_config_model",
@@ -109,6 +131,14 @@ DEFAULT_CAPTURE_PREFIX = "pf_jsonl_"
 # the value stops at a quote, a ``#`` comment or the end of the line.
 _MODEL_LINE_RE = re.compile(r'^\s*model\s*=\s*["\']?([^"\'#\n\r]+)["\']?', re.M)
 
+#: The name of the Codex CLI's configuration file in its home directory.
+CONFIG_FILE_NAME = "config.toml"
+
+# An env_key the status may name: a shell variable name, so it can be
+# exported from secrets or claude-env. Anything else (a pasted key, say) is
+# never printed and reads as no env_key.
+_VARIABLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 #: How much of a plain-text preflight error the failure message quotes.
 _PLAIN_TEXT_LIMIT = 200
 
@@ -119,8 +149,8 @@ def copy_stream_to_temp_file(stream: BinaryIO, prefix: str = DEFAULT_CAPTURE_PRE
     """Copy everything readable from binary *stream* into a new temp file.
 
     The file is created in the kanban temp root
-    (:func:`pgai_agent_kanban.lib.temp_root.resolve_temp_root`, created when
-    missing) with a name starting *prefix*, and is not deleted: the caller
+    (:func:`pgai_agent_kanban.lib.temp_root.ensure_temp_root`: created mode
+    0700 when missing, made private when open to others) with a name starting *prefix*, and is not deleted: the caller
     owns it. ``TMPDIR`` plays no part, so a capture outside a wake lands in
     the same root as one inside it.
 
@@ -128,11 +158,11 @@ def copy_stream_to_temp_file(stream: BinaryIO, prefix: str = DEFAULT_CAPTURE_PRE
         The new file's path.
 
     Raises:
-        OSError: The file cannot be created or written.
+        OSError: The file cannot be created or written, or the temp root is
+            refused (``TempRootRefusedError``: another user's folder).
     """
     data = stream.read()
-    root = pathlib.Path(resolve_temp_root())
-    root.mkdir(parents=True, exist_ok=True)
+    root = pathlib.Path(ensure_temp_root())
     with tempfile.NamedTemporaryFile(delete=False, prefix=prefix, dir=root) as handle:
         handle.write(data)
         return handle.name
@@ -142,16 +172,19 @@ def preflight_error_message(model: str, cli_exit: int, jsonl_path: PathLike | No
     """Return why a codex model preflight failed, or None when it passed.
 
     Reads the whole JSONL stream a ``codex exec --json`` preflight wrote to
-    *jsonl_path*, in order, until it reaches a verdict. Every stream opens
-    with ``thread.started`` and ``turn.started``, so no single position
-    decides:
+    *jsonl_path*, in order. Every stream opens with ``thread.started`` and
+    ``turn.started``, so no single position decides:
 
-    * an ``error`` or ``turn.failed`` event before any ``turn.completed``
-      -- the model was refused: ``model '<model>' rejected by codex:
-      <message>``, the message of the first such event (an ``error``
-      event's ``message``, a ``turn.failed`` event's ``error.message``, or
-      ``unknown error`` when it carries none);
-    * a ``turn.completed`` event first -- the model was accepted.
+    * a ``turn.completed`` event -- the model answered, so it was accepted,
+      whatever ``error`` events (a reconnect notice, say) came before it;
+    * otherwise an ``error`` or ``turn.failed`` event -- the check failed:
+      ``model '<model>' rejected by codex: <message>``, the message of the
+      first such event (an ``error`` event's ``message``, a ``turn.failed``
+      event's ``error.message``, or ``unknown error`` when it carries none),
+      with a zero *cli_exit* as with a non-zero one. The caller
+      (provider_codex.sh's provider_model_preflight) reads the message to
+      tell a refused model from a limit, a CLI that cannot run, a passing
+      provider error or one that names no model.
 
     With neither, a zero *cli_exit* is a pass. A non-zero one means the CLI
     itself is suspect:
@@ -185,6 +218,7 @@ def preflight_error_message(model: str, cli_exit: int, jsonl_path: PathLike | No
 
     plain_text: list[str] = []
     saw_event = False
+    failure: str | None = None
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -200,9 +234,11 @@ def preflight_error_message(model: str, cli_exit: int, jsonl_path: PathLike | No
         kind = event.get("type")
         if kind == "turn.completed":
             return None
-        if kind in _FAILURE_EVENTS:
-            return f"model '{model}' rejected by codex: {_event_message(event)}"
+        if kind in _FAILURE_EVENTS and failure is None:
+            failure = f"model '{model}' rejected by codex: {_event_message(event)}"
 
+    if failure is not None:
+        return failure
     if cli_exit == 0:
         return None
     if not plain_text:
@@ -264,6 +300,66 @@ def read_config_model(config_path: PathLike) -> str:
         return "unknown"
 
 
+class ConfigFileError(ValueError):
+    """A Codex configuration file that exists and cannot be read, or is not valid TOML.
+
+    The message starts with the file's path and gives the reason (the
+    parser's own message and position), never the file's text.
+    """
+
+
+def codex_config_path(env: Mapping[str, str] | None = None) -> pathlib.Path:
+    """Return the configuration file the Codex CLI reads in *env*.
+
+    ``$CODEX_HOME/config.toml`` when ``CODEX_HOME`` is set and non-empty,
+    else ``$HOME/.codex/config.toml`` -- the home
+    :func:`pgai_agent_kanban.lib.provider_home.provider_home_dir` resolves
+    for codex. *env* defaults to ``os.environ``.
+    """
+    return provider_home_dir("codex", CONFIG_FILE_NAME, env)
+
+
+def key_provider_variable(config_path: PathLike) -> str:
+    """Return the variable a key-based Codex model provider reads its key from, or "".
+
+    The one place the kanban decides whether a Codex setup is key-based.
+    It is when the file's top-level ``model_provider`` names a
+    ``[model_providers.<id>]`` table whose ``env_key`` is a non-empty
+    variable name; the result is that name. Every other setup returns "":
+    a missing file, no ``model_provider``, a ``model_provider`` with no
+    table or with no ``env_key``, an ``env_key`` that is not a variable
+    name, and a file that sets a top-level ``profile`` (a profile may pick
+    another provider, so nothing is assumed). Only the file is read; the
+    value of the variable never is.
+
+    Raises:
+        ConfigFileError: The file exists and is not valid UTF-8 TOML, or
+            cannot be read.
+    """
+    path = pathlib.Path(config_path)
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return ""
+    except OSError as exc:
+        raise ConfigFileError(f"{path} cannot be read ({exc.strerror or type(exc).__name__})") from None
+    except UnicodeDecodeError:
+        raise ConfigFileError(f"{path} is not valid TOML (not UTF-8 text)") from None
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigFileError(f"{path} is not valid TOML ({exc})") from None
+    if "profile" in data:
+        return ""
+    provider_id = data.get("model_provider")
+    tables = data.get("model_providers")
+    if not isinstance(provider_id, str) or not isinstance(tables, dict):
+        return ""
+    table = tables.get(provider_id.strip())
+    env_key = table.get("env_key") if isinstance(table, dict) else None
+    if not isinstance(env_key, str) or not _VARIABLE_NAME_RE.match(env_key.strip()):
+        return ""
+    return env_key.strip()
+
+
 # ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
@@ -292,6 +388,19 @@ def _cmd_preflight_error(args: argparse.Namespace) -> int:
 
 def _cmd_config_model(args: argparse.Namespace) -> int:
     print(read_config_model(args.config_file))
+    return 0
+
+
+def _cmd_key_provider(args: argparse.Namespace) -> int:
+    path = args.config_file or codex_config_path()
+    try:
+        variable = key_provider_variable(path)
+    except ConfigFileError as exc:
+        print(f"WARNING: the Codex configuration file {exc}; read as naming no key-based provider", file=sys.stderr)
+        return 1
+    if not variable:
+        return 1
+    print(variable)
     return 0
 
 
@@ -391,6 +500,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     config.add_argument("config_file", help="Path of the codex config.toml.")
     config.set_defaults(func=_cmd_config_model)
+
+    key = verbs.add_parser(
+        "key-provider",
+        help="Print the variable a key-based codex model provider reads its key from; exit 1 when there is none.",
+        description=(
+            "Print the env_key variable of the [model_providers.<id>] table the codex config's model_provider "
+            "names, and exit 0. Exit 1 printing nothing when the file is missing, sets no model_provider, names "
+            "no table or no env_key, or sets a top-level profile; exit 1 with one WARNING line on stderr when "
+            "the file is not valid TOML. The value of the variable is never read."
+        ),
+    )
+    key.add_argument(
+        "config_file",
+        nargs="?",
+        default="",
+        help="Path of the codex config.toml (default: $CODEX_HOME/config.toml, else ~/.codex/config.toml).",
+    )
+    key.set_defaults(func=_cmd_key_provider)
 
     parse = verbs.add_parser(
         "parse-jsonl",

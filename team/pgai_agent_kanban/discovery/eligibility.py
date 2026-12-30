@@ -22,27 +22,33 @@ version-ceiling line on stderr and exits 2. VERSION_SEMANTICS is ``semver``
 
 Candidates are the ``*.md`` files directly in DIR, other than README.md,
 whose name matches the intake requirements pattern or a BUG-/PRIORITY- item
-name. A candidate whose ``## Status`` is a closed state -- ``done``,
-``wont-do`` or ``duplicate`` (lib.terminal_states; the retired
-``superseded`` reads as ``wont-do``) -- is never eligible, and every closed
-state but ``done`` prints a stderr skip line.
+name. A candidate that cannot be read prints a stderr skip line naming it
+and is passed over; a DIR that cannot be listed still fails. A candidate
+whose ``## Status`` is a closed state -- ``done``, ``wont-do`` or
+``duplicate`` (lib.terminal_states, which reads the first word up to a
+``,`` or ``;``; the retired ``superseded`` reads as ``wont-do``) -- is never
+eligible, and every closed state but ``done`` prints a stderr skip line.
 
 semver:
-    A requirements name without a dotted vX.Y.Z prefix is skipped with a
-    stderr line. A file's version is read from its name and its
+    A requirements name lib.filename_contract's filename_semantics_eligible
+    refuses (one without a dotted vX.Y.Z prefix and a slug) is skipped with
+    a stderr line; intake refuses to deposit the same names. A file's version is read from its name and its
     ``## Target Version`` together (lib.filename_contract's
     ``requirements_target``): a section of ``auto`` or ``next-patch`` prints
-    as ``<path>:auto``; a section that is absent, empty or not a dotted
+    as ``<path>:auto``; a section that is absent, empty or not written as a
     version (the template's ``vX.Y.Z`` placeholder) takes the version in
     the file name and prints as ``<path>:from-name:<version>``, for
     discovery to write into the section; a dotted section written in the
     ``vX.Y.Z`` form prints the bare path, and one written any other way
     (``0.2.0``, ``V0.2.0``) prints as ``<path>:normalize:<version>``, for
     discovery to write back in the ``v`` form. A file not yet handed to PM (``## Status`` other than
-    ``running``) whose dotted section differs from its name's version
-    prints as ``<path>:version-mismatch:<section version>:<name version>``
-    and is never queued. A file whose version is at or below LAST_RELEASED
-    is not printed; one not yet handed to PM also prints a stderr line
+    ``running``) whose dotted section differs from its name's version, or
+    whose section is written as a version without exactly three numbers
+    (``v0.4``), prints as
+    ``<path>:version-mismatch:<section version>:<name version>`` (the last
+    part empty when the name carries no version) and is never queued; a
+    handed-to-PM file reads such a short section as naming no version. A
+    file whose version is at or below LAST_RELEASED is not printed; one not yet handed to PM also prints a stderr line
     naming the file, its version and LAST_RELEASED, since no pass will ever
     queue it (:func:`stale_skip_line`). Of the rest, those within every ceiling print first in
     ascending version order, then those above a ceiling as
@@ -79,7 +85,7 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.lib.terminal_states import TERMINAL_STATES, canonical_state  # noqa: E402
+from pgai_agent_kanban.lib.terminal_states import RUNNING_STATE, TERMINAL_STATES, canonical_state  # noqa: E402
 from pgai_agent_kanban.lib.version_ceiling import (  # noqa: E402
     CEILING_DEFAULTS,
     CeilingValueError,
@@ -88,11 +94,11 @@ from pgai_agent_kanban.lib.version_ceiling import (  # noqa: E402
 from pgai_agent_kanban.task_status import section_value  # noqa: E402
 from pgai_agent_kanban.lib.filename_contract import (  # noqa: E402
     INTAKE_REQUIREMENTS_RE as _INTAKE_RE,
-    SEMVER_REQUIREMENTS_RE as _SEMVER_RE,
-    SKIP_REASON_SEMVER_SHAPE_REQUIRED as _SKIP_SEMVER_SHAPE,
     TARGET_FROM_NAME,
     TARGET_MISMATCH,
     TARGET_NEXT_PATCH,
+    filename_semantics_eligible,
+    is_three_part_version,
     requirements_target,
     skip_log_line as _skip_log_line,
 )
@@ -121,8 +127,10 @@ def _version_triple(value: str) -> tuple | None:
 def _is_terminal(text: str, name: str, err: TextIO) -> bool:
     """True for an item in a closed state (lib.terminal_states: done,
     wont-do or duplicate -- the retired "superseded" reads as wont-do); a
-    closed item that is not done is narrated on *err*."""
-    tokens = section_value(text, "Status").split()
+    closed item that is not done is narrated on *err*. The state is the
+    first word of ``## Status`` as canonical_state reads it, so
+    ``wont-do, superseded`` and ``**wont-do** (x)`` are closed."""
+    tokens = section_value(text, "Status", closed_fences=True).split()
     if tokens:
         item_status = tokens[0].lower()
         canonical = canonical_state(item_status)
@@ -133,25 +141,34 @@ def _is_terminal(text: str, name: str, err: TextIO) -> bool:
     return False
 
 
-def _candidates(req_dir: pathlib.Path) -> Iterator[tuple]:
+def _candidates(req_dir: pathlib.Path, err: TextIO) -> Iterator[tuple]:
     """Yield ``(entry, text)`` for every file passing the common filters, in
-    file-name order."""
+    file-name order.
+
+    Only the files directly in *req_dir* are listed, so a ``templates/`` or
+    ``rejected/`` folder below it is never read, whatever the folders above
+    it are called. A file that cannot be read is named on *err* and passed
+    over; a *req_dir* that cannot be listed raises as before.
+    """
     for entry in sorted(req_dir.iterdir()):
         if not entry.is_file() or not entry.name.endswith(".md"):
             continue
         if entry.name == "README.md":
             continue
-        if "templates" in entry.parts or "rejected" in entry.parts:
-            continue
         if not (_INTAKE_RE.match(entry.name) or _NON_REQ_BUNDLE_RE.match(entry.name)):
             continue
-        yield entry, entry.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = entry.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"discovery: skipping {entry.name}: cannot be read ({exc.strerror or exc})", file=err)
+            continue
+        yield entry, text
 
 
 def _handed_to_pm(text: str) -> bool:
     """True when the file's ``## Status`` is ``running``: discovery queued PM for it."""
-    tokens = section_value(text, "Status").split()
-    return bool(tokens) and tokens[0].strip("*").lower() == "running"
+    tokens = section_value(text, "Status", closed_fences=True).split()
+    return bool(tokens) and canonical_state(tokens[0]) == RUNNING_STATE
 
 
 def stale_skip_line(name: str, version: str, last_released: str) -> str:
@@ -164,7 +181,7 @@ def stale_skip_line(name: str, version: str, last_released: str) -> str:
 
 def _target_token(text: str) -> str:
     """The first token of the ``## Target Version`` value as written, or ``""``."""
-    tokens = section_value(text, "Target Version").split()
+    tokens = section_value(text, "Target Version", closed_fences=True).split()
     return tokens[0] if tokens else ""
 
 
@@ -195,13 +212,20 @@ def list_eligible_requirements(
         blocked = []
         mismatched = []
         auto = []
-        for entry, text in _candidates(req_dir):
-            if _INTAKE_RE.match(entry.name) and not _SEMVER_RE.match(entry.name):
-                print(_skip_log_line(entry.name, _SKIP_SEMVER_SHAPE), file=err)
-                continue
+        for entry, text in _candidates(req_dir, err):
+            if _INTAKE_RE.match(entry.name):
+                # The one requirements-name rule, shared with intake's refusal.
+                eligible_name, skip_reason = filename_semantics_eligible(entry.name, version_semantics)
+                if not eligible_name:
+                    print(_skip_log_line(entry.name, skip_reason or ""), file=err)
+                    continue
             if _is_terminal(text, entry.name, err):
                 continue
             target = requirements_target(entry.name, _target_value(text))
+            if target.kind == TARGET_MISMATCH and not is_three_part_version(target.version) and _handed_to_pm(text):
+                # A file PM already has is never refused mid-release: a section
+                # written as a short version is read as naming none.
+                target = requirements_target(entry.name, "")
             if target.kind == TARGET_NEXT_PATCH:
                 auto.append(entry.resolve())
                 continue
@@ -247,7 +271,7 @@ def list_eligible_requirements(
 
     label_eligible = []
     auto_invalid = []
-    for entry, text in _candidates(req_dir):
+    for entry, text in _candidates(req_dir, err):
         if _is_terminal(text, entry.name, err):
             continue
         if _target_value(text) in AUTO_SENTINELS:

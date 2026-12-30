@@ -54,6 +54,7 @@ import signal
 import subprocess
 from collections.abc import Iterable
 
+from tests.fixtures.binary_guard import scratch_tmux_env
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 TEAM_DIR = pathlib.Path(__file__).resolve().parent.parent.parent  # team/
@@ -146,7 +147,8 @@ def diagnostic(result: subprocess.CompletedProcess) -> str:
 
 
 class UpgradeSandbox:
-    """A throwaway kanban root plus HOME, temp dir and fake crontab.
+    """A throwaway kanban root plus HOME, temp dir, fake crontab and empty
+    tmux folders (TMUX_TMPDIR, PGAI_TEST_TMUX_ROOT).
 
     ``root`` starts with kanban.cfg, projects.cfg and one registered project
     (``project_name``) whose project.cfg lacks the key the first shipped
@@ -219,6 +221,8 @@ class UpgradeSandbox:
             "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp_dir),
             "PGAI_CRONTAB_CMD": str(self.crontab_shim),
             "FAKE_CRONTAB_FILE": str(self.crontab_file),
+            # The temp purge's leftover tmux server step reads these.
+            **scratch_tmux_env(self.parent),
         }
         if extra_env:
             values.update(extra_env)

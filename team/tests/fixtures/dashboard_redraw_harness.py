@@ -81,9 +81,10 @@ from pgai_agent_kanban.dashboard.window_census import load_census, load_pane_cad
 from pgai_agent_kanban.reports.process_starts import count_process_starts, executed_programs
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.dashboard_render_fixture import install_package_anchor, make_valid_dev_tree
-from tests.fixtures.git_network_stub import _resolve_unshimmed_git
 from tests.fixtures.golden_board import seed_board_content
+from tests.fixtures.real_command import real_command
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.fixtures.session_guard import end_guarded_session, popen_in_guarded_session
 from tests.fixtures.two_project import PROJECT_A, PROJECT_B, build_two_project_root
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -343,7 +344,7 @@ def build_redraw_fixture(parent: pathlib.Path) -> RedrawFixture:
     """
     tput = require_binary("tput", label="dashboard-redraw-harness").path
     real_sleep = require_binary("sleep", label="dashboard-redraw-harness").path
-    real_git = _resolve_unshimmed_git("dashboard-redraw-harness")
+    real_git = real_command("git")
 
     base = parent / "redraw-fixture"
     base.mkdir(parents=True, exist_ok=False)
@@ -538,19 +539,21 @@ class Capture:
 def _run_owned(
     argv: list[str], *, env: Mapping[str, str], cwd: pathlib.Path, timeout: float, out_dir: pathlib.Path
 ) -> tuple[int, bytes, bytes]:
-    """Run *argv* in its own process group with output to files; kill the
+    """Run *argv* in its own guarded session with output to files; kill the
     whole group on timeout (and re-raise), and sweep it after a normal exit
-    so no descendant outlives the run."""
+    so no descendant outlives the run. The session guard ends what is left
+    of the session -- a --stream renderer the loop started under setsid
+    included -- after that sweep, and also when the test process dies
+    while the run is still going."""
     out_path, err_path = out_dir / "stdout", out_dir / "stderr"
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
-        proc = subprocess.Popen(
+        proc = popen_in_guarded_session(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=err,
             env=dict(env),
             cwd=str(cwd),
-            start_new_session=True,
         )
         try:
             proc.wait(timeout=timeout)
@@ -563,6 +566,7 @@ def _run_owned(
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            end_guarded_session(proc)
     return proc.returncode, out_path.read_bytes(), err_path.read_bytes()
 
 

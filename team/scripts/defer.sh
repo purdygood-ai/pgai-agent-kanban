@@ -82,11 +82,13 @@ if [[ -z "${_project_raw}" ]]; then
     # BLOCK-WORTHY (docs/blocking-site-census.md): a version boundary names a
     # different release in every project's version space, so a campaign
     # without a named project has no target to resolve against -- an
-    # invariant-by-design stop, not a judgement call.
+    # invariant-by-design stop, not a judgement call. The remedy names the
+    # only registered project, else is --help: arming writes.
+    source "${_DEFER_LIB_DIR}/project_paths.sh"
     pgai_emit_error_contract \
         "defer.project_required" \
-        "defer.sh: no project named -- a deferral campaign is always per-project (an until= target names a different release boundary in every project's version space)." \
-        "Set \$PGAI_PROJECT_NAME to a project registered in projects.cfg, or pass --project directly, e.g. $(printf '%q' "${KANBAN_ROOT}/scripts/defer.sh") --project pgai-agent-kanban --until v1.2.3."
+        "defer.sh: no project named -- a deferral campaign is always per-project (an until= target names a different release boundary in every project's version space). Pass --project or set \$PGAI_PROJECT_NAME.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project writes "" "$(_pp_shell_quote "${KANBAN_ROOT}/scripts/defer.sh")" --project '{project}' --until v1.2.3)"
     # CENSUS-ANCHOR: defer-arm-project-required-01
     exit 1
 fi

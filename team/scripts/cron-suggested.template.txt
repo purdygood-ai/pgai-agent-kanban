@@ -103,10 +103,10 @@ PATH=__PYTHON_PATH__:__CLAUDE_PATH__:/usr/local/bin:/usr/bin:/bin
 # Uncomment this line to enable daily trivial-log purge:
 # 15 4 * * * "__KANBAN_ROOT__/scripts/cleanup/cleanup.sh" --trivial-only >> "__KANBAN_ROOT__/logs/cron-cleanup-trivial.log" 2>&1
 
-# --- Log Cleanup (daily at 04:30) ---
+# --- Log Cleanup (daily at 04:15) ---
 # Deletes small (<1024 bytes) *.log files at least two whole days old from
 # __KANBAN_ROOT__/logs/agents/ (rotates nothing and touches no other log),
 # then runs the temp purge (cleanup.sh --temp-only), so a sweep the weekly
 # run skipped for a held lock is retried the next day; seven skipped
 # install-wide sweeps in a row write one operator inbox entry
-30 4 * * * "__KANBAN_ROOT__/scripts/cleanup/cleanup_logs.sh" >> "__KANBAN_ROOT__/logs/cron-cleanup-logs.log" 2>&1
+15 4 * * * "__KANBAN_ROOT__/scripts/cleanup/cleanup_logs.sh" >> "__KANBAN_ROOT__/logs/cron-cleanup-logs.log" 2>&1

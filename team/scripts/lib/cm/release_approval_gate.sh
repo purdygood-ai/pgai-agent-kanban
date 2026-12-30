@@ -50,6 +50,13 @@ if declare -F cm_release_approval_gate_check >/dev/null 2>&1; then
   return 0
 fi
 
+# git_checkout, which returns the working copy to where the run found it: a
+# checkout git made counts as made when only the post-checkout hook failed.
+if ! declare -F git_checkout >/dev/null 2>&1; then
+  # shellcheck source=../git_checkout.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/../git_checkout.sh"
+fi
+
 # Helper: return the project's working copy to where it was before
 # cm_release_preflight's Step 4a checked out the RC branch, so a refusal
 # here leaves the checkout as the run found it. The newest HEAD reflog entry
@@ -68,7 +75,7 @@ _cm_release_gate_restore_checkout() {
     from="${BASH_REMATCH[2]}"
     if (( moved_at >= started )); then
       [[ "$from" == "$RC_BRANCH" ]] && return 0
-      if git -C "$REPO_ROOT" checkout -q "$from" 2>/dev/null; then
+      if git_checkout --silent "$REPO_ROOT" -q "$from"; then
         echo "  Returned the working copy at ${REPO_ROOT} to ${from}, where this run found it."
         return 0
       fi

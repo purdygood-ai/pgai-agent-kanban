@@ -303,9 +303,9 @@ fi
 
 # The per-case driver. It takes its inputs from the environment and prints
 # "gate-rc=<N>" as its last line. It calls the gate as an if-condition, the
-# way run_project_chain does: wf_load_plugin turns errexit back on inside
-# the gate, so a bare call under set -e would end the process early on an
-# unloadable workflow type instead of returning the gate's own answer.
+# way run_project_chain does: the gate returns 1 for a project it skips,
+# so a bare call under set -e would end the process early instead of
+# printing the gate's own answer.
 _GATE_SCRIPT="${_FIXTURE_ROOT}/gate_case.sh"
 cat > "$_GATE_SCRIPT" <<'GATESCRIPT'
 #!/usr/bin/env bash

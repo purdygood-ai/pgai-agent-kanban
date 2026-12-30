@@ -1,0 +1,42 @@
+{
+  "recommendation": "ship-with-concerns",
+  "systemic_risk": "medium",
+  "summary": "The product page now escapes `<!--` in review text, so a review can no\nlonger hide the reviews below it.",
+  "findings": [
+    {
+      "number": 1,
+      "label": "1",
+      "title": "a review quoting `<!--` still hides the star rating",
+      "heading": "Finding 1: a review quoting `<!--` still hides the star rating",
+      "level": 3,
+      "body": "**Category:** gap\n**Fix Effort:** small (1 CODER task)\n**Systemic Risk:** high\n**Regression:** no\n**Integrity:** breakage\n**Filed As:** BUG-9108 (filed as a bug)\n**Filed By:** TESTER\n**Expected:** the rating shows beside every review\n**Actual:** the rating is missing after a quoted opener",
+      "filed_as": "BUG-9108",
+      "filed_by": "TESTER",
+      "severity": null,
+      "category": "gap",
+      "regression": "no",
+      "integrity": "breakage",
+      "fix_effort": "small",
+      "systemic_risk": "high",
+      "extra": {
+        "expected": "the rating shows beside every review",
+        "actual": "the rating is missing after a quoted opener"
+      },
+      "raw": {
+        "category": "gap",
+        "fix_effort": "small (1 CODER task)",
+        "systemic_risk": "high",
+        "regression": "no",
+        "integrity": "breakage",
+        "filed_as": "BUG-9108 (filed as a bug)",
+        "filed_by": "TESTER"
+      },
+      "sub_findings": []
+    }
+  ],
+  "raw": {
+    "recommendation": "SHIP-WITH-CONCERNS",
+    "systemic_risk": "Medium"
+  },
+  "integration_tests": null
+}

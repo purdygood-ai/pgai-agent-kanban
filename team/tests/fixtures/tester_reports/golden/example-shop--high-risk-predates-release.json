@@ -1,0 +1,39 @@
+{
+  "recommendation": "ship-with-concerns",
+  "systemic_risk": "high",
+  "summary": "The release is clean; one high-risk defect predates it and ships as a known\nissue.",
+  "findings": [
+    {
+      "number": 1,
+      "label": "1",
+      "title": "the nightly stock sync can double-count returns",
+      "heading": "Finding 1: the nightly stock sync can double-count returns",
+      "level": 3,
+      "body": "**Category:** pre-existing-bug\n**Fix Effort:** small (1 CODER task)\n**Systemic Risk:** high\n**Regression:** no\n**Integrity Damage:** no\n**Filed As:** BUG-9110",
+      "filed_as": "BUG-9110",
+      "filed_by": null,
+      "severity": null,
+      "category": "pre-existing-bug",
+      "regression": "no",
+      "integrity": null,
+      "fix_effort": "small",
+      "systemic_risk": "high",
+      "extra": {
+        "integrity_damage": "no"
+      },
+      "raw": {
+        "category": "pre-existing-bug",
+        "fix_effort": "small (1 CODER task)",
+        "systemic_risk": "high",
+        "regression": "no",
+        "filed_as": "BUG-9110"
+      },
+      "sub_findings": []
+    }
+  ],
+  "raw": {
+    "recommendation": "SHIP-WITH-CONCERNS",
+    "systemic_risk": "High"
+  },
+  "integration_tests": null
+}

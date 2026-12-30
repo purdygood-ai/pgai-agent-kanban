@@ -47,8 +47,11 @@
 #       Materializes <resolved_tag>'s tree into a brand-new temporary
 #       detached git worktree (never the repo's own working directory) and
 #       echoes the worktree's absolute path on success.  The repo's
-#       checked-out branch and HEAD are never touched.  On failure, any
-#       partial worktree directory is removed before returning 1.
+#       checked-out branch and HEAD are never touched.  A worktree git
+#       made is used when only the repository's post-checkout hook failed
+#       (git_worktree_add, git_checkout.sh; one stderr line names the hook).
+#       On failure, any partial worktree directory is removed before
+#       returning 1.
 #
 #   version_resolve_prune <repo_path> <worktree_path>
 #       Tears down a worktree created by version_resolve_materialize.
@@ -154,6 +157,13 @@ fi
 if ! command -v git_describe_tag_pattern >/dev/null 2>&1; then
     # shellcheck source=version_stamp.sh
     source "${_VERSION_RESOLVE_SH_DIR}/version_stamp.sh"
+fi
+
+# git_checkout.sh: git_worktree_add keeps a worktree git made when only the
+# repository's post-checkout hook failed.
+if ! declare -F git_worktree_add >/dev/null 2>&1; then
+    # shellcheck source=git_checkout.sh
+    source "${_VERSION_RESOLVE_SH_DIR}/git_checkout.sh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -353,6 +363,10 @@ version_resolve_resolve_tag() {
 # working directory.  <repo_path>'s checked-out branch, index, and HEAD are
 # never touched by this call.
 #
+# A failing post-checkout hook of <repo_path> does not undo the worktree git
+# made: it is used, and one stderr line names the hook and git's exit status
+# (git_worktree_add, git_checkout.sh).
+#
 # On success: echoes the absolute worktree path to stdout, returns 0.
 # On failure: removes any partial worktree directory, prints a diagnostic
 #   to stderr, returns 1. Nothing is echoed to stdout on failure.
@@ -385,7 +399,7 @@ version_resolve_materialize() {
     # git create the final directory itself.
     rmdir "$worktree_path" 2>/dev/null || true
 
-    if ! git -C "$repo_path" worktree add --detach "$worktree_path" "refs/tags/${resolved_tag}" >/dev/null 2>&1; then
+    if ! git_worktree_add --silent "$repo_path" --detach "$worktree_path" "refs/tags/${resolved_tag}"; then
         echo "version_resolve.sh: version_resolve_materialize: 'git worktree add --detach' failed for tag '${resolved_tag}' in '${repo_path}'" >&2
         [[ -d "$worktree_path" ]] && rm -rf "$worktree_path" 2>/dev/null
         git -C "$repo_path" worktree prune >/dev/null 2>&1 || true

@@ -23,7 +23,9 @@
 #         - Log the action
 #      b. If the file is NOT bug-shaped (missing Symptom or Root Cause):
 #         - Rename to <name>.orphan
-#         - File a bug report noting the suspicious file, through intake
+#         - File a bug report naming the suspicious file, through intake:
+#           one bug per file, its slug carrying the file's own name, so a
+#           bug still open for another file never stands in for this one
 #         - Log the action
 #      A report intake refuses as the same defect as a live bug is not filed
 #      again; the file is still quarantined and the live bug is logged.
@@ -39,7 +41,9 @@
 #
 # When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
 # with neither set the script exits non-zero with an error naming both.
-# OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
+# OVERWATCH_PROJECT is kept when set, else the one project projects.cfg
+# registers; with several projects registered, or none, the check refuses
+# (overwatch_resolve_check_project, overwatch_config.sh).
 #
 # Usage:
 #   bash check-tester-orphan-files.sh [--dry-run]
@@ -145,6 +149,64 @@ _ctof_derive_slug() {
 }
 
 # ---------------------------------------------------------------------------
+# _ctof_load_md_field
+# Make read_md_field (../md_field.sh, the one bash section reader) available,
+# sourcing it from this file's own lib directory on first use unless the
+# caller already defines it. A pp_run_ops the caller defined before the
+# load stays the active one. Returns 0 when read_md_field is defined.
+# ---------------------------------------------------------------------------
+_ctof_load_md_field() {
+    declare -F read_md_field >/dev/null 2>&1 && return 0
+    [[ -n "${_CTOF_SELF_DIR}" ]] || return 1
+    local runner=""
+    runner="$(declare -f pp_run_ops 2>/dev/null)" || runner=""
+    # shellcheck source=../md_field.sh
+    source "${_CTOF_SELF_DIR}/../md_field.sh" || return 1
+    [[ -n "${runner}" ]] && eval "${runner}"
+    declare -F read_md_field >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# _ctof_rung <text>
+# Echo <text> as a severity rung -- low, medium, high or critical -- when it
+# is one, read as discovery reads a bug's severity: case-insensitive, after
+# trimming surrounding whitespace and then one trailing period. Echoes
+# nothing and returns 1 for any other text.
+# ---------------------------------------------------------------------------
+_ctof_rung() {
+    local norm="${1,,}"
+    norm="${norm#"${norm%%[![:space:]]*}"}"
+    norm="${norm%"${norm##*[![:space:]]}"}"
+    norm="${norm%.}"
+    case "${norm}" in
+        low|medium|high|critical) printf '%s\n' "${norm}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# _ctof_added_severity <file>
+# The severity line a misplaced bug report needs before it is filed. Echoes
+# nothing when the file's own "**Severity:**" header line -- the first one,
+# the line discovery reads -- already names a rung: the file is filed with
+# its own text and rating. Otherwise echoes the rung to add: the first word
+# of the file's "## Severity" section when that is a rung, else medium (a
+# real defect of unknown size is not rated as minor).
+# ---------------------------------------------------------------------------
+_ctof_added_severity() {
+    local file="$1" header="" section="" word=""
+    header="$(grep -m1 -oiE '\*\*Severity:\*\*.*' "${file}" 2>/dev/null)" || header=""
+    if [[ -n "${header}" ]] && _ctof_rung "${header:13}" >/dev/null; then
+        return 0
+    fi
+    if _ctof_load_md_field; then
+        section="$(read_md_field "${file}" Severity 2>/dev/null)" || section=""
+        [[ "${section}" =~ ^[^A-Za-z]*([A-Za-z]+) ]] && word="${BASH_REMATCH[1]}"
+    fi
+    _ctof_rung "${word}" || printf 'medium\n'
+}
+
+# ---------------------------------------------------------------------------
 # _ctof_do_handle_bug_shaped
 # Inner function invoked via overwatch_halt_first_fix for one bug-shaped file.
 # Reads from environment:
@@ -155,7 +217,9 @@ _ctof_derive_slug() {
 # Actions:
 #   1. Rename source to <src>.orphan
 #   2. File the source content as a bug through intake
-#      (overwatch_deposit_bug); on a failed deposit, undo the rename
+#      (overwatch_deposit_bug), opened by a "**Severity:**" line when its own
+#      header names no rung (_ctof_added_severity); on a failed deposit,
+#      undo the rename
 #   3. Log action via overwatch_log_action
 # ---------------------------------------------------------------------------
 _ctof_do_handle_bug_shaped() {
@@ -179,6 +243,10 @@ _ctof_do_handle_bug_shaped() {
         return 1
     }
 
+    # The rating the bug is filed with when the file's own header names none
+    local added_severity
+    added_severity="$(_ctof_added_severity "${src}")"
+
     # Rename source to .orphan
     if ! mv "${src}" "${orphan_path}" 2>/dev/null; then
         echo "check-tester-orphan-files: rename failed: ${src} -> ${orphan_path}" >&2
@@ -188,6 +256,7 @@ _ctof_do_handle_bug_shaped() {
     # File the original content as a bug through intake
     local bug_file="" deposit_rc=0
     bug_file="$({
+        if [[ -n "${added_severity}" ]]; then printf '**Severity:** %s\n\n' "${added_severity}"; fi
         printf '<!-- Migrated from priority/ by OVERWATCH check-tester-orphan-files -->\n'
         printf '<!-- Original path: %s -->\n' "${src}"
         printf '<!-- Migration date: %s -->\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -225,6 +294,30 @@ _ctof_do_handle_bug_shaped() {
 }
 
 # ---------------------------------------------------------------------------
+# _ctof_bug_slug <path>
+# Echo the bug slug for one misplaced priority/ file: the file's own name
+# without .md, lower-cased, every run of other characters turned into one
+# hyphen, between "suspicious-priority-file-" and "-set-aside". One bug per
+# file, so a bug still open for another misplaced file never stands in for
+# this one; the closing word keeps intake from reading a trailing number in
+# the file's name as a re-file counter.
+# Example: priority/v1.2.3-alpha-note.md ->
+#   suspicious-priority-file-v1-2-3-alpha-note-set-aside
+# ---------------------------------------------------------------------------
+_ctof_bug_slug() {
+    local name="${1##*/}"
+    name="${name%.md}"
+    name="$(printf '%s' "${name}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-')"
+    name="${name#-}"
+    name="${name%-}"
+    if [[ -n "${name}" ]]; then
+        printf 'suspicious-priority-file-%s-set-aside\n' "${name}"
+    else
+        printf 'suspicious-priority-file-set-aside\n'
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # _ctof_do_handle_not_bug_shaped
 # Inner function invoked via overwatch_halt_first_fix for a non-bug-shaped file.
 # Reads from environment:
@@ -233,8 +326,9 @@ _ctof_do_handle_bug_shaped() {
 #
 # Actions:
 #   1. Rename source to <src>.orphan
-#   2. File a bug report noting the suspicious file, through intake
-#      (overwatch_deposit_bug)
+#   2. File a bug report naming the suspicious file, through intake
+#      (overwatch_deposit_bug), under a slug carrying the file's own name
+#      (_ctof_bug_slug)
 #   3. Log action via overwatch_log_action
 # ---------------------------------------------------------------------------
 _ctof_do_handle_not_bug_shaped() {
@@ -242,7 +336,8 @@ _ctof_do_handle_not_bug_shaped() {
     local project="${_CTOF_PROJECT}"
 
     local orphan_path="${src}.orphan"
-    local bug_slug="suspicious-priority-file-$(date +%Y%m%d)"
+    local bug_slug
+    bug_slug="$(_ctof_bug_slug "${src}")"
 
     # Backup source before any modification
     local bpath
@@ -261,6 +356,8 @@ _ctof_do_handle_not_bug_shaped() {
     local bug_file="" deposit_rc=0 filed_note
     bug_file="$(overwatch_deposit_bug check-tester-orphan-files "${project}" "${bug_slug}" \
         "Suspicious vX.Y.Z-prefixed file found in priority/" <<EOF
+**Severity:** low
+
 ## Status
 open
 

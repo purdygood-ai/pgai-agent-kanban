@@ -11,7 +11,17 @@ that version would fall out of every later run's (installed, target]
 range. These tests pin the behaviour that prevents it:
 
   - a skipped item stops the run before the VERSION stamp and the
-    migrations, and exits non-zero naming the --force re-run;
+    migrations, and exits non-zero naming the --force re-run and what that
+    re-run overwrites and moves aside;
+  - a --force run lists every installed file it replaced while it differed
+    in logs/upgrade-<UTC timestamp>-overwritten.txt and names that list and
+    the pre-upgrade tarball on an "Overwritten:" summary line, which reads
+    "none", with no list written, when nothing differed;
+  - once VERSION is stamped, only the newest [install] upgrade_backups_keep
+    (default 3) pre-upgrade tarballs of this root stay in HOME, each mode
+    600; another root's tarball and a hand-named file survive; an invalid
+    count is refused dual-channel, deletes nothing and the upgrade still
+    exits 0; a run stopped before the stamp deletes nothing;
   - the --force re-run then stamps the new VERSION and applies every
     migration in the range from the old version;
   - a run where every managed item is already identical in place is a
@@ -33,8 +43,12 @@ fake crontab on PATH, no controlling terminal.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
+import stat
+import subprocess
+import tarfile
 
 from pgai_agent_kanban.lib import semver
 from tests.fixtures.upgrade_sandbox import REPO_ROOT, UpgradeSandbox, diagnostic
@@ -139,6 +153,175 @@ class TestSkippedItemStopsBeforeStampAndMigrations:
         assert (
             role_file.read_bytes() == (REPO_ROOT / "team" / "roles" / "CODER.md").read_bytes()
         ), "--force must deposit the skipped item\n" + diagnostic(result)
+
+
+_FORCE_COST = (
+    "That --force re-run overwrites every changed shipped file, local edits included (the pre-upgrade backup "
+    "tarball keeps the old copies), and moves files the release does not ship out of the deposited directories "
+    "to retired/<UTC timestamp>/."
+)
+
+
+def _overwritten_lists(sandbox: UpgradeSandbox) -> list[pathlib.Path]:
+    return sorted((sandbox.root / "logs").glob("upgrade-*-overwritten.txt"))
+
+
+def _summary(stdout: str, label: str) -> str:
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip().startswith(f"{label}:")]
+    assert len(lines) == 1, f"expected one {label}: summary line, found {lines}\n{stdout}"
+    return lines[0]
+
+
+def _tarball(home: pathlib.Path, stamp: str, top: str) -> pathlib.Path:
+    """A gzipped tar in *home* named as phase 1 names its backup, whose first
+    entry is the directory *top*, created mode 600 as phase 1 creates it."""
+    path = home / f"pgai-kanban-backup-{stamp}.tar.gz"
+    with tarfile.open(path, "w:gz") as archive:
+        info = tarfile.TarInfo(f"{top}")
+        info.type = tarfile.DIRTYPE
+        archive.addfile(info)
+        info = tarfile.TarInfo(f"{top}/secrets")
+        archive.addfile(info)
+    path.chmod(0o600)
+    return path
+
+
+class TestOverwrittenFilesAreNamed:
+    def test_refusal_says_what_the_force_rerun_costs_and_its_remedy_is_unchanged(self, tmp_path: pathlib.Path) -> None:
+        sandbox = _deposited_sandbox(tmp_path)
+        role_file = sandbox.root / "roles" / "CODER.md"
+        role_file.write_text(role_file.read_text(encoding="utf-8") + "\nLOCAL EDIT\n", encoding="utf-8")
+
+        result = sandbox.run_upgrade_phase2()
+
+        assert result.returncode != 0, diagnostic(result)
+        message = re.search(r"^message:\s+(.+)$", result.stderr, re.MULTILINE)
+        assert message and message.group(1).endswith(
+            f"Re-run with --force to deposit everything and finish. {_FORCE_COST}"
+        )
+        remedy = re.search(r"^remedy:\s+(.+)$", result.stderr, re.MULTILINE)
+        assert remedy and remedy.group(1) == (
+            f"PGAI_AGENT_KANBAN_ROOT_PATH='{sandbox.root}' '{sandbox.root}/scripts/upgrade.sh' "
+            f"--dev-tree '{REPO_ROOT}' --force"
+        ), diagnostic(result)
+        assert _overwritten_lists(sandbox) == [], "a run that replaced nothing wrote an overwritten list"
+
+    def test_force_lists_each_overwritten_file_and_names_the_tarball(self, tmp_path: pathlib.Path) -> None:
+        sandbox = _deposited_sandbox(tmp_path)
+        role_file = sandbox.root / "roles" / "CODER.md"
+        role_file.write_text(role_file.read_text(encoding="utf-8") + "\nLOCAL EDIT\n", encoding="utf-8")
+        tarball = _tarball(sandbox.home, "20261201-000000", sandbox.root.name)
+
+        result = sandbox.run_upgrade_phase2("--force", "--backup", str(tarball))
+
+        assert result.returncode == 0, diagnostic(result)
+        lists = _overwritten_lists(sandbox)
+        assert len(lists) == 1, diagnostic(result)
+        assert lists[0].read_text(encoding="utf-8") == "roles/CODER.md\n"
+        assert _summary(result.stdout, "Overwritten") == (
+            f"Overwritten:       1 file(s) whose installed copy differed (list: {lists[0]}; old copies: {tarball})"
+        ), diagnostic(result)
+
+        role_file.write_text(role_file.read_text(encoding="utf-8") + "\nANOTHER EDIT\n", encoding="utf-8")
+        result = sandbox.run_upgrade_phase2("--force")
+
+        assert result.returncode == 0, diagnostic(result)
+        newest = _overwritten_lists(sandbox)[-1]
+        assert newest != lists[0] and newest.read_text(encoding="utf-8") == "roles/CODER.md\n"
+        assert _summary(result.stdout, "Overwritten").endswith(
+            f"(list: {newest}; no pre-upgrade backup was made)"
+        ), diagnostic(result)
+
+    def test_force_over_an_identical_install_overwrites_none_and_writes_no_list(self, tmp_path: pathlib.Path) -> None:
+        sandbox = _deposited_sandbox(tmp_path)
+
+        result = sandbox.run_upgrade_phase2("--force")
+
+        assert result.returncode == 0, diagnostic(result)
+        assert _summary(result.stdout, "Overwritten") == "Overwritten:       none", diagnostic(result)
+        assert _overwritten_lists(sandbox) == [], diagnostic(result)
+
+
+class TestPreUpgradeTarballPruning:
+    _REMOVED = "Removed {removed} old pre-upgrade backup(s); kept the newest {kept} ([install] upgrade_backups_keep)."
+
+    @staticmethod
+    def _seed(sandbox: UpgradeSandbox) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
+        """Four tarballs of this root (December 2026) and, never pruned, an
+        older-named tarball of another root and a hand-named file."""
+        own = [_tarball(sandbox.home, f"2026120{day}-000000", sandbox.root.name) for day in range(1, 5)]
+        foreign = _tarball(sandbox.home, "20200101-000000", "other_root")
+        keep_me = sandbox.home / "pgai-kanban-backup-keep-me.tar.gz"
+        keep_me.write_bytes(b"mine\n")
+        return own, [foreign, keep_me]
+
+    @staticmethod
+    def _own(sandbox: UpgradeSandbox, own: list[pathlib.Path]) -> list[pathlib.Path]:
+        return [p for p in own if p.exists()]
+
+    @staticmethod
+    def _set_keep(sandbox: UpgradeSandbox, value: str) -> pathlib.Path:
+        cfg = sandbox.root / "kanban.cfg"
+        cfg.write_text(
+            cfg.read_text(encoding="utf-8") + f"\n[install]\nupgrade_backups_keep = {value}\n", encoding="utf-8"
+        )
+        return cfg
+
+    def test_keeps_the_newest_three_then_the_configured_count_of_this_roots_tarballs(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        sandbox = _deposited_sandbox(tmp_path)
+        own, survivors = self._seed(sandbox)
+
+        result = sandbox.run_upgrade_phase2()
+
+        assert result.returncode == 0, diagnostic(result)
+        assert self._own(sandbox, own) == own[1:], diagnostic(result)
+        assert all(stat.S_IMODE(os.stat(p).st_mode) == 0o600 for p in own[1:])
+        assert all(p.exists() for p in survivors), diagnostic(result)
+        removed = [ln for ln in result.stdout.splitlines() if "old pre-upgrade backup" in ln]
+        assert removed == [f"[upgrade] {self._REMOVED.format(removed=1, kept=3)}"], diagnostic(result)
+
+        self._set_keep(sandbox, "1")
+        result = sandbox.run_upgrade_phase2()
+
+        assert result.returncode == 0, diagnostic(result)
+        assert self._own(sandbox, own) == own[-1:], diagnostic(result)
+        assert all(p.exists() for p in survivors), diagnostic(result)
+        assert self._REMOVED.format(removed=2, kept=1) in result.stdout, diagnostic(result)
+
+    def test_invalid_count_is_refused_deletes_nothing_and_the_upgrade_finishes(self, tmp_path: pathlib.Path) -> None:
+        for value in ("0", "abc"):
+            sandbox = _deposited_sandbox(tmp_path / f"keep-{value}")
+            own, survivors = self._seed(sandbox)
+            cfg = self._set_keep(sandbox, value)
+
+            result = sandbox.run_upgrade_phase2()
+
+            assert result.returncode == 0, diagnostic(result)
+            assert sandbox.version_file.read_text(encoding="utf-8").strip() == _tree_version(), diagnostic(result)
+            assert re.search(
+                r"^error:\s+upgrade\.invalid_upgrade_backups_keep\s*$", result.stderr, re.MULTILINE
+            ), diagnostic(result)
+            assert f"upgrade_backups_keep='{value}'" in result.stderr, diagnostic(result)
+            assert self._own(sandbox, own) == own and all(p.exists() for p in survivors), diagnostic(result)
+
+            remedy = re.search(r"^remedy:\s+(.+)$", result.stderr, re.MULTILINE)
+            assert remedy, diagnostic(result)
+            fix = subprocess.run(["bash", "-c", remedy.group(1)], capture_output=True, text=True, timeout=30)
+            assert fix.returncode == 0, fix.stderr
+            assert "upgrade_backups_keep = 3" in cfg.read_text(encoding="utf-8")
+
+    def test_an_upgrade_stopped_before_the_stamp_removes_no_tarball(self, tmp_path: pathlib.Path) -> None:
+        sandbox = _deposited_sandbox(tmp_path)
+        own, survivors = self._seed(sandbox)
+        role_file = sandbox.root / "roles" / "CODER.md"
+        role_file.write_text(role_file.read_text(encoding="utf-8") + "\nlocal edit\n", encoding="utf-8")
+
+        result = sandbox.run_upgrade_phase2()
+
+        assert result.returncode != 0 and "upgrade.partial-deposit" in result.stderr, diagnostic(result)
+        assert self._own(sandbox, own) == own and all(p.exists() for p in survivors), diagnostic(result)
 
 
 class TestFullDepositStampsAndMigrates:

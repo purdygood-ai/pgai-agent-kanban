@@ -8,9 +8,11 @@
 # Usage:
 #   cm/cancel-rc.sh --project <name> --key vX.Y.Z [--yes] [--force] [--help]
 #
-# Both --project and --key are REQUIRED. Positional invocation is not supported.
+# --key is REQUIRED, and so is --project unless PGAI_PROJECT_NAME is set (the
+# fallback). Positional invocation is not supported.
 #
-# --project <name>   project name (required; overrides PGAI_PROJECT_NAME env var)
+# --project <name>   project name (required unless PGAI_PROJECT_NAME is set; the
+#                    flag overrides that env var)
 # --key vX.Y.Z       RC version to cancel (required; format: vX.Y.Z)
 # --yes              skip interactive confirmation prompt (for scripted/non-interactive use)
 # --force            bypass only the Active-RC-matches-version check; never the
@@ -30,13 +32,16 @@
 # =============================================================================
 #
 # TOUCHES (modifies or deletes):
+#   Linked worktrees checked out on rc/<version>
+#     - Removed via `git worktree remove --force` before any branch is
+#       deleted (never the main worktree). One that cannot be removed stops
+#       the cancel before anything is deleted (cancel_rc.worktree_remove_failed).
 #   rc/<version> branch on origin
 #     - Deleted via `git push origin --delete rc/<version>` if the branch
 #       exists on origin and the project pushes (see "Push decision" below).
 #       Skipped (idempotent) if already absent.
 #   rc/<version> branch locally
 #     - Deleted via `git branch -D rc/<version>` if the branch exists locally.
-#       Switches to main first if currently on the rc branch.
 #       Skipped (idempotent) if already absent.
 #   $KANBAN_ROOT/projects/<name>/release-state.md
 #     - Three fields are reset to `none`:
@@ -48,8 +53,31 @@
 #     - Marked cancelled, then moved to release-state/history/ as
 #       <version>-cancelled-<timestamp>.json, freeing the version for re-use.
 #   main branch (local)
-#     - After resetting release-state.md the script checks out main and runs
-#       `merge --ff-only origin/main` (when the project pushes).
+#     - First, before any checkout, the uncommitted squash of rc/<version> a
+#       cm/release.sh killed before its squash commit left staged on main
+#       (git's SQUASH_MSG names the RC's tip): each staged file the RC
+#       changed that is exactly the RC's file goes back with `git restore
+#       --source=HEAD --staged --worktree`, named in one line; one changed
+#       since stays, named in one WARNING.
+#     - Then the dev tree switches to main when it is on the rc branch or
+#       release-state.md will be reset, before anything is deleted: a switch
+#       git refuses stops the cancel with both branches, main and
+#       release-state.md as they were.
+#     - Before any branch is deleted, the commits a killed cm/release.sh of
+#       <version> left on main go: main goes back to the commit before them
+#       with `git reset --keep`, and one line names the old and the new
+#       commit. Main stays as it is when the version's tag holds them, and
+#       stays with one WARNING when they cannot be told from other work
+#       (another commit on top of or between them, origin's main has them,
+#       one changes a file no commit of the RC touched, also one it took
+#       back since, and a release does not write) or when
+#       `git reset --keep` refuses over an uncommitted change.
+#     - After resetting release-state.md, when the project pushes, the
+#       script brings origin/main into main
+#       (pgai_agent_kanban.cm.remote_main): `merge --ff-only origin/main`,
+#       or a `Merge origin/main into main` commit when local main holds
+#       commits of its own; a conflict (aborted) or a rewritten origin/main
+#       stops the cancel with main unmoved.
 #       This ensures the repo is on main after cancellation.
 #   $KANBAN_ROOT/projects/<name>/tasks/HUMAN-APPROVE-<version>-NNN/README.md
 #     - Each approval gate of the version gains a ## Retired section, so no
@@ -83,8 +111,10 @@
 # For a full unwind (task folders, queue markers, requirements files,
 # priority files, bug files) use unwind-rc.sh instead.
 #
-# If you need to re-run the CM release step without deleting the rc branch, use
-# reset.sh --project <name> --key <version> instead.
+# To re-run the CM release step without deleting the rc branch, reset the CM
+# release task by its task ID (CM-YYYYMMDD-NNN-release-X-Y-Z, listed by
+# scripts/dashboard/show-queues.sh --project <name> --details):
+# reset.sh --project <name> --key <cm-task-id>
 #
 # =============================================================================
 #
@@ -101,13 +131,16 @@
 #   7.  Deletes rc/<version> branch from origin (if the project pushes and the
 #       branch exists there). Under a PGAI_AGENT_ROLE other than cm the
 #       origin check (git ls-remote) is skipped with a narrated line, the
-#       remote branch is unknown, and its delete is skipped
+#       remote branch is unknown, and its delete is skipped. An origin that
+#       is asked and does not answer (git ls-remote exits with anything but
+#       0 or 2) stops the cancel before anything is changed (exit 1)
 #   8.  Deletes rc/<version> branch locally (if it exists)
 #   9.  Resets project-scoped release-state.md: clears Active RC + RC Opened At +
 #       RC Opened By Task. The ## Last Released field is read before the rewrite
 #       and carried forward unchanged — the git tag created by cm/release.sh
 #       remains the canonical Last Released record.
 #  10.  Marks the per-RC JSON cancelled and archives it to release-state/history/
+#       (the record of a version that shipped is left as it is)
 #  11.  Prints success message and exits 0
 #
 # release-state.md is the project-scoped live install file only:
@@ -136,7 +169,8 @@
 #
 # Exit codes:
 #   0  cancelled, or nothing left to cancel
-#   1  usage error, a refused check, or the confirmation declined
+#   1  usage error, a refused check (an origin that did not answer included),
+#      or the confirmation declined
 #   N  a git step failed: git's own exit code
 #
 # Configuration:
@@ -164,7 +198,7 @@ FORCE_FLAG=0
 _cm_cancel_rc_usage() {
   echo "Usage: $(basename "$0") --project <name> --key vX.Y.Z [--yes] [--force] [--help]" >&2
   echo "" >&2
-  echo "  --project <name>  project name (required)" >&2
+  echo "  --project <name>  project name (required unless PGAI_PROJECT_NAME is set)" >&2
   echo "  --key vX.Y.Z      RC version to cancel (required; format: vX.Y.Z)" >&2
   echo "  --yes             skip interactive confirmation prompt" >&2
   echo "  --force           bypass the Active-RC-matches-version check (not the prompt)" >&2
@@ -177,7 +211,8 @@ Usage: $(basename "$0") --project <name> --key vX.Y.Z [--yes] [--force] [--help]
 
 Cancel an active release candidate branch and reset release-state.md.
 
-Both --project and --key are REQUIRED. Positional invocation is not supported.
+--key is REQUIRED, and so is --project unless PGAI_PROJECT_NAME is set (the
+fallback). Positional invocation is not supported.
 
 Arguments:
   --project <name>  project name; drives project resolution via the pp layer
@@ -196,16 +231,28 @@ project's git remote: project.cfg [project] git_remote_name, origin when
 that key is absent or blank.
 
   TOUCHES:
+    worktrees on rc/<version>    each linked worktree checked out on it is
+                                 removed (git worktree remove --force) before
+                                 any branch is deleted; never the main worktree
     <remote>/rc/<version>        deleted (git push <remote> --delete) only when
-                                 push_to_remote is not false (in a registered
-                                 project with a dev_tree_path), PGAI_AGENT_ROLE
-                                 is cm (any case) or unset, and the branch is
-                                 present on <remote>; otherwise skipped with a
-                                 line saying why
+                                 push_to_remote is true, blank or absent (in a
+                                 registered project with a dev_tree_path),
+                                 PGAI_AGENT_ROLE is cm (any case) or unset, and
+                                 the branch is present on <remote>; otherwise
+                                 skipped with a line saying why
     local rc/<version>           deleted (git branch -D)
     release-state.md             Active RC / RC Opened At / RC Opened By Task
                                  reset to 'none'
-    main branch (local)          checked out; fast-forward pulled from <remote> when push_to_remote=true
+    main branch (local)          checked out; when push_to_remote=true, <remote>'s main
+                                 is taken in: a fast-forward, or a merge commit when
+                                 local main holds commits of its own;
+                                 first reset (git reset --keep) to the commit before
+                                 the commits an unfinished release of <version> left
+                                 on it, unless its tag holds them or they cannot be
+                                 told from other work (one WARNING); before that,
+                                 the files of rc/<version> a killed release left
+                                 staged on it, exactly as the RC has them, go back
+                                 (git restore); checked out before any delete
     HUMAN-APPROVE-<version>-NNN  each approval gate of the version is retired:
                                  its README gains a ## Retired section, so no
                                  later cut of the version counts it; its
@@ -234,8 +281,10 @@ that key is absent or blank.
   priority files, bug files) use the top-level
   scripts/unwind-rc.sh instead.
 
-  NOTE: To re-run the CM release step without deleting the rc branch, use
-  reset.sh --project <name> --key <version> instead.
+  NOTE: To re-run the CM release step without deleting the rc branch, reset
+  the CM release task by its task ID (CM-YYYYMMDD-NNN-release-X-Y-Z, listed by
+  scripts/dashboard/show-queues.sh --project <name> --details):
+  reset.sh --project <name> --key <cm-task-id>
 
 Configuration:
   PGAI_PROJECT_NAME   fallback project name (when --project flag not used)
@@ -326,6 +375,23 @@ config_startup_prelude "$TEAM_ROOT"
 # Source ini_parser.sh for read_ini (needed before project_paths.sh is available).
 # shellcheck source=lib/ini_parser.sh
 [[ -f "${SCRIPT_DIR}/../lib/ini_parser.sh" ]] && source "${SCRIPT_DIR}/../lib/ini_parser.sh"
+
+# --- Source the python-module runner (cwd-independent PYTHONPATH) ---
+# shellcheck source=../lib/pp_run_ops.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
+
+# --- The python3 check, once, ahead of the first Python step: a python3
+# older than 3.12 gets the guard's python_version_guard.too_old refusal as
+# the only error, not one from the dev-tree lookup below and another from
+# cancel_rc. A python3 that passes is remembered for the steps after it. ---
+if ! pp_python_check pgai_agent_kanban.cm; then
+  # BLOCK-WORTHY (docs/blocking-site-census.md): the cancel runs in package
+  # Python this python3 cannot run; the guard printed its dual-channel
+  # refusal and no branch or state was touched.
+  # CENSUS-ANCHOR: cancel-rc-python-too-old-01
+  exit 1
+fi
+
 # The global dev tree: PGAI_DEV_TREE_PATH, else kanban.cfg [paths] dev_tree_path.
 # shellcheck source=lib/dev_tree.sh
 declare -F resolve_global_dev_tree >/dev/null || source "${SCRIPT_DIR}/../lib/dev_tree.sh"
@@ -336,10 +402,6 @@ fi
 # --- Source project path helpers ---
 # shellcheck source=lib/project_paths.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/project_paths.sh"
-
-# --- Source the python-module runner (cwd-independent PYTHONPATH) ---
-# shellcheck source=../lib/pp_run_ops.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
 
 # --- Enable strict mode for our own code ---
 set -euo pipefail
@@ -352,8 +414,8 @@ PROJECT_NAME="$(pp_require_project_context "${PROJECT_ARG:-}")" || {
   echo "ERROR: project context is required." >&2
   echo "  Pass --project <name>, or set PGAI_PROJECT_NAME=<name> in the environment." >&2
   pgai_emit_error_contract "cm-cancel-rc.project-required" \
-    "cancel-rc.sh was given no project (no --project flag and no PGAI_PROJECT_NAME), so $VERSION was not cancelled and nothing was changed. Name the project whose RC to cancel; pgai-agent-kanban in the remedy is an example." \
-    "'$SCRIPT_DIR/cancel-rc.sh' --project pgai-agent-kanban --key '$VERSION'"
+    "cancel-rc.sh was given no project (no --project flag and no PGAI_PROJECT_NAME), so $VERSION was not cancelled and nothing was changed. Name the project whose RC to cancel.$(pp_registered_projects_note)" \
+    "$(pp_remedy_project writes "" "$(_pp_shell_quote "$SCRIPT_DIR/cancel-rc.sh")" --project '{project}' --key "$(_pp_shell_quote "$VERSION")")"
   # BLOCK-WORTHY: with no project there is no release-state.md or dev tree
   # to cancel the RC in; nothing has been read or written.
   # CENSUS-ANCHOR: cancel-rc-project-required-01

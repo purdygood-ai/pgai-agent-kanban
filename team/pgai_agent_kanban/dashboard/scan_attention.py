@@ -36,7 +36,8 @@ Additionally:
 
 Usage (CLI):
     python3 team/pgai_agent_kanban/dashboard/scan_attention.py \\
-        blocked-tasks <tasks_root> [--color | --no-color]
+        blocked-tasks [<tasks_root>] [--root PROJECT TASKS_DIR]...
+            [--color | --no-color]
 
     python3 team/pgai_agent_kanban/dashboard/scan_attention.py \\
         quarantine <kanban_root> [--color | --no-color] [--threshold N]
@@ -45,11 +46,12 @@ Usage (CLI):
         rejected-files <kanban_root> [--color | --no-color]
 
     python3 team/pgai_agent_kanban/dashboard/scan_attention.py \\
-        stale-working-tasks <tasks_root> [--color | --no-color]
-            [--max-task-seconds N]
+        stale-working-tasks [<tasks_root>] [--root PROJECT TASKS_DIR]...
+            [--color | --no-color] [--max-task-seconds N]
 
     python3 team/pgai_agent_kanban/dashboard/scan_attention.py \\
-        transient-tasks <tasks_root> [--color | --no-color]
+        transient-tasks [<tasks_root>] [--root PROJECT TASKS_DIR]...
+            [--color | --no-color]
 
     python3 team/pgai_agent_kanban/dashboard/scan_attention.py \\
         overwatch-section <kanban_root> [--color | --no-color] [--max-entries N]
@@ -76,6 +78,9 @@ Usage (import):
         scan_needs_operator_section,
     )
     scan_blocked_tasks(tasks_root="/path/to/tasks", use_color=True)
+    scan_blocked_tasks(tasks_root=[("alpha", "/k/projects/alpha/tasks"),
+                                   ("beta", "/k/projects/beta/tasks")],
+                       use_color=True)
     scan_quarantine(kanban_root="/path/to/kanban", use_color=True, threshold=3)
     scan_rejected(kanban_root="/path/to/kanban", use_color=True)
     scan_stale_working_tasks(tasks_root="/path/to/tasks", use_color=True,
@@ -85,6 +90,19 @@ Usage (import):
     scan_pending_approvals_attention(kanban_root="/path/to/kanban", use_color=True)
     scan_inbox_section(kanban_root="/path/to/kanban", use_color=True)
     scan_needs_operator_section(kanban_root="/path/to/kanban", use_color=True)
+
+Task roots:
+    The blocked, transient and stale-working scanners read one tasks
+    directory, or every project's tasks directory in one call (``--root
+    PROJECT TASKS_DIR`` per project, in display order). Given projects,
+    each task prints as ``<project>: <task id>`` and the section's empty
+    line prints once, only when no project has an item in it.
+
+Projects:
+    The quarantine, rejected-files, pending-approvals, inbox, needs-operator
+    and OVERWATCH scanners walk the projects ``projects.cfg`` registers that
+    have a folder under ``projects/`` (every folder when it registers none),
+    the list the dashboard's halt readers use.
 
 Unreadable inputs:
     A file or directory a scanner cannot read or parse is skipped, and the
@@ -106,7 +124,8 @@ import pathlib
 import re
 import sys
 import time
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 
 # Run by file path (``python3 .../scan_attention.py``) or loaded from a file
 # outside its package, this module has no parent package and the interpreter
@@ -127,7 +146,7 @@ from pgai_agent_kanban.dashboard._rejected import (  # noqa: E402
     quarantined_files,
 )
 from pgai_agent_kanban.dashboard.rejected_listing import RECOVER_HINT  # noqa: E402
-from pgai_agent_kanban.dashboard.scan_human_approvals import reject_command  # noqa: E402
+from pgai_agent_kanban.dashboard.scan_human_approvals import collect_pending_approvals  # noqa: E402
 from pgai_agent_kanban.lib import ini  # noqa: E402
 from pgai_agent_kanban.lib.wake_budget import MAX_TASK_SECONDS_DEFAULT  # noqa: E402
 from pgai_agent_kanban.task_status import read_section, section_lines  # noqa: E402
@@ -218,6 +237,26 @@ def _reports_unreadable(scanner):
 # The earlier name of task_status.section_lines, kept for existing importers.
 _read_section = section_lines
 
+#: What the task scanners accept as their task roots: one tasks directory, or
+#: ``(project, tasks directory)`` pairs scanned in the order given.
+TaskRoots = str | os.PathLike[str] | Sequence[tuple[str, str | os.PathLike[str]]]
+
+
+def _task_roots(tasks_root: TaskRoots) -> list[tuple[str, pathlib.Path]]:
+    """Return ``(project, tasks_dir)`` pairs for a task scanner's *tasks_root*.
+
+    A single path is one root with no project name, so its tasks print
+    without a project prefix; a sequence of pairs is kept in its own order.
+    """
+    if isinstance(tasks_root, (str, os.PathLike)):
+        return [("", pathlib.Path(tasks_root))]
+    return [(name, pathlib.Path(path)) for name, path in tasks_root]
+
+
+def _task_label(project: str, task_id: str) -> str:
+    """``<project>: <task id>``, or the bare task id when *project* is empty."""
+    return f"{project}: {task_id}" if project else task_id
+
 
 def _format_elapsed(secs: int) -> str:
     """Format elapsed seconds as human-readable string."""
@@ -252,7 +291,7 @@ def _is_transient_blocked(status_text: str) -> bool:
 
 
 @_reports_unreadable
-def scan_blocked_tasks(tasks_root: str, use_color: bool) -> None:
+def scan_blocked_tasks(tasks_root: TaskRoots, use_color: bool) -> None:
     """Scan task directories for BLOCKED state and print formatted output.
 
     Called by team/scripts/dashboard/attention.sh's blocked-tasks section.
@@ -262,11 +301,12 @@ def scan_blocked_tasks(tasks_root: str, use_color: bool) -> None:
     in both sections simultaneously.
 
     Args:
-        tasks_root:  Path to the tasks directory to scan.
+        tasks_root:  Path to the tasks directory to scan, or ``(project, tasks_dir)``
+                     pairs scanned in that order: each task then prints as
+                     ``<project>: <task id>``, and the empty line prints once, only
+                     when no root has a task for this section.
         use_color:   When True, emit ANSI color codes and Unicode symbols.
     """
-    tasks_root_path = pathlib.Path(tasks_root)
-
     # ANSI codes
     RESET = "\033[0m" if use_color else ""
     C_RED = "\033[0;31m" if use_color else ""
@@ -279,7 +319,9 @@ def scan_blocked_tasks(tasks_root: str, use_color: bool) -> None:
     found_any = False
     now = int(time.time())
 
-    if tasks_root_path.is_dir():
+    for proj_name, tasks_root_path in _task_roots(tasks_root):
+        if not tasks_root_path.is_dir():
+            continue
         for task_dir in sorted(tasks_root_path.iterdir()):
             if not task_dir.is_dir():
                 continue
@@ -324,7 +366,7 @@ def scan_blocked_tasks(tasks_root: str, use_color: bool) -> None:
             next_step_lines = section_lines(status_text, "Next Recommended Step", max_lines=5)
 
             # Render the blocked task block
-            print(f"\n{ARROW} {C_RED}{C_BOLD}{task_id}{RESET}")
+            print(f"\n{ARROW} {C_RED}{C_BOLD}{_task_label(proj_name, task_id)}{RESET}")
             if blocked_since != "unknown":
                 print(f"  Blocked since: {C_DIM}{blocked_since} ({elapsed_str}){RESET}")
             if reason_lines:
@@ -343,7 +385,7 @@ def scan_blocked_tasks(tasks_root: str, use_color: bool) -> None:
 
 
 @_reports_unreadable
-def scan_transient_tasks(tasks_root: str, use_color: bool) -> None:
+def scan_transient_tasks(tasks_root: TaskRoots, use_color: bool) -> None:
     """Scan task directories for BLOCKED transient API error tasks.
 
     Renders tasks whose Blocked Reason begins with "TRANSIENT API ERROR" and
@@ -352,11 +394,12 @@ def scan_transient_tasks(tasks_root: str, use_color: bool) -> None:
     they do not appear in both sections.
 
     Args:
-        tasks_root:  Path to the tasks directory to scan.
+        tasks_root:  Path to the tasks directory to scan, or ``(project, tasks_dir)``
+                     pairs scanned in that order: each task then prints as
+                     ``<project>: <task id>``, and the empty line prints once, only
+                     when no root has a task for this section.
         use_color:   When True, emit ANSI color codes and Unicode symbols.
     """
-    tasks_root_path = pathlib.Path(tasks_root)
-
     # ANSI codes — cyan/green palette to signal "retryable, not alarming"
     RESET = "\033[0m" if use_color else ""
     C_CYAN = "\033[0;36m" if use_color else ""
@@ -368,7 +411,9 @@ def scan_transient_tasks(tasks_root: str, use_color: bool) -> None:
     found_any = False
     now = int(time.time())
 
-    if tasks_root_path.is_dir():
+    for proj_name, tasks_root_path in _task_roots(tasks_root):
+        if not tasks_root_path.is_dir():
+            continue
         for task_dir in sorted(tasks_root_path.iterdir()):
             if not task_dir.is_dir():
                 continue
@@ -410,7 +455,7 @@ def scan_transient_tasks(tasks_root: str, use_color: bool) -> None:
                 reason_lines = section_lines(status_text, "Blockers", max_lines=3)
 
             # Render the transient task block
-            print(f"\n{ARROW} {C_CYAN}{C_BOLD}{task_id}{RESET}")
+            print(f"\n{ARROW} {C_CYAN}{C_BOLD}{_task_label(proj_name, task_id)}{RESET}")
             if blocked_since != "unknown":
                 print(f"  Transient since: {C_DIM}{blocked_since} ({elapsed_str}){RESET}")
             if reason_lines:
@@ -431,19 +476,24 @@ def scan_transient_tasks(tasks_root: str, use_color: bool) -> None:
 
 
 def _iter_projects(kanban_root: pathlib.Path):
-    """Yield (project_name, project_root) for all registered projects.
+    """Yield (project_name, project_root) for every project the sections list.
 
-    Reads the projects/ layout.  Falls back to treating the kanban
-    root itself as the single project root when projects/ does not exist.
+    The list the dashboard's halt readers use (``halt_scope_projects`` over
+    ``registered_projects``): each project ``projects.cfg`` registers that
+    has a folder under ``projects/``, alphabetically -- or every folder when
+    ``projects.cfg`` registers none. Hidden folders are skipped, as the
+    bash ``projects/*/`` glob skips them. With no ``projects/`` folder
+    nothing is yielded.
     """
-    projects_dir = kanban_root / "projects"
-    if projects_dir.is_dir():
-        for entry in sorted(projects_dir.iterdir()):
-            if entry.is_dir() and not entry.name.startswith("."):
-                yield entry.name, entry
-    else:
-        # Legacy single-project layout
-        yield "pgai-agent-kanban", kanban_root
+    # Imported here, not at module top: main_window imports ops.read, which
+    # imports this module.
+    from pgai_agent_kanban.dashboard.main_window import halt_scope_projects
+    from pgai_agent_kanban.lib.metrics.common import registered_projects
+
+    kanban_root = pathlib.Path(kanban_root)
+    for name in halt_scope_projects(kanban_root, registered_projects(kanban_root)):
+        if not name.startswith("."):
+            yield name, kanban_root / "projects" / name
 
 
 def _scan_state_file(state_file: pathlib.Path, threshold: int) -> list[tuple[str, int, str]]:
@@ -678,7 +728,7 @@ def scan_rejected(kanban_root: str, use_color: bool) -> None:
 
 @_reports_unreadable
 def scan_stale_working_tasks(
-    tasks_root: str,
+    tasks_root: TaskRoots,
     use_color: bool,
     max_task_seconds: int,
 ) -> None:
@@ -697,15 +747,16 @@ def scan_stale_working_tasks(
     (window 2 attention surface) and rendered in window-0 right column.
 
     Args:
-        tasks_root:        Path to the tasks directory to scan.
+        tasks_root:        Path to the tasks directory to scan, or ``(project, tasks_dir)``
+                           pairs scanned in that order: each task then prints as
+                           ``<project>: <task id>``, and the empty line prints once, only
+                           when no root has a task for this section.
         use_color:         When True, emit ANSI color codes and Unicode symbols.
         max_task_seconds:  Age threshold in seconds.  Tasks older than this
                            are highlighted as attention-worthy.
     """
     if max_task_seconds <= 0:
         return
-
-    tasks_root_path = pathlib.Path(tasks_root)
 
     # ANSI codes — same palette as scan_blocked_tasks for visual consistency.
     RESET = "\033[0m" if use_color else ""
@@ -718,7 +769,9 @@ def scan_stale_working_tasks(
     found_any = False
     now = int(time.time())
 
-    if tasks_root_path.is_dir():
+    for proj_name, tasks_root_path in _task_roots(tasks_root):
+        if not tasks_root_path.is_dir():
+            continue
         for task_dir in sorted(tasks_root_path.iterdir()):
             if not task_dir.is_dir():
                 continue
@@ -758,7 +811,7 @@ def scan_stale_working_tasks(
             role = _read_field(status_text, "Role") or ""
 
             role_str = f" [{role}]" if role else ""
-            print(f"\n{CLOCK} {C_YEL}{C_BOLD}{task_id}{RESET}" f"{C_DIM}{role_str}{RESET}")
+            print(f"\n{CLOCK} {C_YEL}{C_BOLD}{_task_label(proj_name, task_id)}{RESET}" f"{C_DIM}{role_str}{RESET}")
             print(
                 f"  Still WORKING since: {C_DIM}{started_at} ({elapsed_str})"
                 f" — age {age_secs}s > threshold {max_task_seconds}s{RESET}"
@@ -778,20 +831,18 @@ def scan_stale_working_tasks(
 # Pending-approvals attention stratum
 # ---------------------------------------------------------------------------
 
-_APPROVAL_PENDING_STATES = frozenset({"WAITING", "BACKLOG"})
-_APPROVAL_SKIP_DIRS = frozenset({"archive", "queues", "plans"})
-
-
 @_reports_unreadable
 def scan_pending_approvals_attention(kanban_root: str, use_color: bool) -> None:
-    """Scan all registered projects for pending HUMAN-APPROVE tasks and render them.
+    """Render every pending HUMAN-APPROVE gate as a needs-human row.
 
-    Renders each pending HUMAN-APPROVE gate task (state WAITING or BACKLOG) as a
-    needs-human row in the attention pane, using the raised-hand (✋) class and a
-    project label.  Designed to appear above the OVERWATCH ledger in attention.sh.
-
-    Each pending gate is identified by a task ID that starts with "HUMAN-APPROVE"
-    under any registered project's tasks/ directory.
+    The gates are the ones ``scan_human_approvals.collect_pending_approvals``
+    returns -- the same list the human-review window, the status line's
+    APPROVAL count and GET /approvals read: a WAITING or BACKLOG gate of a
+    project this pane lists that still counts for its version's cut (a gate
+    a cancel retired is not pending). Each row uses the raised-hand (✋)
+    class and a project label, and the section is designed to appear above
+    the OVERWATCH ledger in attention.sh. A gate file that cannot be read
+    adds to the section's ``unreadable:`` line.
 
     Output format per gate (with color):
         ✋  HUMAN-APPROVE-v1.10.0-001  [proj-name]
@@ -806,71 +857,26 @@ def scan_pending_approvals_attention(kanban_root: str, use_color: bool) -> None:
         kanban_root: Path to the kanban root directory.
         use_color:   When True, emit ANSI color codes and Unicode symbols.
     """
-    kanban_root_path = pathlib.Path(kanban_root)
-
     # ANSI codes — same palette as scan_blocked_tasks for visual consistency.
     RESET = "\033[0m" if use_color else ""
     C_RED = "\033[0;31m" if use_color else ""
     C_BOLD = "\033[1m" if use_color else ""
     C_DIM = "\033[2m" if use_color else ""
     C_CYAN = "\033[0;36m" if use_color else ""
-    C_YEL = "\033[0;33m" if use_color else ""
     C_GRN = "\033[0;32m" if use_color else ""
     HAND = "✋" if use_color else "!"  # ✋ raised hand
 
-    found_any = False
+    pending = collect_pending_approvals(kanban_root, on_unreadable=_note_unreadable)
+    for gate in pending:
+        # Header row: ✋ task-id [project]
+        print(f"\n{HAND} {C_RED}{C_BOLD}{gate['task_id']}{RESET}" f"  {C_DIM}[{gate['project']}]{RESET}")
+        print(f"   RC: {C_CYAN}{gate['rc']}{RESET}" f"   state: {C_DIM}{gate['state']}{RESET}")
+        # Approve / reject commands
+        print(f"   {C_GRN}Approve:{RESET}  {gate['approve_cmd']}")
+        print(f"   {C_RED}Reject: {RESET}  {gate['reject_cmd']}")
+        print("")
 
-    for proj_name, proj_root in _iter_projects(kanban_root_path):
-        tasks_dir = proj_root / "tasks"
-        if not tasks_dir.is_dir():
-            continue
-
-        for task_dir in sorted(tasks_dir.iterdir()):
-            if not task_dir.is_dir():
-                continue
-            task_id = task_dir.name
-            if task_id in _APPROVAL_SKIP_DIRS:
-                continue
-            if not task_id.startswith("HUMAN-APPROVE"):
-                continue
-
-            status_file = task_dir / "status.md"
-            if not status_file.is_file():
-                continue
-
-            try:
-                status_text = status_file.read_text(errors="replace")
-            except OSError as exc:
-                _note_unreadable(status_file, exc)
-                continue
-
-            state = _read_field(status_text, "State").upper()
-            if state not in _APPROVAL_PENDING_STATES:
-                continue
-
-            found_any = True
-
-            # Read release version from README for context label.
-            readme_file = task_dir / "README.md"
-            release_ver = task_id  # fallback
-            if readme_file.is_file():
-                try:
-                    readme_text = readme_file.read_text(errors="replace")
-                    rv = _read_field(readme_text, "Release Version")
-                    if rv:
-                        release_ver = rv
-                except OSError as exc:
-                    _note_unreadable(readme_file, exc)
-
-            # Header row: ✋ task-id [project]
-            print(f"\n{HAND} {C_RED}{C_BOLD}{task_id}{RESET}" f"  {C_DIM}[{proj_name}]{RESET}")
-            print(f"   RC: {C_CYAN}{release_ver}{RESET}" f"   state: {C_DIM}{state}{RESET}")
-            # Approve / reject commands
-            print(f"   {C_GRN}Approve:{RESET}  " f"scripts/close.sh --project {proj_name} --key {task_id}")
-            print(f"   {C_RED}Reject: {RESET}  {reject_command(proj_name, task_id)}")
-            print("")
-
-    if not found_any:
+    if not pending:
         print(f"\n  {C_DIM}(no pending approvals){RESET}")
     print("")
 
@@ -1100,6 +1106,47 @@ _OVERWATCH_NEEDS_HUMAN_ACTIONS = frozenset(
     }
 )
 
+#: The entry types the OVERWATCH section shows; "info" records never are.
+_OVERWATCH_SHOWN_TYPES = frozenset({"TRANSIENT", "needs-human"})
+
+#: How much older than the newest record of its project's actions.log a shown
+#: entry may be before it leaves the section.
+_OVERWATCH_ENTRY_WINDOW = timedelta(days=7)
+
+
+def _record_time(timestamp: str) -> datetime | None:
+    """An actions.log record's timestamp as an aware datetime (UTC when it names no zone), or None when unreadable."""
+    try:
+        moment = datetime.fromisoformat(timestamp.strip())
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def _overwatch_section_entries(entries: list[dict], max_entries: int) -> list[dict]:
+    """The entries the OVERWATCH section shows for one project, newest first.
+
+    *entries* is the project's whole actions.log, newest first, as
+    ``_parse_overwatch_action_log`` returns it. Kept are the TRANSIENT and
+    needs-human entries no more than ``_OVERWATCH_ENTRY_WINDOW`` older than
+    the newest record of any type, however many routine records follow
+    them; an entry whose timestamp cannot be read is never dropped for its
+    age. At most *max_entries* are returned (0: no limit).
+    """
+    times = [moment for moment in (_record_time(entry["timestamp"]) for entry in entries) if moment is not None]
+    cutoff = max(times) - _OVERWATCH_ENTRY_WINDOW if times else None
+    shown: list[dict] = []
+    for entry in entries:
+        if entry["type"] not in _OVERWATCH_SHOWN_TYPES:
+            continue
+        moment = _record_time(entry["timestamp"])
+        if cutoff is not None and moment is not None and moment < cutoff:
+            continue
+        shown.append(entry)
+        if max_entries > 0 and len(shown) >= max_entries:
+            break
+    return shown
+
 
 # ---------------------------------------------------------------------------
 # In-progress resolution marker / Decision-event readers.
@@ -1306,8 +1353,13 @@ def scan_overwatch_section(
     error, "needs-human" for anomalies that require operator attention (ceiling
     reached, bug filed, etc.), and "info" for routine sweep events.
 
-    Only TRANSIENT and needs-human entries are rendered; info entries
-    (sweep-start, sweep-end, check-ok) are suppressed in the display.
+    Only TRANSIENT and needs-human entries are rendered, newest first and
+    at most *max_entries* per project, however many info entries
+    (sweep-start, sweep-end, check-ok) follow them; info entries are
+    suppressed in the display. An entry leaves the section once it is more
+    than seven days older than the newest record in its project's
+    actions.log; one whose timestamp cannot be read is never dropped for
+    its age.
 
     Also renders, per project, at most one of:
 
@@ -1335,7 +1387,8 @@ def scan_overwatch_section(
     Args:
         kanban_root:  Path to the kanban root directory.
         use_color:    When True, emit ANSI color codes and Unicode symbols.
-        max_entries:  Maximum action log entries to read per project (default 50).
+        max_entries:  Maximum TRANSIENT and needs-human entries shown per
+                      project (default 50; 0 shows every one in the window).
     """
     kanban_root_path = pathlib.Path(kanban_root)
 
@@ -1363,10 +1416,8 @@ def scan_overwatch_section(
                 decision = candidate
 
         log_path = proj_root / "overwatch" / "actions.log"
-        entries = _parse_overwatch_action_log(log_path, max_entries)
-
-        # Keep only TRANSIENT and needs-human entries for display.
-        visible = [e for e in entries if e["type"] in ("TRANSIENT", "needs-human")]
+        # The whole log: routine records must not use up the section's limit.
+        visible = _overwatch_section_entries(_parse_overwatch_action_log(log_path, 0), max_entries)
         if not (resolving or decision or visible):
             continue
 
@@ -1431,6 +1482,35 @@ def scan_overwatch_section(
 # ---------------------------------------------------------------------------
 
 
+def _add_task_root_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the task scanners' root arguments: one TASKS_ROOT, or --root pairs."""
+    parser.add_argument(
+        "tasks_root",
+        nargs="?",
+        default=None,
+        help="Path to one tasks directory to scan; its tasks print without a project prefix.",
+    )
+    parser.add_argument(
+        "--root",
+        dest="roots",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("PROJECT", "TASKS_DIR"),
+        help=(
+            "A project's tasks directory, repeated once per project in display order; "
+            "each task prints as '<project>: <task id>' and the section's empty line prints once."
+        ),
+    )
+
+
+def _task_roots_from_args(args: argparse.Namespace) -> TaskRoots:
+    """The task roots one scanner call reads: TASKS_ROOT first, then each --root pair."""
+    roots: list[tuple[str, str]] = [] if args.tasks_root is None else [("", args.tasks_root)]
+    roots.extend((name, path) for name, path in args.roots)
+    return roots
+
+
 def main() -> None:
     """CLI entry point: select blocked-tasks, quarantine, or rejected-files scanner."""
     parser = argparse.ArgumentParser(
@@ -1446,10 +1526,7 @@ def main() -> None:
         "blocked-tasks",
         help="Scan task directories for BLOCKED state.",
     )
-    p_blocked.add_argument(
-        "tasks_root",
-        help="Path to the tasks directory to scan.",
-    )
+    _add_task_root_arguments(p_blocked)
     color_group_b = p_blocked.add_mutually_exclusive_group()
     color_group_b.add_argument(
         "--color",
@@ -1529,10 +1606,7 @@ def main() -> None:
             "watchdog kill lands."
         ),
     )
-    p_stale.add_argument(
-        "tasks_root",
-        help="Path to the tasks directory to scan.",
-    )
+    _add_task_root_arguments(p_stale)
     color_group_s = p_stale.add_mutually_exclusive_group()
     color_group_s.add_argument(
         "--color",
@@ -1568,10 +1642,7 @@ def main() -> None:
             "and will be auto-retried on the next wake."
         ),
     )
-    p_transient.add_argument(
-        "tasks_root",
-        help="Path to the tasks directory to scan.",
-    )
+    _add_task_root_arguments(p_transient)
     color_group_t = p_transient.add_mutually_exclusive_group()
     color_group_t.add_argument(
         "--color",
@@ -1705,13 +1776,13 @@ def main() -> None:
         type=int,
         default=50,
         metavar="N",
-        help=("Maximum action log entries to read per project (default: 50). " "0 means unlimited."),
+        help="Maximum TRANSIENT and needs-human entries shown per project (default: 50). 0 means no limit.",
     )
 
     args = parser.parse_args()
 
     if args.command == "blocked-tasks":
-        scan_blocked_tasks(tasks_root=args.tasks_root, use_color=args.use_color)
+        scan_blocked_tasks(tasks_root=_task_roots_from_args(args), use_color=args.use_color)
     elif args.command == "quarantine":
         scan_quarantine(
             kanban_root=args.kanban_root,
@@ -1722,12 +1793,12 @@ def main() -> None:
         scan_rejected(kanban_root=args.kanban_root, use_color=args.use_color)
     elif args.command == "stale-working-tasks":
         scan_stale_working_tasks(
-            tasks_root=args.tasks_root,
+            tasks_root=_task_roots_from_args(args),
             use_color=args.use_color,
             max_task_seconds=args.max_task_seconds,
         )
     elif args.command == "transient-tasks":
-        scan_transient_tasks(tasks_root=args.tasks_root, use_color=args.use_color)
+        scan_transient_tasks(tasks_root=_task_roots_from_args(args), use_color=args.use_color)
     elif args.command == "pending-approvals":
         scan_pending_approvals_attention(
             kanban_root=args.kanban_root,

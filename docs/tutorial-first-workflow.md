@@ -22,17 +22,23 @@ runs ON a type. We create one of each.
 
 ## Step 1 — Scaffold the type
 
+Every step runs from the kanban root (`~/pgai_agent_kanban` on a default
+install):
+
 ```bash
+cd ~/pgai_agent_kanban
 python3 -m pgai_agent_kanban.workflows.create_new_workflow \
     --name bulletin \
     --description "Dated one-page bulletins written by WRITER; no git, no versions consumed" \
     --version-semantics label \
     --git-mode none \
     --finalize report \
-    --agents pm,writer
+    --agents pm,writer \
+    --workflows-dir "$PWD/workflows"
 ```
 
-The generator writes `$KANBAN_ROOT/workflows/bulletin/` with a manifest
+`--workflows-dir` names the output folder, so nothing needs exporting first.
+The generator writes `workflows/bulletin/` with a manifest
 (`status = scaffold`), eight hook stubs that fail loudly, and a
 self-contained contract-check script. Nothing can route work to it yet — scaffold-status
 types are discovered but refused.
@@ -44,39 +50,45 @@ the shipped `testing-only` plugin is your reference (it is one notch
 richer: it uses read-only git; you use none). For `bulletin`, the
 eight hooks reduce to:
 
-- `wf_version_semantics` → echo `label`
+- `wf_resolve_target_version` → echo the label from the requirement
+  verbatim (labels are names, not numbers — nothing is consumed)
 - `wf_git_mode` → echo `none` (the engine skips worktree creation
   entirely — WRITER works in its task folder)
-- `wf_agents` → echo `pm,writer`
+- `wf_pre_task` / `wf_post_task` → no-ops (exit 0)
 - `wf_finalize` → the report hook: the terminal ticket's deliverable
   IS the finalize artifact, written to
   `projects/<name>/artifacts/<label>-<slug>.md`
-- `resolve_target_version` → echo the label from the requirement
-  verbatim (labels are names, not numbers — nothing is consumed)
-- `pre_task` / `post_task` → no-ops (exit 0)
-- `dashboard_render` → the default renderer (delete the stub body,
+- `wf_agents` → echo `pm,writer`
+- `wf_bundle_source_branch` → echo `main` (bundles target the main
+  branch and there are no RC branches, as in `testing-only`)
+- `wf_dashboard_render` → the default renderer (delete the stub body,
   return 0)
+
+The `label` version semantics come from the manifest
+(`--version-semantics label` in Step 1), not from a hook.
 
 Copy the testing-only hook bodies, delete the worktree-related lines,
 run `bash -n workflow.sh` until clean.
 
-## Step 3 — Validate
+## Step 3 — Flip it to ready
+
+Edit `workflows/bulletin/workflow.cfg`: `status = scaffold` →
+`status = ready`. The validator refuses any type still at `scaffold`,
+so the flip comes before validation. (This flip is deliberately
+manual — a human decides when a type is real.)
+
+## Step 4 — Validate
 
 ```bash
 scripts/validate-workflow.sh --type bulletin
 ```
 
-Iterate until exit 0. The validator checks the manifest schema, hook
-presence, capability coherence (e.g. `finalize = report` with a
-roster whose terminal agent can write one), and the fail-closed
-contract.
-
-## Step 4 — Flip it live
-
-Edit `workflows/bulletin/workflow.cfg`: `status = scaffold` →
-`status = ready`. The dispatcher will now route real requirements to
-it. (This flip is deliberately manual — a human decides when a type
-is real.)
+Iterate until exit 0. The validator checks the manifest (including
+`status = ready`), that all eight hooks are defined, that no hook still
+carries the generator's `NOT IMPLEMENTED` stub, and that the capability
+values are allowed ones. A `ready` type whose hooks are not finished
+still fails here. Nothing routes work to the type until a project names
+it (Step 5) and a requirement is dropped (Step 6).
 
 ## Step 5 — A project for it
 
@@ -108,7 +120,7 @@ bulletin
 false
 
 ## Human Approval Required
-none
+auto
 
 ## Summary
 Produce a one-page dated bulletin on the current Bitcoin price.

@@ -488,10 +488,14 @@ def _git_ok(repo: str, args: list[str]) -> bool:
 
 
 def _git_branches(repo: str, pattern: str) -> list[str]:
-    """``git branch --list <pattern>`` names, with the leading marker columns removed."""
+    """Plain names of the local branches matching *pattern*.
+
+    Git prints the names itself (``--format=%(refname:short)``), so a branch checked out here or in another
+    worktree carries no ``*`` or ``+`` marker.
+    """
     try:
         done = subprocess.run(
-            ["git", "-C", repo, "branch", "--list", pattern],
+            ["git", "-C", repo, "branch", "--list", pattern, "--format=%(refname:short)"],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -499,14 +503,7 @@ def _git_branches(repo: str, pattern: str) -> list[str]:
         )
     except OSError:
         return []
-    branches = []
-    for branch in done.stdout.splitlines():
-        branch = branch[2:] if branch.startswith("  ") else branch
-        branch = branch[1:] if branch.startswith(" ") else branch
-        branch = branch[2:] if branch.startswith("* ") else branch
-        if branch:
-            branches.append(branch)
-    return branches
+    return [branch.strip() for branch in done.stdout.splitlines() if branch.strip()]
 
 
 def _branch_prefix(project: str, cfg: pathlib.Path, err: TextIO) -> str:
@@ -584,10 +581,11 @@ def _bundled_ids(req_file: pathlib.Path) -> list[str]:
     """The BUG-/PRIORITY- ids under ``## Bundled Items``, first match per line, deduplicated.
 
     The section is read by :func:`task_status.read_section`: it ends at the
-    next level-2 heading, and a ``###`` subheading stays inside it.
+    next level-2 heading, a ``###`` subheading stays inside it, and a
+    heading inside a closed fenced code block is a sample, not the section.
     """
     ids: list[str] = []
-    for line in (read_section(req_file.read_text(), "Bundled Items") or "").split("\n"):
+    for line in (read_section(req_file.read_text(), "Bundled Items", closed_fences=True) or "").split("\n"):
         m = _BUNDLE_REF_PAT.search(line)
         if m:
             ident = m.group(1)

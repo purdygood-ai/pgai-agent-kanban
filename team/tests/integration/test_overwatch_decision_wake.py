@@ -132,7 +132,9 @@ class _Kanban:
         self.root = tmp_path / "kanban"
         for sub in ("tmp", "locks", "logs"):
             (self.root / sub).mkdir(parents=True)
-        (self.root / "kanban.cfg").write_text("[wake]\n", encoding="utf-8")
+        # A valid ship posture keeps the sweep's ship-posture question out of
+        # the inbox, so it holds only what the decision wake parks there.
+        (self.root / "kanban.cfg").write_text("[wake]\n\n[release]\nship_posture = matrix\n", encoding="utf-8")
         (self.root / "projects.cfg").write_text("", encoding="utf-8")
         (tmp_path / "home").mkdir()
 

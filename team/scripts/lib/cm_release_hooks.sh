@@ -31,6 +31,8 @@
 # the release's rights only when the project opts in. Without it an in-repo
 # hook is reported as found and not allowed, never run or refused. An allowed
 # in-repo hook's resolution line names its repository path and git blob id.
+# The key accepts true or false exactly; any other value ('True', 'yes', 'on')
+# is refused on stderr naming the key, the value and the file, and reads false.
 #
 # Hook execution is delegated to _run_release_hook (defined in
 # lib/cm/release_hook_runner.sh for release.sh's callers) and to
@@ -113,6 +115,15 @@
 #       blob <id>") and CM_RESOLVED_HOOK_ORIGIN_FOR (the path it describes)
 #       when an allowed in-repo hook resolves; both are "" otherwise.
 #
+#       Records where a hook kept in the repository (tier (a)-relative or
+#       tier (c)) is fixed: CM_RESOLVED_HOOK_REPO_PATH (the repository path
+#       of the file that supplies its content: a symlink's committed target),
+#       CM_RESOLVED_HOOK_REF (the ref it was read from, "" for the working
+#       copy), CM_RESOLVED_HOOK_DEV_TREE and CM_RESOLVED_HOOK_RECORD_FOR (the
+#       resolved path the record describes). All four are "" for a
+#       kanban-side hook, a hook at an absolute path, or no hook.
+#       cm_hook_fix_text builds a failure's words from this record.
+#
 #       Sets the global variable CM_RESOLVED_HOOK_IS_TEMP to "1" when
 #       CM_RESOLVED_HOOK_PATH points at a materialized temp file (resolved from
 #       rc_branch's git tree) that the caller should remove after running the
@@ -122,7 +133,10 @@
 #       and (c) resolve against.  Omit for legacy filesystem-based resolution.
 #
 #       Required-flag enforcement: reads cm_release_<phase>_hook_required from
-#       project.cfg.  When true and no hook is found at any tier, calls cm_halt
+#       project.cfg, which accepts true or false exactly (blank or absent is
+#       false); any other value is refused on stderr naming the key, the value
+#       and the file, and reads as required.  When required and no hook is
+#       found at any tier, calls cm_halt
 #       (which the caller must have defined before sourcing this library) with a
 #       message naming the phase, all three searched locations, and the config key.
 #       cm_halt is expected to exit non-zero.  The deep-verify phase has no
@@ -163,10 +177,17 @@
 #                 nor PGAI_AGENT_KANBAN_ROOT_PATH is set (caller must halt)
 #         exits — when required=true and no hook found (via cm_halt)
 #
+#   cm_hook_fix_text <hook_path> [branch]
+#
+#       Sets CM_HOOK_FIX_WHERE and CM_HOOK_FIX_STEPS, the words a failure of
+#       the hook resolved at <hook_path> uses to say which file to fix and
+#       where the fix lands; see the function's own header.
+#
 # Dependencies (must be sourced by the caller before sourcing this file)
 # ----------------------------------------------------------------------
-#   team/scripts/lib/project_paths.sh  — provides _pp_project_cfg_file,
-#                                        _pp_read_cfg_key, pp_project_root
+#   team/scripts/lib/project_paths.sh  — provides _pp_kanban_root,
+#                                        _pp_project_cfg_file, _pp_read_cfg_key,
+#                                        pp_project_root, pp_hook_flag
 #
 # The caller (release.sh / cm/ship.py's resolver child) must also define
 # cm_halt <error_key> <message> <remedy> (the dual-channel error contract —
@@ -176,7 +197,7 @@
 # Source order
 # ------------
 #   source project_paths.sh          # first
-#   source projects.sh               # provides projects_resolve_release_hook_path (optional)
+#   source projects.sh               # optional; cm_resolve_and_enforce_hook does not need it
 #   source cm_release_hooks.sh       # last
 # temp.sh (pgai_mktemp) is self-sourced below when not already loaded.
 
@@ -486,8 +507,8 @@ _creh_file_blob_id() {
 #   explicit), then one "also found, not used" line per hidden lower-tier copy.
 #
 # Returns 0 on success, 1 on non-executable in-repo hook or no kanban root set.
-# Calls cm_halt (and therefore does not return) when required=true and no hook
-# found; the deep-verify phase has no required key and never calls it.
+# Calls cm_halt (and therefore does not return) when the phase reads as required
+# and no hook is found; the deep-verify phase has no required key and never calls it.
 # ---------------------------------------------------------------------------
 cm_resolve_and_enforce_hook() {
     local _creh_project_name="${1:?cm_resolve_and_enforce_hook: project_name is required}"
@@ -514,6 +535,14 @@ cm_resolve_and_enforce_hook() {
 
     # Default the source tier; set below when a hook resolves.
     CM_RESOLVED_HOOK_SOURCE=""
+
+    # Default the record of where a hook kept in the repository is fixed;
+    # set below when tier (a)-relative or tier (c) supplies the hook.
+    CM_RESOLVED_HOOK_REPO_PATH=""
+    CM_RESOLVED_HOOK_REF=""
+    CM_RESOLVED_HOOK_DEV_TREE=""
+    CM_RESOLVED_HOOK_RECORD_FOR=""
+    local _creh_repo_path="" _creh_repo_ref=""
 
     # Validate phase; it names the tier (a) key and the tier (b)/(c) file.
     local _creh_field_name
@@ -593,6 +622,8 @@ cm_resolve_and_enforce_hook() {
                 _creh_source_label="cfg (${_creh_rc_branch})"
                 _creh_resolved_tier="cfg"
                 _creh_cfg_repo_path="$_CREH_GIT_RESOLVED_TARGET"
+                _creh_repo_path="$_CREH_GIT_RESOLVED_TARGET"
+                _creh_repo_ref="$_creh_rc_branch"
                 CM_RESOLVED_HOOK_IS_TEMP="1"
             fi
             # else: the RC branch's tree does not contain this path — treat as
@@ -605,6 +636,7 @@ cm_resolve_and_enforce_hook() {
                 _creh_resolved_path="$_creh_fs_path"
                 _creh_source_label="cfg"
                 _creh_resolved_tier="cfg"
+                _creh_repo_path="${_creh_cfg_raw#./}"
             fi
         fi
     fi
@@ -623,19 +655,22 @@ cm_resolve_and_enforce_hook() {
 
     # ---------------------------------------------------------------------------
     # Tier (c): in-repo <dev_tree_path>/.pgai/hooks/<hook file>
-    # Consulted only when project.cfg [hooks] allow_in_repo_hooks is true
-    # (case ignored; absent or any other value is false). A hook found there
-    # without that allowance is never run, made executable or refused: it is
-    # named on the resolution line as found and not allowed.
+    # Consulted only when project.cfg [hooks] allow_in_repo_hooks is true.
+    # Blank or absent is false; any value other than true or false is refused
+    # by pp_hook_flag and reads false. A hook found there without that
+    # allowance is never run, made executable or refused: it is named on the
+    # resolution line as found and not allowed.
     # ---------------------------------------------------------------------------
     local _creh_in_repo_refused=""
     local _creh_in_repo_origin=""
     local _creh_in_repo_relpath=".pgai/hooks/${_creh_hook_file}"
     local _creh_in_repo_allowed="false"
+    local _creh_in_repo_allow_raw=""
     if [[ -n "$_creh_cfg_file" && -f "$_creh_cfg_file" ]]; then
-        _creh_in_repo_allowed="$(_pp_read_cfg_key "$_creh_cfg_file" "hooks" "allow_in_repo_hooks" "false")"
+        _creh_in_repo_allow_raw="$(_pp_read_cfg_key "$_creh_cfg_file" "hooks" "allow_in_repo_hooks" "")"
+        _creh_in_repo_allowed="$(pp_hook_flag "$_creh_in_repo_allow_raw" "allow_in_repo_hooks" "$_creh_cfg_file" \
+            false "an in-repo ${_creh_phase} hook is not run" "$_creh_project_name")"
     fi
-    _creh_in_repo_allowed="${_creh_in_repo_allowed,,}"
     if [[ -z "$_creh_resolved_path" ]]; then
         if [[ "$_creh_in_repo_allowed" != "true" ]]; then
             if [[ -n "$_creh_rc_branch" ]]; then
@@ -658,6 +693,8 @@ cm_resolve_and_enforce_hook() {
                 _creh_resolved_path="$_CREH_GIT_RESOLVED_FILE"
                 _creh_source_label="in-repo (${_creh_rc_branch})"
                 _creh_resolved_tier="in-repo"
+                _creh_repo_path="$_CREH_GIT_RESOLVED_TARGET"
+                _creh_repo_ref="$_creh_rc_branch"
                 CM_RESOLVED_HOOK_IS_TEMP="1"
                 _creh_in_repo_origin="${_CREH_GIT_RESOLVED_TARGET} on ${_creh_rc_branch}, blob $(_creh_ref_blob_id "$_creh_dev_tree_path" "$_creh_rc_branch" "$_CREH_GIT_RESOLVED_TARGET")"
             fi
@@ -685,6 +722,7 @@ cm_resolve_and_enforce_hook() {
                 _creh_resolved_path="$_creh_in_repo"
                 _creh_source_label="in-repo"
                 _creh_resolved_tier="in-repo"
+                _creh_repo_path="$_creh_in_repo_relpath"
                 _creh_in_repo_origin="${_creh_in_repo}, blob $(_creh_file_blob_id "$_creh_dev_tree_path" "$_creh_in_repo")"
             fi
         fi
@@ -743,12 +781,15 @@ cm_resolve_and_enforce_hook() {
     # ---------------------------------------------------------------------------
     # Required-flag enforcement
     # ---------------------------------------------------------------------------
+    # The same reading as pp_hook_required: true and false as written, blank
+    # or absent false, and any other value refused and read as required.
     local _creh_required="false"
+    local _creh_required_raw=""
     if [[ -n "$_creh_required_field_name" && -n "$_creh_cfg_file" && -f "$_creh_cfg_file" ]]; then
-        _creh_required="$(_pp_read_cfg_key "$_creh_cfg_file" "hooks" "$_creh_required_field_name" "false")"
+        _creh_required_raw="$(_pp_read_cfg_key "$_creh_cfg_file" "hooks" "$_creh_required_field_name" "")"
+        _creh_required="$(pp_hook_flag "$_creh_required_raw" "$_creh_required_field_name" "$_creh_cfg_file" \
+            true "the ${_creh_phase} phase halts when no hook is found at any tier" "$_creh_project_name")"
     fi
-    # Normalize to lowercase
-    _creh_required="${_creh_required,,}"
 
     if [[ -z "$_creh_resolved_path" && "$_creh_required" == "true" ]]; then
         # Compute the three searched locations for the HALT message
@@ -763,16 +804,25 @@ cm_resolve_and_enforce_hook() {
         local _creh_loc_inrepo_qualifier=" (dev tree working copy)"
         [[ -n "$_creh_rc_branch" ]] && _creh_loc_inrepo_qualifier=" (as of ${_creh_rc_branch})"
 
+        # The required value as written; a refused spelling is named as such,
+        # never as true.
+        local _creh_required_said="$_creh_required_raw"
+        [[ "$_creh_required_raw" == "true" ]] \
+            || _creh_required_said="${_creh_required_raw} (not true or false, so read as required)"
+
         local _creh_halt_refused="" _creh_halt_allow=""
         if [[ -n "$_creh_in_repo_refused" ]]; then
-            _creh_halt_refused=" An in-repo hook exists at ${_creh_in_repo_refused} but was not run: project.cfg [hooks] allow_in_repo_hooks is not true."
+            local _creh_allow_said="is not true"
+            [[ -z "$_creh_in_repo_allow_raw" || "$_creh_in_repo_allow_raw" == "false" ]] \
+                || _creh_allow_said="is '${_creh_in_repo_allow_raw}', not true or false, so it reads as false"
+            _creh_halt_refused=" An in-repo hook exists at ${_creh_in_repo_refused} but was not run: project.cfg [hooks] allow_in_repo_hooks ${_creh_allow_said}."
             _creh_halt_allow=" or set allow_in_repo_hooks = true under [hooks] in project.cfg to run the in-repo hook found,"
         fi
 
         CM_RESOLVED_HOOK_PATH=""
         cm_halt \
             "cm-release.hook-required-missing.${_creh_phase}" \
-            "HALT before ${_creh_phase} phase: ${_creh_required_field_name}=true but no hook was found at any tier. Searched: (cfg) ${_creh_loc_cfg}; (kanban-side) ${_creh_loc_kanban}; (in-repo) ${_creh_loc_inrepo}${_creh_loc_inrepo_qualifier}.${_creh_halt_refused}" \
+            "HALT before ${_creh_phase} phase: ${_creh_required_field_name}=${_creh_required_said} but no hook was found at any tier. Searched: (cfg) ${_creh_loc_cfg}; (kanban-side) ${_creh_loc_kanban}; (in-repo) ${_creh_loc_inrepo}${_creh_loc_inrepo_qualifier}.${_creh_halt_refused}" \
             "Add the hook at one of the searched locations above,${_creh_halt_allow} or set ${_creh_required_field_name}=false in project.cfg, then re-run the release script."
         # cm_halt calls exit; we never return here.
         return 1
@@ -805,5 +855,53 @@ cm_resolve_and_enforce_hook() {
         CM_RESOLVED_HOOK_ORIGIN="in-repo ${_creh_in_repo_origin}"
         CM_RESOLVED_HOOK_ORIGIN_FOR="$_creh_resolved_path"
     fi
+    if [[ -n "$_creh_repo_path" ]]; then
+        CM_RESOLVED_HOOK_REPO_PATH="$_creh_repo_path"
+        CM_RESOLVED_HOOK_REF="$_creh_repo_ref"
+        CM_RESOLVED_HOOK_DEV_TREE="$_creh_dev_tree_path"
+        CM_RESOLVED_HOOK_RECORD_FOR="$_creh_resolved_path"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# cm_hook_fix_text <hook_path> [branch]
+#
+# Sets the words a failure of the hook resolved at <hook_path> uses to say
+# which file to fix and where the fix lands, from the record
+# cm_resolve_and_enforce_hook made for that path:
+#   CM_HOOK_FIX_WHERE — the file, for a Cause(s) line.
+#   CM_HOOK_FIX_STEPS — a clause that starts with "fix", for a remedy.
+#
+# A hook kept in the repository, read from a ref or given a [branch] to
+# commit on ([branch] defaults to the ref it was read from): the copy that
+# ran is gone, so WHERE is "<repo path> on <branch> in the dev tree <dev
+# tree>" and says a fix is seen once it is committed on <branch>, and STEPS
+# checks <branch> out in the dev tree, fixes the file and
+# commits it on <branch>, every command runnable as printed, and says that
+# an uncommitted fix, or one on another branch, is not seen. Any other hook
+# (kanban-side, an absolute path, one read from the working copy with no
+# [branch]): WHERE is <hook_path> and STEPS "fix the underlying cause inside
+# <hook_path>". Always returns 0.
+# ---------------------------------------------------------------------------
+cm_hook_fix_text() {
+    local _hf_path="$1" _hf_branch="${2:-}" _hf_repo="" _hf_dev=""
+    if [[ -n "$_hf_path" && "${CM_RESOLVED_HOOK_RECORD_FOR:-}" == "$_hf_path" ]]; then
+        _hf_repo="${CM_RESOLVED_HOOK_REPO_PATH:-}"
+        _hf_dev="${CM_RESOLVED_HOOK_DEV_TREE:-}"
+        [[ -n "$_hf_branch" ]] || _hf_branch="${CM_RESOLVED_HOOK_REF:-}"
+    fi
+    if [[ -z "$_hf_repo" || -z "$_hf_branch" || -z "$_hf_dev" ]]; then
+        CM_HOOK_FIX_WHERE="$_hf_path"
+        CM_HOOK_FIX_STEPS="fix the underlying cause inside ${_hf_path}"
+        return 0
+    fi
+    local _hf_q_dev _hf_q_branch _hf_q_repo
+    _hf_q_dev="$(printf '%q' "$_hf_dev")"
+    _hf_q_branch="$(printf '%q' "$_hf_branch")"
+    _hf_q_repo="$(printf '%q' "$_hf_repo")"
+    CM_HOOK_FIX_WHERE="${_hf_repo} on ${_hf_branch} in the dev tree ${_hf_dev} (a fix is seen once it is committed on ${_hf_branch})"
+    # Each command stands between spaces, so it can be copied and run as printed.
+    CM_HOOK_FIX_STEPS="fix ${_hf_repo} on ${_hf_branch}, the branch the hook is read from, not the copy that ran (it is removed): 1) git -C ${_hf_q_dev} checkout ${_hf_q_branch} 2) edit ${_hf_q_repo} in ${_hf_q_dev} 3) git -C ${_hf_q_dev} commit -m $(_creh_quote_message "Fix release hook ${_hf_repo}") -- ${_hf_q_repo} (an uncommitted fix, or one on another branch, is not seen)"
     return 0
 }

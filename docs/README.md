@@ -19,6 +19,7 @@ front of you.
 | [read-order-manifests.md](read-order-manifests.md) | The per-role governance manifests (`read-order/<role>.txt`): format, resolution, the composer contract, the byte budgets, and how to add or remove a document from a role's wake. |
 | [pseudocron.md](pseudocron.md) | Run the chain on a host where cron is unavailable or unwanted. |
 | [docker.md](docker.md) | Run the kanban in a container workspace (Debian, Rocky Linux 9 and claude-abliterated flavors), and what the container does and does not isolate. |
+| [private-models.md](private-models.md) | Point the Claude or Codex CLI at a model server of your own: what to set and in which file, what leaves the machine, and how to check it. |
 | [codex-known-issues.md](codex-known-issues.md) | Rough edges in the experimental Codex/OpenAI lane. |
 | [po-briefs.md](po-briefs.md) | The PO agent's operator guide — briefs, draft mode, batch workflow. |
 | [overwatch.md](overwatch.md) | OVERWATCH condensed: the decision wake (verb, inbox, runaway, none), the operator inbox, the runaway detector, HALT provenance and chain-HALT clearing. |
@@ -30,7 +31,7 @@ front of you.
 | [public-contract.md](public-contract.md) | Stable-surface guarantees: what changes only with a major version. |
 | [coding-standards.md](coding-standards.md) | The authoritative coding-standards directives — every code-producing role in the shop, and every project the kanban builds, follows this list. |
 | [test-authoring-guidelines.md](test-authoring-guidelines.md) | How tests in this kanban are written and judged: the six authoring anti-patterns, the contracts binding a test that reaches outside its own process, the skip-cites-a-real-bug rule, the test-fidelity checklist, the canonical live-install safety rule for state-mutating scripts an agent invokes by hand, and the two gated test scripts. Agent-facing; named from `team/roles/TESTER.md` and `team/roles/CODER.md`. |
-| [inherited-environment-exposure-survey.md](inherited-environment-exposure-survey.md) | How widely the inherited-subprocess-environment shape appears across `team/tests/`, the commands that reproduce the count, the tree state it was measured against, and why the figure is an exposure count rather than a defect count. Read it before proposing work against the environment-coupling class; the rule it supports is anti-pattern 2 in `test-authoring-guidelines.md`. |
+| [inherited-environment-exposure-survey.md](inherited-environment-exposure-survey.md) | How widely the inherited-subprocess-environment shape appears across `team/tests/`, the commands that reproduce the count, and why the figure is an exposure count rather than a defect count. Read it before proposing work against the environment-coupling class; the rule it supports is anti-pattern 2 in `test-authoring-guidelines.md`. |
 | [cm-release-reference.md](cm-release-reference.md) | The long-form reference behind eleven passages of `team/roles/CM.md`: local-only mode, historical release state, the approval gate's dashboard surfaces, the system-breaking HALT classes, the release-notes status stamp, the known-issue ship, the ship posture, release hooks, HALT-AFTER, the DEEP-VERIFY tier, and bundled-item promotion. It also carries two mechanisms the role file has no passage for: the post-release archive, and the CM scripts' re-entry, close marker and exit codes. Agent-facing; named from the role file. |
 | [tester-verification-reference.md](tester-verification-reference.md) | The long-form reference behind six passages of `team/roles/TESTER.md`: deep-verify freshness reporting in full, the Path C document shapes, the anti-patterns list, autonomous-criterion expectations, CODER's `## Stale Literal Risks` section, and verification scope. |
 | [hybrid-shop-setup.md](hybrid-shop-setup.md) | Configure a shop where humans and agents share the same repo. |
@@ -47,6 +48,10 @@ tree, then Phase-2 in the dev tree. Both the top-level
 [pseudocron.md](pseudocron.md) cover the crontab prompt and the
 `--wake-tier` flag. If an upgrade wedges the install, see
 [operator-troubleshooting.md](operator-troubleshooting.md) first.
+The settings that accept only `true` or `false`, and what another spelling
+does now, are listed with a command that finds such spellings in
+[HOW_TO.md, "Settings are read more strictly"](../HOW_TO.md#settings-are-read-more-strictly)
+in the source checkout.
 
 ## Release notes
 

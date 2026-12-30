@@ -69,8 +69,8 @@
 #       renders exactly as before this annotation existed.
 #
 # Other functions in this file (_disc_set_status_field,
-# _disc_read_bundle_field, _disc_update_bundle_pm_queued,
-# _disc_mark_cache_bundled, _disc_order_bundle_items) are shared primitives,
+# _disc_read_bundle_field, _disc_read_status_word,
+# _disc_update_bundle_pm_queued, _disc_mark_cache_bundled, _disc_order_bundle_items) are shared primitives,
 # not private helpers of _disc_write_bundle alone:
 #   - _disc_set_status_field and _disc_mark_cache_bundled are called
 #     directly by discovery_step_bugs and discovery_step_priority in
@@ -81,10 +81,17 @@
 #   - _disc_set_status_field is also called by
 #     team/scripts/lib/discovery_items.sh's _disc_reset_item_status_to_open
 #     (a cross-file dependency — see Dependencies below).
-#   - _disc_read_bundle_field and _disc_update_bundle_pm_queued are called
-#     directly by discovery_step_requirements in
+#   - _disc_read_bundle_field, _disc_read_status_word and
+#     _disc_update_bundle_pm_queued are called directly by
+#     discovery_step_requirements in
 #     team/scripts/lib/discovery_step_requirements.sh to read and then
-#     advance a bundle's idempotency fields once PM is queued.
+#     advance a bundle's idempotency fields once PM is queued;
+#     _disc_read_status_word is also called by the stale-requirements check
+#     in team/scripts/lib/discovery_bundle.sh.
+#   - _disc_pm_task_folder_gone is asked by discovery_step_requirements and
+#     by the queued-twice test of team/scripts/pm-agent.sh, the two readers
+#     of a PM task's pm_backlog line, so a line whose task folder is gone
+#     holds neither.
 # They are defined at source time (available as soon as this file is
 # sourced, independent of when _disc_write_bundle itself is invoked).
 #
@@ -105,12 +112,13 @@
 #     self-sourced below. A bundle field is read through read_md_field
 #     (md_field.sh); every status and cache rewrite is a module call
 #     through pp_run_ops: pgai_agent_kanban.lib.md_fields render-status /
-#     render-value, and pgai_agent_kanban.ops render_ensure_marker. The
+#     render-value, and pgai_agent_kanban.ops commit_ensure_marker. The
 #     render calls print the whole new file and
 #     write nothing; pgai_atomic_write commits it (same-directory scratch
 #     file plus rename, file mode kept), so a concurrent reader never sees a
-#     half-written intake, bundle or cache file and a failed call leaves the
-#     target untouched.
+#     half-written intake or bundle file and a failed call leaves the
+#     target untouched. The cache write is made inside its one module call,
+#     holding the cache file's lock from the read to the same atomic rename.
 #
 # python3 must be on PATH. _disc_order_bundle_items' Known Issue Carry
 # Forward partition is pgai_agent_kanban.discovery.items order.
@@ -180,7 +188,9 @@ _disc_set_status_field() {
 # Echoes the trimmed value of the first non-blank line after the heading
 # (an empty section reads empty, a whole-line **bold** or __bold__ value
 # reads as the text inside). The section is read by read_md_field with
-# --end-at-subheading: it ends at the next "##" line, "###" included.
+# --end-at-subheading: it ends at the next "##" line, "###" included; and
+# with --closed-fences: a "##" line inside a closed code block (a sample the
+# file shows) is not a heading, while a fence never closed hides nothing.
 # Exits 1 and echoes nothing if the field is absent or the file does not
 # exist or cannot be read.
 _disc_read_bundle_field() {
@@ -188,7 +198,7 @@ _disc_read_bundle_field() {
     local field_name="$2"
     local value
     [[ -f "$bundle_file" ]] || return 1
-    value="$(read_md_field --end-at-subheading "$bundle_file" "$field_name" 2>/dev/null)" || return 1
+    value="$(read_md_field --end-at-subheading --closed-fences "$bundle_file" "$field_name" 2>/dev/null)" || return 1
     value="${value%%$'\n'*}"
     value="${value%"${value##*[![:space:]]}"}"
     if [[ "$value" =~ ^\*\*(.+)\*\*$ || "$value" =~ ^__(.+)__$ ]]; then
@@ -199,36 +209,73 @@ _disc_read_bundle_field() {
     printf '%s\n' "$value"
 }
 
+# _disc_read_status_word <file>
+# Echo the status of an intake or bundle file: the first word of its
+# ## Status value (read by _disc_read_bundle_field), lowercased, so
+# "running (PM queued)" reads "running" and "Done (shipped)" reads "done".
+# Leading asterisks are dropped, so "**wont-do** (x)" reads "wont-do", and
+# a word ends at the first character that is not a letter, digit, "_" or
+# "-". An absent field or unreadable file echoes "open"; an empty value
+# echoes nothing.
+_disc_read_status_word() {
+    local value
+    value="$(_disc_read_bundle_field "$1" "Status" 2>/dev/null)" || value="open"
+    value="${value,,}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value#"${value%%[!*]*}"}"
+    printf '%s\n' "${value%%[^a-z0-9_-]*}"
+}
+
 # _disc_update_bundle_pm_queued <bundle_file> <pm_task_id>
 # After discovery queues PM for a bundle, update the bundle's ## Status to
 # 'running' and ## PM Task to the given task ID: _disc_set_status_field for
 # ## Status, then md_fields.set_value_line for ## PM Task, which replaces
 # only the value line and keeps the blank line the bundle writer puts above
-# it. Each write is committed through pgai_atomic_write.
+# it. Neither reads or writes a heading inside a closed code block, so a
+# sample in the file is kept byte for byte. Each write is committed through
+# pgai_atomic_write.
+# Both writes are always attempted. Returns 0 only when both worked; when
+# either failed it returns that write's non-zero status (the ## Status
+# write's when both failed), so a caller never reports the file marked
+# running while its ## Status still reads what it did before.
 # This replaces the old slug-grep idempotency check with an authoritative
 # status field anchored to the bundle file itself.
 _disc_update_bundle_pm_queued() {
     local bundle_file="$1"
     local pm_task_id="$2"
-    # Update ## Status field
-    _disc_set_status_field "$bundle_file" "running"
-    # Update ## PM Task field
+    local status_rc=0 pm_task_rc=0
+    _disc_set_status_field "$bundle_file" "running" || status_rc=$?
     pgai_atomic_write "$bundle_file" pp_run_ops pgai_agent_kanban.lib.md_fields \
-        render-value "$bundle_file" "PM Task" "$pm_task_id"
+        render-value "$bundle_file" "PM Task" "$pm_task_id" || pm_task_rc=$?
+    (( status_rc == 0 )) || return "$status_rc"
+    return "$pm_task_rc"
+}
+
+# _disc_pm_task_folder_gone <pm_backlog_line> <task_folder>
+# Succeed when a PM task's pm_backlog line is there and not marked [x] while
+# its task folder (<tasks dir>/<PM task ID>) does not exist: the line is a
+# leftover of an interrupted or hand-made removal, and the task it names
+# plans nothing. Fail for an empty line, a line marked [x] (no folder test
+# is made for either) and a line whose folder is there, whatever that
+# task's status.md reads. Starts no process: the marker is matched in bash
+# and the folder is one -e test.
+_disc_pm_task_folder_gone() {
+    local line="$1" folder="$2" done_re='^[[:space:]]*-[[:space:]]+\[x\]'
+    [[ -n "$line" && ! "$line" =~ $done_re && ! -e "$folder" ]]
 }
 
 # _disc_mark_cache_bundled <cache_file> <item_id>
 # Add or update a "- [x] <item_id>" line in the cache. Idempotent.
-# The rewrite is ops.ensure_marker (render_ensure_marker prints the new
-# file): an existing line for <item_id> has its marker set to [x] by the
-# shared queue-marker writer; otherwise the entry is added under ## Queue,
-# and a missing cache file (and its directory) is created.
+# The rewrite is ops.ensure_marker, made in one Python call
+# (commit_ensure_marker) that holds "<cache_file>.lock" from the read to the
+# atomic write: an existing line for <item_id> has its marker set to [x] by
+# the shared queue-marker writer; otherwise the entry is added under
+# ## Queue, and a missing cache file (and its directory) is created.
 _disc_mark_cache_bundled() {
     local cache_file="$1"
     local item_id="$2"
     mkdir -p "$(dirname "$cache_file")"
-    pgai_atomic_write "$cache_file" pp_run_ops pgai_agent_kanban.ops \
-        render_ensure_marker "$cache_file" "$item_id" x
+    pp_run_ops pgai_agent_kanban.ops commit_ensure_marker "$cache_file" "$item_id" x
 }
 
 # _disc_mark_pending_bundle_items <bundle_path> <backlog_file> <step_label>

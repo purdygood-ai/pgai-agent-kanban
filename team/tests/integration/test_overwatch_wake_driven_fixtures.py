@@ -827,13 +827,13 @@ class TestLedgerAtomicityWakeDriven:
         stage_log = _resolution_stage_log(fx.kanban_root)
         assert "status=executed" in stage_log, stage_log
 
-        # Reconciled: the real state now matches a completed drill, even
-        # though the ledger carries the earlier killed attempt's orphaned
-        # entry alongside the completed one.
+        # Reconciled: the real state now matches a completed drill, run under
+        # the killed attempt's own ledger entry -- the HALT has one entry.
         assert not fx.halt_path.exists()
         release_state_text = (fx.proj / "release-state.md").read_text(encoding="utf-8")
         assert "## Active RC\nnone" in release_state_text
         bug_text = (fx.proj / "bugs" / f"{fx.bug_id}.md").read_text(encoding="utf-8")
         assert "## Status\nopen" in bug_text
         entries_after_sweep = parse_entries(str(fx.ledger_path))
-        assert len(entries_after_sweep) == 2
+        assert len(entries_after_sweep) == 1
+        assert entries_after_sweep[0]["entry_id"] == entries_after_kill[0]["entry_id"]

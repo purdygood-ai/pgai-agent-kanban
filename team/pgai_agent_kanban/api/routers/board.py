@@ -80,10 +80,11 @@ Constraints:
     project, from
     pgai_agent_kanban.dashboard.halt_state.effective_halt_flag_and_text:
     `halt` is true for a project HALT or the kanban-wide HALT, which halts
-    every project; `halt_text` is "", "HALT", "HALT-AFTER <event>" (a
-    draining project, or with no project sentinel and no kanban-wide HALT,
-    a kanban-wide HALT-AFTER; `halt` false) or "HALT, HALT-AFTER <event>"
-    (a draining project under the kanban-wide HALT; `halt` true).
+    every project; `halt_text` names every stop in force: "", "HALT",
+    "HALT-AFTER <event>" (a draining project; `halt` false) or
+    "HALT, HALT-AFTER <event>" (a project HALT-AFTER pending under the
+    project's own HALT or the kanban-wide HALT; `halt` true). A HALT-AFTER
+    at the kanban root is ignored: HALT-AFTER is for one project.
   - Loopback trust boundary: dev_tree_path and git_repo fields are not redacted.
 """
 

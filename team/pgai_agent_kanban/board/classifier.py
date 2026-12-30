@@ -208,20 +208,24 @@ def _is_shipped(version_str: str, last_released: str) -> bool:
 
 
 def read_intake_status(path: pathlib.Path, default: str = "open") -> str:
-    """Return an intake file's ``## Status`` value, lowercased, or *default*.
+    """Return an intake file's ``## Status`` state word, or *default*.
 
-    The value is the first whitespace-delimited token of the section's
-    value, read through ``task_status.section_value``.  *default* is
-    returned when the file has no ``## Status`` heading, the section holds
-    no value, or the file cannot be read.  The dashboard's single-project
-    pane passes ``default=""`` so a deferral glyph is drawn only on a card
-    whose file says ``open``; classification treats both answers as
-    ``"open"``.
+    The word is the first whitespace-delimited token of the section's
+    value, read through ``task_status.section_value`` with *closed_fences*
+    (a heading inside a closed code block is a sample) and then through
+    ``terminal_states.canonical_state``, as discovery reads it: lowercased,
+    cut to its word (``open,``, ``**open**`` and ``open (see notes)`` read
+    ``open``) and a retired alias mapped (``superseded`` reads
+    ``wont-do``).  *default* is returned when the file has no ``## Status``
+    heading, the section holds no value, or the file cannot be read.  The
+    dashboard's single-project pane passes ``default=""`` so a deferral
+    glyph is drawn only on a card whose file says ``open``; classification
+    treats both answers as ``"open"``.
     """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
-        tokens = section_value(text, "Status").split()
-        return tokens[0].lower() if tokens else default
+        tokens = section_value(text, "Status", closed_fences=True).split()
+        return canonical_state(tokens[0]) if tokens else default
     except OSError:
         return default
 
@@ -240,7 +244,7 @@ def _get_target_version(path: pathlib.Path) -> str:
     """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
-        tokens = section_value(text, "Target Version").split()
+        tokens = section_value(text, "Target Version", closed_fences=True).split()
         m = _TARGET_VER_RE.match(tokens[0]) if tokens else None
         return m.group(0) if m else ""
     except OSError:

@@ -6,9 +6,10 @@ flags it takes, and when to reach for it. `HOW_TO.md`, in the repository
 checkout, is the narrative manual; this page is the command surface in one place.
 
 Paths are live-install paths (`$KANBAN_ROOT/scripts/...`). Keys are unique only
-within a project, so `--project` and `--key` are both required on every command
-that targets a task or intake item — there is no environment-variable fallback
-for the key.
+within a project, so every command that targets a task or intake item needs
+both the project and `--key`. `--project` falls back to `$PGAI_PROJECT_NAME`
+where that command's flag table says so; there is no environment-variable
+fallback for the key.
 
 ## Before anything
 
@@ -43,11 +44,13 @@ otherwise do exactly what they are told:
 - **Refuse only an unidentifiable target.** The one refusal common to every
   command is a key that does not resolve to a single item: not found, or
   ambiguous (zero or multiple matches). That is "cannot act — target
-  undefined," not "won't act." Two commands add a single data-safety refusal of
+  undefined," not "won't act." Three commands add a data-safety refusal of
   their own: `reset` refuses a `WORKING` task because re-queuing it would race a
-  live agent, and `release-locks` refuses to free a lock whose recorded holder
-  pid is verifiably still running, because two processes believing they hold the
-  same lock is worse than a wait (`--force` overrides it). Apart from those, the
+  live agent; `release-locks` refuses to free a lock whose recorded holder pid
+  is verifiably still running, because two processes believing they hold the
+  same lock is worse than a wait (`--force` overrides it); and `delete` refuses
+  an item that is not in a closed state (`DONE`, `WONT-DO` or `DUPLICATE`),
+  because deleting it ends its work (`--force` overrides it). Apart from those, the
   tools do not second-guess you — anything else that might be unwise gets a
   one-line warning and proceeds. You HALT first when an agent may be working;
   the scripts do not police that for you.
@@ -59,8 +62,11 @@ otherwise do exactly what they are told:
 
 Each command declares its **own** flag vocabulary. The scripts share the parsing
 mechanism, not a single global flag set: every command accepts exactly the flags it
-uses and rejects anything else with a uniform `unknown argument: --X` message — no
-flag is special-cased. Each section below lists the flags that command actually
+uses and rejects anything else with a uniform `unknown argument: --X (see <command> --help)`
+line, and a flag that takes a value but was typed without one with
+`--X needs a value (see <command> --help)`. `--project` typed with an empty value (`--project ""`,
+`--project=`) gets that same refusal, exit 1, before anything is read or written, rather than falling
+back to `PGAI_PROJECT_NAME` or every project; an empty value of any other flag is a value. Each section below lists the flags that command actually
 accepts; `--help`/`-h` prints that same per-command list and exits 0 on every
 wrapper.
 
@@ -82,7 +88,7 @@ scripts/intake.sh --project my-app /tmp/v0.89.0-new-dashboard.md
 
 | Flag | Required | Effect |
 |---|---|---|
-| `--project <name>` | yes | Project the file is destined for. |
+| `--project <name>` | yes | Project the file is destined for. Falls back to `$PGAI_PROJECT_NAME`. |
 | `--file <path>` or `<file>` | yes | Path to the staged intake file, given with `--file` or as the positional argument. Copied, not moved — the source is left in place. |
 | `--help`/`-h` | no | Print usage and exit 0. |
 
@@ -95,6 +101,11 @@ filename conventions):
 | `PRIORITY-*` | `projects/<name>/priority/` |
 | `vX.Y.Z-*.md` (version-prefixed) | `projects/<name>/requirements/` |
 
+A name that routes is still refused when discovery would reject it: a
+`PRIORITY-*` name must be `PRIORITY-NNNN-<slug>.md`, and a requirements name
+`vX.Y.Z-<slug>.md` on a project whose workflow uses semver versions (any
+`v<digit>...md` name on a label-versioned one).
+
 **BUG-\* numbering.** A `BUG-*` draft's number is claimed atomically, with the
 same claim bug filers use, so no two bugs share a number. The name must follow
 the ledger filename contract — `BUG-NNNN-<slug>.md`, lower-case kebab slug, an
@@ -105,11 +116,13 @@ deposited as named. A taken one is deposited under the next free number above
 the highest taken, live or archived: the file is renamed, its
 `# BUG-NNNN-<slug>` title line and `**Bug ID:**` line are rewritten to match,
 and the printed `intake: deposited <path>` line names the new file.
-`PRIORITY-*` and requirements files are always deposited as named.
+`PRIORITY-*` and requirements files that pass the checks below are deposited as named.
 
-**It does not validate the file's contents.** Beyond the `BUG-*` name and
-number, it does not check the internal heading against the filename or verify
-the body. Content validation stays with the discovery pipeline: a malformed
+**It does not check headings or the shape of the body.** It reads a body for
+two checks only: a `BUG-*` draft's, to refuse one that reports the same defect
+as a live bug or copies a closed one, and a requirements file's
+`## Target Version`, to refuse one that names another version than the file
+name. Every other content check stays with the discovery pipeline: a malformed
 file still routes here, then the pipeline rejects it and, if it keeps rejecting
 it, quarantines it into `projects/<name>/rejected/` (see
 [Quarantined intake](#quarantined-intake)). `intake.sh` neither duplicates nor
@@ -129,6 +142,42 @@ pre-empts that.
   an uppercase letter or a dot in the slug, for example. The message carries
   the text discovery prints for a malformed name; the remedy renames the draft
   and re-runs `intake.sh`.
+- **Malformed PRIORITY name.** A `PRIORITY-*` name breaks the same contract
+  (a space in the slug, or a number shorter than four digits) — exit 2,
+  `intake.priority_filename_malformed`. The remedy renames the file to a valid
+  name and re-runs `intake.sh`.
+- **Malformed requirements name.** A requirements name discovery would skip
+  for the project's version semantics (`v1.2-bad.md` or `v1.2.3.md` on a semver
+  project) — exit 2, `intake.requirements_filename_malformed`. The message names
+  the shape the project needs; the remedy renames the file and re-runs
+  `intake.sh`.
+- **Taken or released version.** On a semver project, a requirements file whose
+  version (from its name, or a dotted `## Target Version`) is at or below the
+  last release, or at or below the Active RC while an RC is open
+  (`intake.requirements_version_released`), or is already carried
+  in the name of another file in `requirements/` or
+  `archive/<name>/requirements/`, whatever its status
+  (`intake.requirements_version_taken`) — exit 2. The remedy renames the file
+  to the next free patch version above the last release, the Active RC and
+  every held version, rewriting a dotted
+  `## Target Version`, and re-runs `intake.sh`. A file whose
+  `## Target Version` is `auto` or `next-patch` is not checked.
+- **Target Version differs from the name.** A requirements file whose
+  `## Target Version` names another version than its `vX.Y.Z-<slug>.md` name
+  (`v0.3.0` in `v0.2.0-login.md`) — exit 2,
+  `requirements.target_version_mismatch`. The message names both versions; the
+  remedy renames the file to the version the section names (or, on a semver
+  project, sets a section that is not three numbers, such as `v0.4`, to the
+  name's version) and re-runs `intake.sh`. An empty section, the name's own
+  version, `auto` or `next-patch` is deposited.
+- **Same defect as a live bug, or a copy of a closed one.** A `BUG-*` draft
+  whose body cites a live bug (`open`, `running` or `needs-operator`) as the
+  defect it reports (`same defect as BUG-NNNN`, `duplicate of BUG-NNNN`,
+  `recurrence of BUG-NNNN`), or whose slug differs from that bug's only by
+  re-file markers (`again`, `second`, a trailing counter); or a draft that
+  copies a closed bug's file with the same slug and body — exit 5,
+  `intake.same_defect`. The message names that bug's ID; the remedy prints the
+  `cat` of its file. The full rule is in the generated `intake` block below.
 - **Existing target.** A `PRIORITY-*` or requirements file of the same name
   already exists in the destination; `intake.sh` will not clobber an in-flight
   item.
@@ -167,42 +216,94 @@ scripts/reset.sh --project my-app --key v0.1.2
 |---|---|---|
 | `--project <name>` | yes | Project the item lives in. |
 | `--key <key>` | yes | Task key (`ROLE-YYYYMMDD-NNN`) or intake key (`BUG-NNNN`, `PRIORITY-NNNN`, version). The prefix selects the reset mode. |
-| `--keep-artifacts` | no | Agent resets only: preserve `artifacts/` (default: clear). |
-| `--force` | no | Agent resets only: clear a stale worktree (registration and/or on-disk path left by a prior run) before resetting. Without `--force`, a detected stale worktree causes a warning with the manual removal recipe and exits 2. With `--force`, reset.sh performs the cleanup itself (git worktree remove, prune, rm -rf) narrating each step to stderr, then completes the reset. Use `--force` as the standard corpse-clearing step when a prior run left a zombie worktree. |
-| `--discard-branch` | no | Agent resets only: delete the task's feature branch even when it holds unmerged commits, warning `discarding N commits at <hash>` (default: keep it and resume from it). `--force` alone never discards the branch. |
+| `--keep-artifacts` | no | Agent resets only: preserve `artifacts/` (default: clear them, except a saved patch of uncommitted work in `artifacts/block-evidence/` and the journal of a plan run that never finished). |
+| `--force` | no | Agent resets only: clear a stale worktree (registration and/or on-disk path left by a prior run) before resetting. Without `--force`, a detected stale worktree causes a warning with the manual removal recipe and exits 2. With `--force`, reset.sh first saves the worktree's uncommitted changes to `artifacts/block-evidence/dirty.patch` (unless `--discard-branch`), then performs the cleanup itself (git worktree remove, prune, rm -rf) narrating each step to stderr, then completes the reset. Use `--force` as the standard corpse-clearing step when a prior run left a zombie worktree. |
+| `--discard-branch` | no | Agent resets only: delete the task's feature branch even when it holds unmerged commits, warning `discarding N commits at <hash>` (default: keep it and resume from it), and delete a saved patch of uncommitted work with the rest of `artifacts/`. `--force` alone never discards the branch. |
 | `--help`/`-h` | no | Print usage and exit 0. |
 
 **Agent-task reset** returns the task to freshly-materialized state:
 `status.md` regenerated to `BACKLOG`, `artifacts/` cleared (`--keep-artifacts`
-opts out) and task `logs/` cleared, the queue marker flipped to `[ ]`, the
+opts out; a saved patch of uncommitted work and the record of a stopped plan run are kept) and task `logs/` cleared, the queue marker flipped to `[ ]`, the
 task's feature branch (`<branch_prefix>feature/<task-id>`) deleted if it holds
 no unmerged work, and stale worktrees pruned. The README (the work definition)
 and queue position are untouched. A task of any role that still has a
 worktree left by an earlier run is refused by a plain reset; `--force` tears
 that worktree down and then resets.
+Clearing removes a link in `artifacts/` or `logs/` itself, never what it
+points at, and an entry it cannot remove is one warning naming it; the reset
+still completes.
 
 **Committed work is kept by default.** When the feature branch holds commits
-that no other branch, tag, remote-tracking ref or the dev tree's `HEAD`
-reaches, the reset keeps the branch and the task's `logs/progress.log`, prints
+that no other branch, tag or remote-tracking ref reaches (the dev tree's
+`HEAD` never counts, even when it is detached at them), the reset keeps the branch and the task's `logs/progress.log`, prints
 the branch's tip and commit count to stderr, and appends a line to the progress
 log naming the kept tip. The regenerated `status.md` carries `## Resume Mode`
 `branch`, so the requeued task's next dispatch attaches the branch at its tip
 and resumes from it. The rest of `logs/` and (without `--keep-artifacts`)
 `artifacts/` are still cleared.
 
+A saved patch of uncommitted work is kept the same way: every file of it in
+`artifacts/block-evidence/` (`dirty.patch`, `untracked.txt`,
+`dirty.patch.sha256`, and the numbered `dirty-2.patch` set a later save
+writes) stays, one stderr line names each patch, and the regenerated
+`status.md` names it under `## Next Recommended Step`. Everything else in
+`artifacts/`, triage history included, is cleared.
+
+The record of a PM task's plan run that stopped before its tickets were all
+written is kept too: the journal `.materializing.<hash>` stays when no receipt
+`.materialized.<hash>` of the same plan lies beside it, so the next plan of
+that version, in this PM task or another, replaces the unstarted tickets the
+run left (`team/pm-agent/README.md`, "One plan per PM task"). A receipt and
+`plan.json` are cleared as before, `--discard-branch` keeps the journal, and
+`--keep-artifacts` keeps everything.
+
 **`--discard-branch`** deletes an unmerged feature branch instead, warning
-`discarding N commits at <hash>` with the real count and tip, and clears
+`discarding N commits at <hash>` with the real count and tip, deletes a saved
+patch with the rest of `artifacts/` (one line names it), and clears
 `logs/` in full; the task then starts from scratch. Use it only when the work
 on the branch is not wanted. `--force` alone does not discard: its
 stale-worktree cleanup keeps an unmerged branch the same way.
 
 **Stale-worktree corpse clearing:** if a prior run left a zombie worktree
 (registration in `.git/worktrees/` and/or an on-disk directory), bare reset
-refuses with exit 2 and prints the three-command removal recipe. Re-run with
-`--force` to have reset.sh clear the corpse automatically in one call.
+refuses with exit 2, says how many uncommitted paths the worktree holds, and
+prints the three-command removal recipe (which discards them; it also clears
+an entry git has locked). Re-run with `--force` to have reset.sh clear the
+corpse automatically in one call.
 
-**Intake reset** flips the item's `## Status` back to its open value and clears
-its backlog-cache marker so discovery bundles it again. A requirement key
+**A forced reset saves uncommitted work first.** Before it removes the
+worktree, `--force` saves the changes nobody committed into the task's
+`artifacts/block-evidence/` as `dirty.patch`, `untracked.txt` and
+`dirty.patch.sha256` (an earlier save stays; the new one is numbered), and
+prints the number of paths saved and the patch's path; the reset then keeps
+the patch as above. Ignored files and a worktree whose creation stopped half
+way are not saved, and neither is a virtual environment (a folder holding
+`pyvenv.cfg`) when git tracks no file in its folder; otherwise only its
+installed packages (`lib/python3.*` below it) are left out. It stops with exit
+1, `reset.uncommitted_not_saved`, before it removes anything when an untracked
+file is over the 5 MB save limit, a folder is a git repository of its own, or
+the patch cannot be written: move the named file or folder out of the
+worktree, or pass `--discard-branch`, which saves nothing and prints how many
+uncommitted paths it discards. A folder git no longer reads as a worktree is named as not
+saved and moved aside whole, to `<path>.leftover-<UTC time>`, with nothing in it deleted; the
+output names the new place. A saved worktree is renamed to `<path>.removed` and deleted, folders
+without write permission included, so a reset stopped half way and run again saves nothing twice.
+
+**Commits on a detached HEAD are kept too.** When the worktree's HEAD is
+detached and reaches commits no branch or tag holds, `--force` first puts
+them on the task's feature branch (or, when that branch has moved elsewhere,
+on a new `<feature-branch>-detached-<hash>` branch), prints the branch, count
+and tip, and the reset resumes from the branch. `--discard-branch` keeps
+nothing and prints how many such commits it discards. A detached HEAD whose
+commits cannot be read stops the reset with exit 1,
+`reset.detached_commits_not_kept`, before anything is removed.
+
+**Intake reset** flips the item's `## Status` back to its open value so
+discovery bundles it again; only a bug or priority key also clears its
+backlog-cache marker, and a requirement key's reset touches no queue file. A
+bug or priority also has a version in its `## Fixed In` emptied (the heading
+stays), so the release that fixes it again records its own, and one that was
+`needs-operator` has its open inbox entries closed. A requirement key
 additionally clears the PM materializer's idempotence marker — without that, PM
 silently skips a re-opened requirement.
 
@@ -218,7 +319,8 @@ held wake's log line ends "not dispatching new tasks until <time>" with the
 lift time. Reset the blocked tasks once their cause is fixed and dispatch
 resumes at the next wake, without waiting for the cap.
 
-**Exit codes:** `0` reset completed · `1` usage error · `2` ambiguous key,
+**Exit codes:** `0` reset completed · `1` usage error, or a forced cleanup
+that could not save the uncommitted work or left the worktree registered · `2` ambiguous key,
 `WORKING`-state refusal or stale-worktree refusal without
 `--force` (agent resets only) · `3` key not found · `4` `--force` aborted
 because the on-disk worktree path is an active mount target (the blocking mount
@@ -418,7 +520,12 @@ empty line and exits 0, so a shell caller can test it without an error branch;
 is missing is a fault worth seeing.
 
 Neither write form creates a task folder or a missing section. A write touches
-only what it names; every other section is preserved byte-for-byte.
+only what it names; every other section is preserved byte-for-byte. One
+exception: a `--state BACKLOG`, `WAITING` or `BLOCKED` write for a task whose
+queue line is closed also opens that line (`[x]` becomes `[ ]`, `[W]` or
+`[B]`), so the next wake sees the task; a line that is not closed keeps its
+marker. When the queue file cannot be written, the state is still written and
+one `warning:` line names the file.
 
 **Exit codes:** `0` written, or the value printed · `1` bad input — a missing
 `--project` or `--key`, an invalid state or `--needs-human` value, a missing
@@ -444,7 +551,7 @@ scripts/close.sh --project my-app --key CODER-20260611-002   # closes the task a
 
 | Flag | Effect |
 |---|---|
-| `--project <name>` | Project the item lives in. Required. |
+| `--project <name>` | Project the item lives in. Falls back to `$PGAI_PROJECT_NAME`; required when that is unset. |
 | `--key <key>` | Item key: an intake key (`BUG-0001`, `PRIORITY-0042`, a requirement version) or an agent task ID. Required. |
 | `--state <state>` | Closed state for intake items: `done` (default), `wont-do` or `duplicate`. These are the only closed states. An item that another item subsumes closes as `wont-do`, with a `--note` saying why. An item that reports the same defect as another closes as `duplicate`, with a `--note` naming the surviving item (`--note 'duplicate of BUG-NNNN'`). Any other value is refused: see "Refused states" below. On an agent task, `wont-do` closes the task as `WONT-DO`; `done`, `duplicate` or no `--state` closes it as `DONE`. |
 | `--note <text>` | Free-form note recorded in the item's or task's `## Close Note` section. For an intake `duplicate`, required, and it must name an existing bug, priority or requirement other than the item being closed. |
@@ -462,6 +569,16 @@ scripts/close.sh --project my-app --key CODER-20260611-002   # closes the task a
   the optional `--note` in `## Close Note`, clears `## Blockers` to `none` and
   `## Needs Human` to `no`, and flips the queue marker to `[x]`. The printed
   line, `close: <key> closed (status: <state>)`, names the state written.
+  A task closed `DONE` is not checked again by the completion gate: close
+  writes the task's `logs/finalize.record`, so the next wake keeps it `DONE`
+  even when its feature branch was never merged, and the branch stays as it
+  is. Resetting and dispatching the task again removes the record, so a later
+  agent `DONE` is gated as usual.
+  When the task still has a worktree, the next wake saves the worktree's
+  uncommitted changes in the task's `artifacts/block-evidence/` (`dirty.patch`,
+  `untracked.txt`, `dirty.patch.sha256`; `git apply` restores them) before it
+  removes the worktree, and keeps the feature branch. A worktree whose changes
+  cannot all be saved stays, with a warning naming the reason in each wake's log.
 
 `close` refuses in only three cases: a `--state` value that is not a closed
 state, a `duplicate` close whose `--note` names no surviving item, or a key it
@@ -507,7 +624,30 @@ or multiple matches) · `3` key not found · `4` state mutation failed.
 
 ## delete — remove a task or intake item
 
-`delete.sh` removes an item by key, guarded by a terminal-state check.
+`delete.sh` removes an item by key, guarded by a terminal-state check. A task
+leaves the board: its folder moves to the project's archive,
+`archive/<project>/tasks/`, with a row in the archive ledger, and its queue
+line moves to the archive's queue file of the same name, marked `[x]`,
+so the tasks that wait on it are released and the release still counts what it
+fixed. A deleted TESTER task or approval gate still decides the release as it
+did before the delete: the release reads its report or its answer from the
+archive, and a task that waits on a deleted gate stays held. A folder name the
+archive already holds gets `-2`, `-3` and so on, and its archived queue line
+carries that name. Bring a task back with
+`scripts/archive.sh --project my-app --restore <task key>`: it comes back with
+its queue line, still `DONE` or `WONT-DO` and marked `[x]`, so it does not run
+until `scripts/reset.sh --project my-app --key <task key>` puts it back to work.
+A delete that stopped after the folder moved (its queue line still live) is
+finished by running the same command again, which removes the line. A
+task may be deleted while its session is open: when the session ends, what it
+and the wake left in the task folder goes to the archived folder (a file the
+archived folder already holds is kept, the new one beside it as
+`<name>.after-delete`; a `*.jsonl` record gets the new lines appended), the
+worktree's uncommitted work is saved there as `artifacts/block-evidence/dirty.patch`,
+and the worktree is removed. A task deleted, retired or closed while a wake
+prepares it is not started. An intake file (bug, priority, requirement) is removed, not
+archived; a bug or priority waiting on an operator's answer has its open inbox
+entries closed first.
 
 ```bash
 scripts/delete.sh --project my-app --key CODER-20260611-002 --dry-run   # preview (example task key)
@@ -517,14 +657,15 @@ scripts/delete.sh --project my-app --key CODER-20260611-002 --force     # overri
 
 | Flag | Effect |
 |---|---|
-| `--project <name>` | Project the item lives in. Required. |
+| `--project <name>` | Project the item lives in. Falls back to `$PGAI_PROJECT_NAME`; required when that is unset. |
 | `--key <key>` | Task folder name or intake file base name. Required. |
-| `--force` | Bypass the guard and delete regardless of state (data-loss risk: no undo). |
+| `--force` | Bypass the guard and delete regardless of state. An unfinished task is retired first: its `## State` becomes `WONT-DO`, then it moves to the archive. An intake file has no undo. |
 | `--dry-run` | Report what the same run without `--dry-run` would do, key resolution and guard included, removing nothing. |
 | `--help`/`-h` | Print usage and exit 0. |
 
 **Guard:** deletion is refused unless the item is `DONE`, `WONT-DO` or `DUPLICATE` (the retired `SUPERSEDED` reads as `WONT-DO`). Use
-`--force` to bypass at your own risk; there is no undo.
+`--force` to bypass it: a task can be restored from the archive, an intake file cannot.
+When the archive cannot be written, the task stays where it was and the command exits 4.
 
 ---
 
@@ -540,13 +681,18 @@ scripts/wontdo.sh --project my-app --key CODER-20260611-002 --note 'superseded b
 
 | Flag | Effect |
 |---|---|
-| `--project <name>` | Project the task lives in. Required. |
+| `--project <name>` | Project the task lives in. Falls back to `$PGAI_PROJECT_NAME`; required when that is unset. |
 | `--key <task-id>` | Task ID (the folder name under `tasks/`; the role is in the prefix). Required. |
 | `--note <text>` | Why the task is retired, recorded in its `status.md` under `## Close Note` (created after `## State`). Optional; without it only the state change is written. |
 | `--help`/`-h` | Print usage and exit 0. |
 
 The agents-decide-`DONE` invariant is enforced: no argument combination can make
 `wontdo.sh` produce `DONE`. It retires; it never completes.
+
+When the task still has a worktree, the wake saves its uncommitted changes
+in the task's `artifacts/block-evidence/` before it removes the worktree (when
+the task's session ends, or on the next wake when none is open), as it does for
+a [closed](#close--close-an-item-by-key) task; the feature branch is kept.
 
 ---
 
@@ -569,7 +715,8 @@ scripts/halt-after.sh    --project my-app --until v2.20.1   # stop after v2.20.1
 **`halt.sh`** creates the per-project HALT signal at
 `projects/<name>/HALT`, stopping that one project's wake loop cleanly.
 **`unhalt.sh`** removes it and lets the project resume. Both are **unchanged**:
-they remain per-project and require `--project` — there is no global mode on
+they remain per-project and take `--project`, falling back to
+`$PGAI_PROJECT_NAME` — there is no global mode on
 `halt.sh` (the global pair below is its own command for that reason). Use a
 project HALT to quarantine one project while the others keep working.
 
@@ -640,8 +787,8 @@ the scope check runs first, before the project is even resolved.
 | Refusal | Cause | Operator-facing message |
 |---|---|---|
 | `halt-after.until_scope_mismatch` | `--until` given with a `--key` naming anything but `rc`. Honouring it would mean either ignoring `--until` or silently promoting the scope to `rc`, and both reinterpret the arm request instead of obeying it. | `halt-after.sh: --until targets a release boundary; scope 'coder' has none.` |
-| `halt-after.project_required` | No project named and no `$PGAI_PROJECT_NAME`. The sentinel, its drain evaluation, and its promotion audit entry are all per-project, so there is no location to write to. | `halt-after.sh: no project named -- the HALT-AFTER sentinel is always per-project.` |
-| `halt-after.until_malformed` | `--until` is not well-formed `vX.Y.Z`. Refused at write time so a typo never reaches disk, and never resolved to a guessed version. | `halt-after.sh: --until value '2.9' is not well-formed semver (expected vX.Y.Z).` |
+| `halt-after.project_required` | No project named and no `$PGAI_PROJECT_NAME`. The sentinel, its drain evaluation, and its promotion audit entry are all per-project, so there is no location to write to. | `halt-after.sh: no project named -- the HALT-AFTER sentinel is always per-project. Pass --project or set $PGAI_PROJECT_NAME.` |
+| `halt-after.until_malformed` | `--until` is not well-formed `vX.Y.Z`, an empty value included. Refused at write time so a typo never reaches disk, and never resolved to a guessed version. | `halt-after.sh: --until value '2.9' is not well-formed semver (expected vX.Y.Z).` |
 | `halt-after.token_invalid` | `--key` is not a token the drain reader accepts (`rc`, `pm`, `coder`, `writer`, `tester`, `cm` in any case, or `rc:vX.Y.Z`). | `halt-after.sh: unsupported drain token 'rcc' (supported, any case: cm, coder, pm, rc, tester, writer, or rc:vX.Y.Z); nothing was written.` |
 
 The `'coder'`, `'2.9'` and `'rcc'` values above are the offending input quoted back —
@@ -659,9 +806,9 @@ project in `projects.cfg` priority order. Either way it prints one verdict line
 per project — the verdict word, the cause, and the remedy in the same
 sentence — and exits with the worst verdict's code. Where there is something
 to run, the remedy is a command printed runnable: the `task-status.sh` command
-for `BLOCKED`, the unhalt or `rm -f` command for `HALTED`, the
-`release-locks.sh` command for `STUCK-LOCK`, and on `IDLE` the approve, reject,
-cancel-RC or version-ceiling command. Where nothing is needed it starts
+for `BLOCKED`, the unhalt, `rm -f`, edit, `git clone` or `sed -i` command for
+`HALTED`, the `release-locks.sh` command for `STUCK-LOCK`, and on `IDLE` the
+approve, reject, cancel-RC or version-ceiling command. Where nothing is needed it starts
 `none needed`; a stalled `RUNNING` and a disabled project get a step to take
 rather than a command. `--project` names one project and wins over
 `$PGAI_PROJECT_NAME`. `--details` opens the diagnostic pane behind that one
@@ -699,14 +846,14 @@ table below is what the sentence is telling you and what you do about it.
 | Verdict | What it means | What you do next |
 |---|---|---|
 | `RUNNING` | A task is in `WORKING` state for this project, or a task reached `DONE` or `WONT-DO` while its agent session still runs and holds the lane; that line also says when the wake stops the session ("When a session outlives its finished task" in `docs/OPERATIONS.md`). The line names the task, its state, and the whole minutes it has held that state — never a bare "RUNNING" with no evidence attached. | Nothing, while the elapsed figure stays under the 60-minute stall threshold. Past it, the word stays `RUNNING` but the line says so and the exit code changes — see the stalled row below. |
-| `RUNNING`, stalled | The same verdict word, past `60` minutes in one state. A task pinned that long has missed roughly thirty wake windows without a state transition: churn or a hang, not scheduling jitter. | Read the named task's `status.md` and its agent log. If it is genuinely stuck, set it to `BLOCKED` with the obstacle named so a human can reset it; if it is hung, file a bug. |
+| `RUNNING`, stalled | The same verdict word, past `60` minutes in one state. A task pinned that long has missed roughly thirty wake windows without a state transition: churn or a hang, not scheduling jitter. At any age, a `WORKING` task whose liveness record names an agent process that has exited reads stalled too: the wake could not record the state the agent's exit called for, and the cause names the project's latest refusal when that refusal names the task. | Read the named task's `status.md` and its agent log. If it is genuinely stuck, set it to `BLOCKED` with the obstacle named so a human can reset it; if it is hung, file a bug. For an exited agent, apply the printed remedy, if any; the next wake's stale-active sweep requeues the task. |
 | `BLOCKED` | No task is `WORKING`, and at least one non-terminal task is in `BLOCKED` state. The line names that task. | Read the named task's `status.md` `## Blockers` for the obstacle and resolve it, then return the task to `BACKLOG` with the printed command, `task-status.sh --project <name> --key <task-id> --state BACKLOG --needs-human no`. OVERWATCH's block triage may also requeue a block it classifies as recoverable, and the wake returns a `Needs Human: no` block once its blocker clears. |
-| `HALTED` | A project-scoped `HALT` file is present at `projects/<name>/HALT`, or the fleet-wide one at the kanban root, or the operator stop file (`[wake] stop_file`, default `<kanban root>/STOP`), or the active provider is paused at its usage limit — any of them, together or alone. Nothing can be dequeued regardless of task state, which is why this outranks `RUNNING` and `BLOCKED`. The line names each stop present: each HALT with its reason (or that no reason was recorded), the stop file's path, and the paused provider with the time the pause ends. | Only the operator removes a `HALT`. Resolve the underlying issue, then run the unhalt command the line prints: `unhalt.sh --project <name>` for the project's, `unhalt-global.sh` for the fleet-wide one. For the stop file, remove it with the printed `rm -f` command. A provider pause needs nothing: dispatch resumes by itself at the printed time, or sooner once the limit has reset if you remove the printed pause marker. See "When the chain halts" in `docs/OPERATIONS.md` for the full response procedure. |
-| `STUCK-LOCK` | No task is `WORKING` or `BLOCKED`, but work is queued (`BACKLOG`/`WAITING`) and this project's own lock is stale (past the reaper's own age threshold — `kanban.cfg` `[locks] stale_lock_reap_after_wake_periods`) or carries no provenance record at all. The queued work has nowhere to go; the line carries the `release-locks` remedy inline. | Run the printed `scripts/release-locks.sh --release <name>` command (add `--force` when the line says so — the recorded holder pid is still alive). If it recurs, inspect that holder's exit behavior. |
-| `IDLE` | Nothing is running and nothing is blocked, and no lock is stuck. Three different situations reach this word, and the line's text names which one. | Depends on which: **disabled** (`enabled=false` in `projects.cfg`) — set `enabled=true` to re-enable the project; **queued but not picked up** (tasks in `BACKLOG`/`WAITING`, no stuck lock) — nothing to do, the next scheduled wake firing takes them, unless the line names a rejected approval gate: a queued task waits on a `HUMAN-APPROVE` gate in `WONT-DO`, so the release will not proceed — run the printed `cm/cancel-rc.sh --project <name> --key vX.Y.Z` to cancel the RC; or a pending one: a queued `HUMAN-APPROVE` gate whose own prerequisites are met, so the release waits on a person and no wake advances it — approve with the printed `close.sh --project <name> --key HUMAN-APPROVE-vX.Y.Z-NNN`, or reject with the printed `wontdo.sh ... --note '<reason>'`, the commands the human-review window prints; **no non-terminal tasks at all** — when a requirements, priority or bug file is waiting in intake the line names it (or counts several by folder) and nothing is needed, the next PM wake picks it up; a bug the deferral rule holds back is named as deferred, since it never opens a release of its own; a file a version ceiling holds — the version discovery would give it exceeds `max_major`, `max_minor` or `max_patch` in `project.cfg`, or a ceiling there is unreadable — is named with that ceiling, its value and the refused version, since no PM wake picks it up while the ceiling stands: raise `max_minor` or `max_major` with the printed `set-version-ceiling.sh --project <name> --minor N` (or `--major N`) command, or for `max_patch`, which that verb does not set, change the `project.cfg` line the remedy names (it prints a `grep -n` command that shows every ceiling line); with nothing pending, queue work (a requirements document, a priority file, or a bug report) when there is something for this lane to do. |
+| `HALTED` | A project-scoped `HALT` file is present at `projects/<name>/HALT`, or the fleet-wide one at the kanban root, or the operator stop file (`[wake] stop_file`, default `<kanban root>/STOP`), or the active provider is paused at its usage limit, or the project is held for a missing dev tree — its `project.cfg` does not exist, sets no `dev_tree_path` under `[project]`, or sets it blank or to a path that is not a directory, while its workflow needs a repository, or the temp root a wake would use is unusable — another user's folder, not a directory, not writable by this user, or absent under a parent this user cannot write — or every wake refuses to start: a value in `kanban.cfg` that `load_config` does not accept, or a `secrets` file that fails `bash -n` — any of them, together or alone. A missing dev tree holds that project alone; an unusable temp root or a refused setting holds every project. Nothing can be dequeued regardless of task state, which is why this outranks `RUNNING` and `BLOCKED`. The line names each stop present: each HALT with its reason — for a HALT that carries the `# error:`, `# message:` and `# remedy:` lines a release or the OVERWATCH runaway stop writes, its error key and message, each joined to one line, and its own remedy ahead of the unhalt command; for any other HALT its first non-blank line, or that no reason was recorded — the stop file's path, and the paused provider with the time the pause ends, for a missing dev tree which of the three cases holds and the `project.cfg` path, for an unusable temp root the folder and what is wrong with it, and for a wake that refuses to start the refusal's error key and message — the setting, its value and the `kanban.cfg` path (a refusal that is one `ERROR: load_config:` line is that line), or the `secrets` path and line number, never a line of the file. | Only the operator removes a `HALT`. Resolve the underlying issue (the remedy a HALT file carries, printed first), then run the unhalt command the line prints: `unhalt.sh --project <name>` for the project's, `unhalt-global.sh` for the fleet-wide one. For the stop file, remove it with the printed `rm -f` command. A provider pause needs nothing: dispatch resumes by itself at the printed time, or sooner once the limit has reset if you remove the printed pause marker. For a missing dev tree, run the printed edit (or `git clone`) command; the next firing runs the project. For an unusable temp root, set `[paths] tmp_root` in `kanban.cfg` to a folder this user owns with the printed `sed -i` command (an exported `PGAI_AGENT_KANBAN_TEMP_DIR` wins over it and needs the same fix). For a wake that refuses to start, run the refusal's own remedy the line prints (for an `ERROR:` line, the edit command that opens `kanban.cfg`); the next firing starts. See "When the chain halts" in `docs/OPERATIONS.md` for the full response procedure. |
+| `STUCK-LOCK` | No task is `WORKING` or `BLOCKED`, but work is queued (`BACKLOG`/`WAITING`) and this project's own lock is stale (past the reaper's own age threshold — `kanban.cfg` `[locks] stale_lock_reap_after_wake_periods`) or carries no provenance record at all (an empty lock file no process holds is a released lock, not a stuck one). The queued work has nowhere to go; the line carries the `release-locks` remedy inline. | Run the printed `scripts/release-locks.sh --release <name>` command (add `--force` when the line says so — the recorded holder pid is still alive). If it recurs, inspect that holder's exit behavior. |
+| `IDLE` | Nothing is running and nothing is blocked, and no lock is stuck. Three different situations reach this word, and the line's text names which one. | Depends on which: **disabled** (`enabled=false` in `projects.cfg`, or a value there other than exactly `true` or `false`, such as `True` or `on`, which is refused; the line quotes the value the file holds) — set `enabled=true` to re-enable the project; **queued but not picked up** (tasks in `BACKLOG`/`WAITING`, no stuck lock) — nothing to do, the next scheduled wake firing takes them, unless no wake fires on its own: with no scheduler set up for the root the line names the installed `install-crontab.sh`, `install-pseudocron.sh` and `wake-now.sh --all`, and with the bundled scheduler configured (`pseudocron.cfg`) but not running it says so and prints the command that starts it (`PGAI_AGENT_KANBAN_ROOT_PATH=<root> python3 <root>/scripts/pseudocron.py`), with `pseudocron.md` (in the repository checkout), `install-crontab.sh` and `wake-now.sh --all` as the other ways; or unless the active provider's tool is not installed where the wake runs, when it names the provider and `provider-status.sh`; or unless the line names a rejected approval gate: a queued task waits on a `HUMAN-APPROVE` gate in `WONT-DO`, so the release will not proceed — run the printed `cm/cancel-rc.sh --project <name> --key vX.Y.Z` to cancel the RC; or a pending one: a queued `HUMAN-APPROVE` gate whose own prerequisites are met, so the release waits on a person and no wake advances it — approve with the printed `close.sh --project <name> --key HUMAN-APPROVE-vX.Y.Z-NNN`, or reject with the printed `wontdo.sh ... --note '<reason>'`, the commands the human-review window prints; **no non-terminal tasks at all** — when a requirements, priority or bug file is waiting in intake the line names it (or counts several by folder) and nothing is needed, the next PM wake picks it up — unless no wake fires on its own, when the line names the missing or stopped scheduler with the same commands as for queued tasks; a waiting requirements file discovery skips on every pass is named instead, and never as picked up next: on a project with semver versions a name that is not `vX.Y.Z-<slug>.md` (`v0.1.0.md`), with the reason and the printed `mv` to the name `intake.sh` would propose (`v0.1.0-request.md`), and on a project with label versions a file whose `## Target Version` is `auto`, `next-patch` or absent, as holding no label, with no command: write a label there; an open RC holds that intake, so an RC opened by hand with nothing planned is named while a file waits, with the printed `cm/cancel-rc.sh --project <name> --key vX.Y.Z --yes` that cancels it, and an RC whose release task was finished without a release (retired, closed or deleted) is named whether or not a file waits, with the printed `reset.sh --project <name> --key <release task>` that puts the release task back when it is still in `tasks/`, and the cancel command; a bug the deferral rule holds back is named as deferred, since it never opens a release of its own; a file a version ceiling holds — the version discovery would give it exceeds `max_major`, `max_minor` or `max_patch` in `project.cfg`, or a ceiling there is unreadable — is named with that ceiling, its value and the refused version, since no PM wake picks it up while the ceiling stands: raise the ceiling with the printed `set-version-ceiling.sh --project <name> --patch N` (or `--minor N`, `--major N`) command, or, for a ceiling that cannot be read, correct the `project.cfg` line the remedy names (it prints a `grep -n` command that shows every ceiling line); a bug or priority file at `needs-operator` is named with the open operator-inbox entry that names it, and the printed `inbox.sh --project <name> answer --id INBOX-NNNN --answer TEXT` answers it and returns the item to `open` (with no entry naming it, the printed `reset.sh --project <name> --key BUG-NNNN` reopens it); files discovery quarantined in `rejected/` are counted, and the printed `list-rejected.sh --project <name>` shows each one's reason and recovery command; with nothing pending at all, queue work (a requirements document, a priority file, or a bug report) when there is something for this lane to do. |
 
 **Precedence, highest first:** disabled in `projects.cfg` → `IDLE`; a
-project-scoped or fleet-wide `HALT`, the stop file or a provider pause → `HALTED`; a `WORKING` task, or a finished task whose session still runs → `RUNNING`; a `BLOCKED`
+project-scoped or fleet-wide `HALT`, the stop file, a provider pause, a missing dev tree, an unusable temp root or a `kanban.cfg` setting or `secrets` file every wake refuses to start on → `HALTED`; a `WORKING` task, or a finished task whose session still runs → `RUNNING`; a `BLOCKED`
 task → `BLOCKED`; queued work plus a stale or unprovenanced project lock →
 `STUCK-LOCK`; otherwise `IDLE`. The order is fixed in one place
 (`team/pgai_agent_kanban/ops/verdict.py`), so a halted project with a `WORKING` task
@@ -742,12 +889,12 @@ plain numeric comparison is a severity comparison.
 
 | Code | Verdict | Meaning |
 |---|---|---|
-| `0` | `RUNNING` | Healthy. The active task is `WORKING` and within the stall threshold, or a finished task's session is still running and the wake will stop it. |
+| `0` | `RUNNING` | Healthy. The active task is `WORKING`, its agent running, and within the stall threshold, or a finished task's session is still running and the wake will stop it. |
 | `1` | — | **Pre-flight refusal: no verdict was reached at all.** Either no project was named and none could be walked, or a `--details` section refused (an unparseable campaign file, an invalid `[release]` value, or a malformed refusal ledger). Distinct from every code below — a refusal means the verb could not answer, not that the answer was bad. |
 | `2` | `IDLE` | Nothing is `WORKING` or `BLOCKED`, and no lock is stuck. Covers all three IDLE causes above; the printed line names which. |
-| `3` | `RUNNING` | Stalled: `WORKING` past the 60-minute threshold. The one case where the verdict word stays `RUNNING` but the exit code is not the healthy `0`. |
+| `3` | `RUNNING` | Stalled: `WORKING` past the 60-minute threshold, or `WORKING` with its agent process exited. The one case where the verdict word stays `RUNNING` but the exit code is not the healthy `0`. |
 | `4` | `BLOCKED` | No task is `WORKING`; a task is `BLOCKED`. |
-| `5` | `HALTED` | A project-scoped `HALT` file, the fleet-wide one at the kanban root, the operator stop file, or an active provider usage-limit pause is holding dispatch. |
+| `5` | `HALTED` | A project-scoped `HALT` file, the fleet-wide one at the kanban root, the operator stop file, an active provider usage-limit pause, a missing dev tree, an unusable temp root or a refusal every wake stops on before it starts is holding dispatch. |
 | `6` | `STUCK-LOCK` | No task is `WORKING` or `BLOCKED`, work is queued, and this project's lock is stale or unprovenanced. |
 
 **All-projects aggregation.** When neither `--project` nor `$PGAI_PROJECT_NAME`
@@ -788,12 +935,16 @@ prints below it. Seven sections, each answering a different question.
 | `== posture ==` | *What standing posture is in force?* `HALT`/`HALT-AFTER` (a version-pinned `HALT-AFTER` token also renders its until target), the four resolved deferral-posture lines with the tier each value came from, the project's Active RC, and every pending requirements bundle with its `## Status` (`no pending bundles` when there are none). This is where the deferral-posture report lives now. |
 | `== discovery skip reason ==` | *Why did discovery or a gate last refuse for this project?* The project's most recent refusal, read back from its refusal ledger — see below. |
 | `== docker use ==` | *When did this install last reach for docker?* The last line of `<kanban_root>/logs/docker-use.log` as `last docker use: <line>`, or `no docker use recorded (<path>)` when there is none. The log is the install's, not the project's; see "deep-verify, cold-build-now" for what it records. |
-| `== providers ==` | *Can a wake reach its providers?* One line per provider in `kanban.cfg [providers] available`, the active one marked `*`: its CLI version, login state and method, the default model and effort, and how many agent sessions of it run now — or `not installed` when its CLI is not on the wake's `PATH`. The same report `provider-status.sh` prints in full, so no account or credential appears. Install-wide, not per project. |
+| `== providers ==` | *Can a wake reach its providers?* One line per provider in `kanban.cfg [providers] available`, the active one marked `*`: its CLI version, login state and method, the default model and effort, and how many agent sessions of it run now — or `not installed` when its CLI is not on the wake's `PATH`, or `tool unknown (the wake environment could not be loaded), login unknown` when no CLI could be looked for, with one `warning:` line saying why — with a `paused:` line under it while its usage-limit pause is in force. Then one `scheduler:` line naming what drives the root — `crontab`, `bundled scheduler` or `none configured` — and, for the bundled scheduler, `running (pid N)` or `not running`, with the age of its last `fired` line in `logs/pseudocron.log` when there is one; a `note:` line follows when each tool was judged on the caller's `PATH` only. A stopped or absent scheduler, or a running bundled scheduler whose environment this host cannot read, is a state on that line, never a `warning:`. The same report `provider-status.sh` prints in full, so no account or credential appears. Install-wide, not per project. |
 
 **The most recent refusal is queryable, and "none" is not the same answer as
-"unreadable."** Every dual-channel refusal in the framework records itself as
-the project's most-recent-refusal entry at `projects/<name>/refusal-ledger.md`.
-That file holds exactly one record and is overwritten on each new refusal — it
+"unreadable."** A dual-channel refusal records itself as the most-recent-refusal
+entry of the project in scope — the project the emitter is given, else
+`PGAI_PROJECT_NAME` — at `projects/<name>/refusal-ledger.md`. A refusal with no
+project in scope is recorded in no ledger: one raised at the kanban root or
+before a project is resolved, and the project resolver's own
+`project_resolve.not_found` and `project_resolve.ambiguous` refusals. The ledger
+file holds exactly one record and is overwritten on each new refusal — it
 answers "right now," not "ever"; the wake log already keeps the history.
 `== discovery skip reason ==` reads that record back and prints its timestamp,
 the surface that raised it, and the refusal's own three fields: `error`,
@@ -1029,7 +1180,8 @@ The read side's refusals are in the `why.sh` section above.
 | Refusal | Verbs | Cause |
 |---|---|---|
 | `defer.project_required`, `undefer.project_required` | both | No project named and no `$PGAI_PROJECT_NAME`. A posture is always per-project: its cfg tiers and its campaign file both live under one project's directory. |
-| `defer.project_not_found`, `undefer.project_not_found` | both | The named project has no directory. Arming there would write a file nothing ever reads. |
+| `project_resolve.not_found`, `project_resolve.ambiguous` | both | The name matches no registered project, or is a prefix of several. The name is resolved first: an exact name, then an unambiguous prefix. |
+| `defer.project_not_found`, `undefer.project_not_found` | both | The name is registered in `projects.cfg` (or the root has no `projects.cfg`) but has no folder under `projects/`. Arming there would write a file nothing ever reads. |
 | `defer.until_required` | `defer.sh` | No `--until`. A campaign always names the release it runs until — a file with no target is the silently-off state the design forbids. |
 | `defer.until_malformed` | `defer.sh` | `--until` is not well-formed `vX.Y.Z`. Refused at write time so it never reaches disk. |
 
@@ -1229,8 +1381,8 @@ cron expresses the cadence directly in its day-of-week field:
 
 Under pseudocron, whose job table matches minute-of-hour alone, the same entry
 fires hourly and the script's own due-check supplies the "once a week" half —
-every firing outside the off-hours window, or under a week since the last run,
-costs nothing:
+every firing outside the off-hours window, or within a week of the scheduled
+slot (the window's opening) the last run belongs to, costs nothing:
 
 ```
 15  PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --scheduled >> logs/cron-deep-verify.log 2>&1
@@ -1441,14 +1593,16 @@ Three examples. A clean RC on a `matrix` lane:
 ship-policy: decision=SHIP-FUNCTIONAL posture=matrix trigger=none notes_status=FUNCTIONAL
 ```
 
-A report that fires trigger 2, on a `matrix` lane (message and remedy
-abbreviated here):
+A report that fires trigger 2, on a `matrix` lane (message abbreviated
+here; the remedy of a trigger 2 or 3 stop ends with the forced ship, and the
+HALT file, the HALT Event and the inbox entry of the full run hold the same
+remedy):
 
 ```
 ship-policy: decision=HALT posture=matrix trigger=2 notes_status=none
 error:   cm-release.trigger-2.systemic-risk-high
 message: Trigger 2: TESTER report systemic_risk=high for <version> (task <tester-task>) and the finding is not clear to ship: …
-remedy:  Read <report path> for the high-risk findings, fix or triage them, re-run TESTER, then re-invoke scripts/cm/release.sh.
+remedy:  Read <report path> for the high-risk findings, fix or triage them, re-run TESTER, then re-invoke scripts/cm/release.sh. Or ship <version> as it is: the operator runs `<kanban root>/scripts/cm/release.sh --project <name> --force --reason "write your reason here"` in a shell, outside any agent wake, with a reason of their own in place of the sample text; the reason is recorded in release-state.md and the release notes are stamped SHIPPED-BY-OPERATOR-OVERRIDE.
 ```
 
 The same report on an `always` lane:
@@ -1526,7 +1680,7 @@ scripts/cm/release.sh --project my-app \
 | `--project <name>` | yes | Project whose Active RC is being shipped. Falls back to `$PGAI_PROJECT_NAME`. |
 | `--force` | no | Pass an in-scope ship-policy stop instead of halting on it. Never valid alone — `--reason` is mandatory whenever `--force` is present. |
 | `--reason "<text>"` | with `--force` | Why this release must ship despite the stop. Free text, copied verbatim into the permanent record. |
-| `--help`/`-h` | no | Print usage and exit 0. `--force` is deliberately not listed as a flag there — the output names it only to say `--decide-only` refuses it — and an unforced invocation, `--help` included, behaves exactly as it did before the flag existed. |
+| `--help`/`-h` | no | Print usage and exit 0. `--force` and `--reason` are listed there under "Operator-only options", with the refusal inside an agent wake; an unforced invocation behaves as if the flags did not exist. |
 
 **What it reaches.** Triggers 2 and 3 under `ship_posture = matrix` — the matrix's
 judgement calls about *this* release's own findings, and its only rows that halt:
@@ -1640,7 +1794,7 @@ scripts/unwind-rc.sh --project my-app --key v0.7.17 --confirm   # execute withou
 
 | Flag | Effect |
 |---|---|
-| `--project <name>` | Project name (must match `projects/<name>/` and `projects.cfg`). Required. |
+| `--project <name>` | Project name (must match `projects/<name>/` and `projects.cfg`). Falls back to `$PGAI_PROJECT_NAME`; required when that is unset. |
 | `--key vX.Y.Z` | RC version to unwind. Must match the project's Active RC unless `--force` is given. Required. |
 | `--dry-run` | Print the unwind plan and exit without modifying state. |
 | `--confirm` | Answer the confirmation prompt non-interactively, for a caller with no terminal on stdin. Bypasses no check. |
@@ -1673,7 +1827,7 @@ scripts/cm/cancel-rc.sh --project my-app --key v0.7.17 --yes    # execute withou
 
 | Flag | Effect |
 |---|---|
-| `--project <name>` | Project name. Required. |
+| `--project <name>` | Project name. Falls back to `$PGAI_PROJECT_NAME`; required when that is unset. |
 | `--key vX.Y.Z` | RC version to cancel. Must match the project's Active RC unless `--force` is given. Required. |
 | `--yes` | Answer the confirmation prompt. |
 | `--force` | Skip only the Active-RC match check. The named RC's branch and per-RC record are cleaned up, and `release-state.md`, which then names a different RC, is left unchanged. It does not answer the prompt: without `--yes` the command still asks. |
@@ -1772,8 +1926,8 @@ scripts/overwatch-attach-fix-rewrite.sh --project my-app --kanban-root "$KANBAN_
 
 **Exit 0** means the block was appended. **Exit 1** covers bad input, no bug file
 matching `--bug-id`, and the fail-loud preconditions — a bug file with no
-existing `## Fix` section, an empty `--forbidden-approach`, no
-`--ground-truth-ref`. A refused invocation prints its reason to stderr and
+existing `## Fix` section, an empty or blank `--forbidden-approach` or
+`--correct-direction`, no `--ground-truth-ref` or a blank one. A refused invocation prints its reason to stderr and
 writes nothing, so the bug file is left exactly as it was found.
 
 The append never edits in place: the original `## Fix` section is preserved
@@ -1790,8 +1944,11 @@ another block — and one attached rewrite already satisfies the precondition.
 unregisters: the project's entry leaves `projects.cfg`, and `projects/<name>/`
 stays on disk, so `add-project` can register it again. `--force` also deletes
 the project directory, and that cannot be undone. It also deletes the project's
-temp subtree, its wake-batch guard and lock-starvation records under `locks/`
-and the task-liveness records of its tasks; `--dry-run --force` lists them.
+temp subtree, the temp folder its `temp_dir` setting names (when that folder is
+inside the temp root, outside `projects/`, and no other project's `temp_dir`
+folder holds it or lies in it), its wake-batch guard and lock-starvation
+records under `locks/` and the task-liveness records of its tasks;
+`--dry-run --force` lists them.
 
 ```bash
 scripts/remove-project.sh --project my-app --dry-run   # print the plan
@@ -1801,13 +1958,13 @@ scripts/remove-project.sh --project my-app --force     # unregister and delete p
 
 | Flag | Effect |
 |---|---|
-| `--project <name>` | Project name. Not resolved by prefix, so a project that is no longer registered can still be named. Required. |
+| `--project <name>` | Project name. Not resolved by prefix, so a project that is no longer registered can still be named. Falls back to `$PGAI_PROJECT_NAME`; required when that is unset. |
 | `--force` | Also delete `projects/<name>/`. Does not bypass the Active-RC refusal. |
 | `--dry-run` | Print the plan and exit without changing anything. |
 
 **A project with an RC in flight is never removed.** When the project's
-`release-state.md` records an Active RC, or its Active RC field does not
-validate, the command refuses before changing anything: exit 2,
+`release-state.md` records an Active RC, its Active RC field does not
+validate, or the file cannot be read or decoded as UTF-8, the command refuses before changing anything: exit 2,
 `remove_project.active_rc` (or `remove_project.release_state_invalid`).
 `--force` does not get past it, and neither does `--dry-run`, which refuses
 the same way. Ship or cancel the RC first, then re-run.
@@ -1989,36 +2146,88 @@ scripts/provider-status.sh --json   # the same report as one JSON object
 Each block holds:
 
 - **tool** and **version** — the CLI found on the wake's `PATH`, or `not
-  installed`, which is a fact of the report, not an error of the command.
+  installed`, which is a fact of the report, not an error of the command;
+  `unknown (the wake environment could not be loaded)` when the CLI was not
+  looked for (see "It sees what a wake sees" below). `--json` carries
+  `tool_state` — `found`, `missing` or `unknown` — beside `installed`.
   A CLI that is not also on the `PATH` the scheduled wakes run with (the
   crontab job line's `PATH=` with `shell-env` sourced over it, or the bundled
   scheduler's environment) reads `tool: <path> (not on the scheduler's
   PATH)`, followed by a `remedy:` line naming the `export PATH="<folder>:$PATH"`
-  line to add to `shell-env`; when neither scheduler can be read, a warning
-  says so and the CLI is judged on the caller's `PATH` alone;
+  line to add to `shell-env`; when the scheduler's `PATH` cannot be read, the
+  CLI is judged on the caller's `PATH` alone (see the `scheduler:` line below);
 - **login** — `logged in`, `not logged in` or `unknown`, and the method, from the
-  CLI's own status command (`claude auth status`, `codex login status`);
+  CLI's own status command (`claude auth status`, `codex login status`). A
+  key-based Codex provider is the exception: when the Codex configuration
+  file a wake reads (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`)
+  has a `model_provider` naming a `[model_providers.<id>]` table with an
+  `env_key`, `codex login status` is not asked and the line reads
+  `key provider (<VARIABLE> set)`, or names the variable and the root's
+  `secrets` and `claude-env` to export it in when it is unset or empty
+  (`--json` state `key-provider`). A configuration file that is not valid TOML
+  leaves the login check as it is and adds one `warning:` naming the file;
+- **paused** — only while the provider's usage-limit pause is in force
+  (`provider-pause/<provider>.pause` with its `resumes_at` ahead, the marker
+  `why.sh` reads): `paused: at its usage limit until <resumes_at>
+  (<signature>); dispatch resumes by itself then`. The marker is read, never
+  changed; an ended one changes nothing. `--json` carries `paused_until` on
+  every provider (the `resumes_at` text, or `null`);
 - **model** and **effort** — what a dispatch would use: the section default
   plus each role that differs, with the `PGAI_<ROLE>_MODEL` and
   `PGAI_<ROLE>_EFFORT` overrides counted for the active provider;
 - **sessions** — the agent sessions of that provider running now on this
   host, with role, task ID and pid.
 
+After the blocks, one **`scheduler:`** line states which scheduler drives the
+root: `scheduler: crontab`, `scheduler: none configured`, or
+`scheduler: bundled scheduler, running (pid N)` / `not running`, followed by
+`, last fired <age> ago` when `logs/pseudocron.log` holds a `fired` line.
+`crontab` means a crontab job line of this root runs a wake, OVERWATCH sweep
+or cleanup script under `<root>/scripts/`: the root written out, in quotes
+(`"<root>"/scripts/...` too), through `$HOME`, `~` or a variable the crontab
+sets above the line, or changed into first (`cd <root> && bash
+scripts/wake-batch.sh`). A comment, another root's line, a relative
+`scripts/...` with no `cd` before it, and a line that names the root but runs
+none of those scripts do not count. `container-up.sh`, the dashboard's
+schedule and the upgrade's crontab Python check read the crontab by the same
+rule. When the scheduler's `PATH` was not read because no scheduler is set up, or
+because `pseudocron.env` sets no `PATH` and the bundled scheduler is either not
+running or running in a process whose environment this host cannot read
+(another user's, or one in another pid namespace), a `note:` line says each
+tool is judged on the caller's `PATH` only. None of these is a fault, so none
+prints a `warning:`; a `warning:` stays for a `PATH` that
+cannot be read for a fault, such as the root's `shell-env` failing to apply.
+`--json` carries the same state in a top-level `scheduler` object.
+
 **It sees what a wake sees.** The CLIs are asked after `shell-env`,
-`claude-env` and `secrets` are loaded, as a wake loads them, so a token
+`claude-env` and `secrets` are loaded by the code the wake uses, so a token
 exported from `secrets` counts. A plain shell can therefore disagree with
-this command; this command is the one that matches a dispatch.
+this command; this command is the one that matches a dispatch. When `secrets` or `claude-env` has a syntax error, or
+the script that loads them does not finish in time, no tool is looked for:
+each reads `tool: unknown (the wake environment could not be loaded)` with
+its login `unknown` (`--json` `tool_state` and login state `unknown`), the
+active provider reads not ready, and one `warning:` says why — for a syntax
+error the refusal's error key, message and remedy, never a line of the file.
 
 **No credential is printed.** Only the login state and a method from a fixed
 list appear, and the version number alone. An account name, email address or
-any part of a key or token never does. Nothing is written.
+any part of a key or token never does; of a key variable only whether it is
+set is asked. No model is called, no server is contacted and nothing is
+written: a ready key-based provider is configured, not proven to answer. A
+server that refuses the key or cannot be reached shows in the wake's own log
+and refusal.
 
-**Exit codes:** `0` the active provider is installed, logged in and on the
-scheduler's `PATH` · `3` it is not (not installed, logged out, login unknown,
-or not on the scheduler's `PATH`) · `2` usage error. Exit 3
-makes it usable as a check before switching providers or after a login
-repair. `why.sh --details` shows one line per provider from the same report
-under `== providers ==`, and `GET /providers` returns the `--json` object.
+**Exit codes:** `0` the active provider is installed, logged in (a key-based
+Codex provider: its key variable set and non-empty), on the scheduler's
+`PATH` and not paused · `3` it is not (not installed, its tool unknown
+because the wake environment could not be loaded, logged out, login
+unknown, key variable unset or empty, not on the scheduler's `PATH`, or
+paused at its usage limit) · `2` usage error. A pause on a provider that is
+not active shows its line and leaves the exit code alone. Exit 3 makes it
+usable as a check before switching providers or after a login
+repair. `why.sh --details` shows one line per provider and the `scheduler:`
+line from the same report under `== providers ==`, and `GET /providers`
+returns the `--json` object.
 
 ---
 
@@ -2114,7 +2323,7 @@ not indexed)`. A few lines can stand in for hits or follow them:
 
 - `no indexed file calls greet` — the answer is empty, and every file that could change it was read.
 - `incomplete: <reason>` — a file the graph does not read could add a hit, and the reason names it.
-- `not indexed: <reason>` — the symbol or file is not in the graph (exit 4). When near names exist, `similar: ...` follows.
+- `not indexed: <reason>` — the symbol or file is not in the graph (exit 4). For `callers` and `tests-for`, the call sites the graph knows of the name follow it, one hit line each. When near names exist, `similar: ...` follows.
 - `unavailable: <reason>` — the graph is not offered for this project (exit 3).
 
 `status` prints one `label: value` line per figure, each language as
@@ -2339,9 +2548,9 @@ probes.
 | Exit | Meaning |
 |---|---|
 | `0` | Answered, an empty answer included; `search` found at least one match; `status` reported; `extractors` listed; `refresh` or `rebuild` built; `health` found the graph `healthy`, `repaired` or `not applicable`, or another build of the root in progress. A failed project plugin's files count as not indexed, so the exit code is the one that coverage gives: `3` when they leave the main language unread. |
-| `2` | Usage error: an unknown flag (`code-graph.sh: unknown argument: --X`), a bad subcommand or argument, a malformed or unknown project, a root that is not a directory, or no kanban root in the environment. For `impact` also: a root that is not a git checkout, a `--base` that names no commit (or no default base found), `--changed` given twice, or `--json` with `--tests-only`. For `map` and `pack` also: a `--budget-lines` that is not a whole number of at least 1. For `pack` also: no `--symbol` and no `--file`. For `health` also: `--root`, or `--no-repair` with another subcommand (with `health` it is accepted before or after the subcommand). For `search` also: a blank TEXT, a `--kind` it does not list, or a `--limit` that is not a whole number from 1 to 200, refused before anything is read or built; `--kind` or `--limit` with another subcommand. For `docs-for` also: no form or more than one, `--changed` or `--base` without `--for-changes`, and for `--for-changes` read from git, what `impact` refuses. |
+| `2` | Usage error: an unknown flag (`code-graph.sh: unknown argument: --X (see code-graph.sh --help)`), a bad subcommand or argument, a malformed or unknown project, a root that is not a directory, or no kanban root in the environment. For `impact` also: a root that is not a git checkout, a `--base` that names no commit (or no default base found), `--changed` given twice, or `--json` with `--tests-only`. For `map` and `pack` also: a `--budget-lines` that is not a whole number of at least 1. For `pack` also: no `--symbol` and no `--file`. For `health` also: `--root`, or `--no-repair` with another subcommand (with `health` it is accepted before or after the subcommand). For `search` also: a blank TEXT, a `--kind` it does not list, or a `--limit` that is not a whole number from 1 to 200, refused before anything is read or built; `--kind` or `--limit` with another subcommand. For `docs-for` also: no form or more than one, `--changed` or `--base` without `--for-changes`, and for `--for-changes` read from git, what `impact` refuses. |
 | `3` | The graph is unavailable for this project, and the reason is printed. Either `[codegraph]` settings or the coverage rule it out (nothing is built), no checkout root is configured, or the build failed. `status` exits 3 for an unavailable project too. `extractors` exits 3 only when no usable checkout root is configured. `health` exits 3 when the verdict is `degraded`. `docs-for` also exits 3 when the docs are off (`doc_links = false`) or not indexed. |
-| `4` | The symbol or file is not indexed: no file the graph reads defines it, or the file is in a language no extractor reads. A symbol in a file the graph does not read answers `not indexed`, never an empty list of callers. `impact` exits 4 only when every changed file is not indexed; one indexed or deleted file answers 0. `pack` exits 4 only when every name given is not indexed; one indexed name answers 0. `docs-for` exits 4 only in the SYMBOL and `--file` forms. `search` exits 4 when no definition of the kinds asked matches TEXT. |
+| `4` | The symbol or file is not indexed: no file the graph reads defines it, or the file is in a language no extractor reads. A symbol in a file the graph does not read answers `not indexed`, never an empty list of callers; for `callers` and `tests-for` the call sites the graph knows follow the `not indexed:` line. `impact` exits 4 only when every changed file is not indexed; one indexed or deleted file answers 0. `pack` exits 4 only when every name given is not indexed; one indexed name answers 0. `docs-for` exits 4 only in the SYMBOL and `--file` forms. `search` exits 4 when no definition of the kinds asked matches TEXT. |
 
 Refusals print `error`, `message` and `remedy` on stderr.
 
@@ -2472,11 +2681,15 @@ $KANBAN_ROOT/scripts/measure-starts.sh --kanban-root "$S" --batch coder demo --j
 #### project-summary.sh — historical audit report for a project
 
 Reads a project's bugs, priorities, requirements, release notes and task
-status files and prints one report: version and release history, requirements
+status files, live and archived (`archive/<project>/`, each item counted once;
+each folder's `README.md` and template file are skipped by exact name), and
+prints one report: version and release history, requirements
 shipped and queued, bug counts by status and severity, priorities, bundles and
-recent activity. Read-only. With `--llm` it sends each item to the Anthropic
-API for a prose summary, which needs `ANTHROPIC_API_KEY` and costs tokens; the
-default offline mode builds every one-liner from file metadata.
+recent activity. Read-only. With `--llm` each item's prose summary is one
+model call of the active provider's CLI with the `[models.<provider>] summary`
+model, run in the wake environment and billed as a wake is; it needs no key
+variable of its own. The default offline mode builds every one-liner from file
+metadata.
 
 ```text
 Usage: project-summary.sh [--project <name>|all] [--days N] [--brief] [--all] [--llm] [--format text|md|json] [--output FILE] [--kanban-root <path>] [--help]
@@ -2486,6 +2699,17 @@ Usage: project-summary.sh [--project <name>|all] [--days N] [--brief] [--all] [-
   is registered. `--project all` adds one section per project plus totals.
 - `--days N` — limit the "recent" sections to the last N days.
 - `--brief` — counts only. `--all` — no truncation in any section.
+- `--llm` — one model call per item, through the active provider's CLI
+  (`[providers] active`) built by the provider library as a wake turn is, in
+  the wake environment: `shell-env`, `claude-env`, then `AI_AUTH_MODE` and
+  `secrets`. The model is `[models.<provider>] summary`, else that section's
+  `default`; both empty, no model option is passed and the CLI chooses. A
+  call that fails or does not answer within 60 seconds prints one WARNING and
+  the item keeps its offline one-liner. With no CLI of the active provider on
+  the wake's `PATH` the run refuses before reading any item and exits 1
+  (`project_summary.provider_cli_missing`), as it does for a `secrets` or
+  `claude-env` with a syntax error. Without `--llm` no `secrets` is read and
+  no CLI starts.
 - `--format` — `text` (default), `md` or `json`. `--output FILE` writes there
   instead of stdout.
 
@@ -2643,19 +2867,23 @@ USAGE:
   canary-subagent-prompt.sh [--kanban-root PATH] [--timeout SECONDS]
 ```
 
-- `--kanban-root PATH` — the kanban root whose `logs/` receives the memo,
-  whose `kanban.cfg` names the auth mode and whose `secrets` file is loaded.
-  Default: `$PGAI_AGENT_KANBAN_ROOT_PATH`, else the script's own install root.
+- `--kanban-root PATH` — the kanban root whose `logs/` receives the memo and
+  whose `shell-env`, `claude-env`, `kanban.cfg` auth mode and `secrets` file
+  are loaded. Default: `$PGAI_AGENT_KANBAN_ROOT_PATH`, else the script's own
+  install root.
 - `--timeout SECONDS` — how long the model call may take. Default: 300.
 - `-h`, `--help` — show the help and exit 0.
 
-It first exports `AI_AUTH_MODE` as the wake does: a set, non-empty value in
-the caller's environment is kept, else `kanban.cfg` `[providers]
-ai_auth_mode` under the kanban root, else `oauth`. When `<kanban root>/secrets`
-exists it is then sourced in that environment and the CLI calls run with it
-loaded, so the model call has the credentials the wake's provider calls have
-in either auth mode; without it they run in the caller's environment plus
-`AI_AUTH_MODE`. No value from the file is printed, logged or written.
+It first loads the environment a wake gives its provider CLI, by the code
+the wake runs: the root's `shell-env`, then its `claude-env`
+(`lib/env_bootstrap.sh`), then `AI_AUTH_MODE` and the root's `secrets`
+(`wake_secrets_source`, `lib/wake_secrets.sh`). `AI_AUTH_MODE` is a set,
+non-empty value in the caller's environment, else `kanban.cfg` `[providers]
+ai_auth_mode`, else `oauth`, exported before `secrets` is sourced. The CLI
+calls run in that environment, so the model call has the credentials and
+settings the wake's provider calls have, in either auth mode. Whatever
+`secrets` prints goes to stderr; no value either file sets is printed, logged
+or written. The Claude CLI is used whatever `[providers] active` says.
 
 It runs `claude --version`, then one `claude -p` call with `--session-id`,
 the flag naming a scratch file that holds a nonce line, and an inline
@@ -2677,17 +2905,152 @@ it is missing, not `PASS`, or for another CLI version.
 
 Exit codes: `0` PASS (memo written), `1` FAIL (memo written), `2` the canary
 could not run, or a usage error — one line on stderr and the memo left as it
-was. "Could not run" is `<kanban root>/secrets` existing but failing to
-source, no `claude` on PATH, `claude --version` failing, no scratch folder, a
-`claude -p` that cannot start, runs past `--timeout` or exits non-zero other
+was. "Could not run" is no kanban root, a `claude-env` or `secrets` under it
+with a bash syntax error (the refusal, `env_bootstrap.claude_env_syntax_error`
+or `wake_secrets.syntax_error`, is on stderr and no CLI starts), no `claude`
+on PATH, `claude --version` failing, no scratch folder, a `claude -p` that
+cannot start, runs past `--timeout` or exits non-zero other
 than by refusing the flag, or no wrapper record for the session id. A non-zero
 exit is reported with the CLI's own reason: its standard output's last
 non-empty line, else its standard error's. A CLI that is not logged in is
 named as such, with the remedy: log in, or put the login in
-`<kanban root>/secrets`.
+`<kanban root>/secrets`; with `ANTHROPIC_BASE_URL` set and
+`ANTHROPIC_AUTH_TOKEN` empty (a private model server with no token), set
+`ANTHROPIC_AUTH_TOKEN` there instead, any value if the server asks for none.
 
 ```bash
 $KANBAN_ROOT/scripts/canary-subagent-prompt.sh
+```
+
+#### cost-report.sh — what one project's agent runs cost
+
+Prints a project's token cost for a day, week, month, year, date range or RC:
+the total, the split by agent and by model, and a comparison with the
+subscription prices in `scripts/lib/token_pricing.json`. It reads the
+roll-ups `pm-agent/aggregate_tokens.py` writes, rebuilding one first when it
+is missing or older than the task records it is built from; it changes
+nothing else. Its REST twin is `GET /costs` (`project`, `month`, `day`, `rc`).
+
+```text
+Usage: cost-report.sh [--month YYYY-MM] [--day YYYY-MM-DD] [--rc <version>]
+                      [--week [YYYY-Www|current]] [--year [YYYY|current]]
+                      [--since YYYY-MM-DD] [--until YYYY-MM-DD]
+                      [--last N] [--last-N-days N]
+                      [--project <name>] [--csv]
+                      [--kanban-root <path>] [-h|--help]
+```
+
+- Scope — at most one of `--month`, `--day`, `--rc`, `--week`, `--year`,
+  `--last` (alias `--last-N-days`), or `--since` with or without `--until`.
+  Default: the current month to date. `--week` and `--year` with no value, or
+  `current`, run from the start of the period to today; `--last 1` is today
+  only. Days are UTC days.
+- `--project <name>` — the project to report on. Required unless
+  `$PGAI_PROJECT_NAME` is set.
+- `--csv` — CSV rows in a stable column order instead of the text report.
+- `--kanban-root <path>` — read a different kanban root than
+  `$PGAI_AGENT_KANBAN_ROOT_PATH`.
+
+A scope with no data prints a message and exits 0; a usage error exits 1.
+
+```bash
+$KANBAN_ROOT/scripts/cost-report.sh --project my-app --last 7          # example project
+$KANBAN_ROOT/scripts/cost-report.sh --project my-app --week 2026-W19 --csv   # example project and week
+```
+
+#### metrics-report.sh — RC and day metrics, reliability streaks, inbox counts
+
+Prints the metrics the release machinery records: one RC's or one UTC day's
+rollup as JSON, the cumulative `history.csv`, every RC rollup as JSON Lines,
+a live tail of RC closes, each project's Hands-off and Clean reliability
+streaks, and each project's open operator-inbox count. It changes nothing,
+except that an `--rc` or `--day` rollup that is missing or stale is built
+first; a missing `--rc` rollup only for a release a task record or
+`release-state/<version>.json` names. `GET /projects/{name}/reliability` returns the same
+`reliability.json` that `--reliability --format json` prints.
+
+```text
+Usage: metrics-report.sh --rc <version> | --day <YYYY-MM-DD> | --csv | --format jsonl | --tail
+                         [--project <name>] [--kanban-root <path>]
+       metrics-report.sh --reliability [--format json] [--now <iso>] [--project <name>] [--kanban-root <path>]
+       metrics-report.sh --inbox [--project <name>] [--kanban-root <path>]
+       metrics-report.sh -h|--help
+```
+
+- `--rc <version>`, `--day <YYYY-MM-DD>` — print that rollup as JSON. The
+  day output adds `inbox_open`, the project's open inbox count.
+- `--csv` — print `history.csv`. `--format jsonl` — one JSON object per RC.
+  `--tail` — follow `history.csv` with `tail -f`; Ctrl-C stops it.
+- `--reliability` — the streak lines the rc-metrics pane shows, for every
+  registered project, or one with `--project`. With `--format json` and a
+  project, print that project's `reliability.json` as stored. `--now <iso>`
+  counts the streak hours to that time instead of now.
+- `--inbox` — `<project>: <N> open`, one line per project, or one with
+  `--project`.
+- `--project <name>` — required (or `$PGAI_PROJECT_NAME`) for every mode but
+  `--reliability` and `--inbox`.
+- `--kanban-root <path>` — read a different kanban root than
+  `$PGAI_AGENT_KANBAN_ROOT_PATH`.
+
+Exit codes: `0` success, `1` usage or configuration error, `2` the requested
+data was not found.
+
+```bash
+$KANBAN_ROOT/scripts/metrics-report.sh --reliability
+$KANBAN_ROOT/scripts/metrics-report.sh --rc v1.4.0 --project my-app   # example release and project
+```
+
+#### kanban-status.sh — one project's status in one screen, no tmux
+
+Prints a one-shot status view of a project: version, active RC and last
+release, HALT state, the working task, each role's queue counts, a progress
+bar, blocked tasks, the quarantined intake count and the resolved
+`ship_posture`. It reads only: an absent or unrecognized `ship_posture` reads
+as `matrix` and warns on stderr, and the operator inbox question is left to
+the OVERWATCH sweep and the release. Its REST twin is `GET /status` (`project`, `no_color`).
+
+```text
+Usage: kanban-status.sh --project <name> [--kanban-root <path>] [--no-color] [-h|--help]
+```
+
+- `--project <name>` — required unless `$PGAI_PROJECT_NAME` is set. A name no
+  `projects.cfg` entry matches is refused on stderr with exit 1, and nothing
+  is read.
+- `--no-color` — no ANSI colour codes. `TERM=dumb` or `NO_COLOR=1` does the
+  same.
+- `--kanban-root <path>` — read a different kanban root.
+
+```bash
+$KANBAN_ROOT/scripts/kanban-status.sh --project my-app --no-color   # example project
+```
+
+#### api-server.sh — start, stop and check the REST API server
+
+Manages the operator REST API: `start` runs the server in its own process
+group, writing a pidfile under the kanban root and a log under the framework
+temp root. Nothing starts it automatically. It fronts no single endpoint; it
+serves all of them, as [operator-api.md](operator-api.md) describes.
+
+```text
+Usage: api-server.sh [--kanban-root <path>] <start|stop|status> [--help]
+```
+
+- `start` — start the server.
+- `stop` — stop it, tracked or orphaned, after checking that the process's
+  command line names `pgai_agent_kanban.api.main` and, for an untracked
+  server, this kanban root. An unrelated process on the port, or another
+  install's server, is refused with exit 1 and nothing is signalled. Then
+  confirms the port is free.
+- `status` — `running (pid <N>)`; a line naming the process that holds the
+  port without a pidfile; or `not running`, with exit 1. Another install's
+  server on the port is named with its root, also with exit 1.
+- `--kanban-root <path>` — act on a different kanban root.
+
+The port is `PGAI_API_PORT` when set, else `kanban.cfg` `[api] port`, else
+8300.
+
+```bash
+$KANBAN_ROOT/scripts/api-server.sh status
 ```
 
 ### Quarantined intake
@@ -2712,7 +3075,7 @@ line that restores it. Read-only. Over REST the same listing is
 Usage: list-rejected.sh [--project <name>] [--help]
 ```
 
-Without `--project` it covers every project. `NO_COLOR=1` turns colour off.
+Without `--project` it covers every project. It colours its output only when writing straight to a terminal; `NO_COLOR=1` turns colour off there too.
 
 ```bash
 $KANBAN_ROOT/scripts/list-rejected.sh --project my-app   # example project
@@ -2754,8 +3117,10 @@ Runs a wake for one agent that processes at most one task per registered
 project, the projects at the same time, and then exits. It is `wake-batch.sh`
 with `--max-tasks=1` put in front of your arguments, so the same HALT, lock
 and queue rules apply as on a scheduled firing; it runs in the foreground
-until every project's task finishes. To fire a wake and return at once, use
-the `wake-now` verb (in the generated reference below) instead.
+until every project's task finishes. To fire a wake and return at once, run
+`wake-now.sh --agent ROLE --bg`, or `wake-now.sh --all` for every pipeline
+agent (the `wake-now` verb in the generated reference below); without `--bg`,
+`wake-now.sh --agent ROLE` also runs in the foreground.
 
 ```text
 Usage: wake.sh --agent=<pm|coder|writer|tester|cm|po> [--max-tasks=N] [--help]
@@ -2870,7 +3235,8 @@ Usage: container-build.sh FLAVOR [FLAVOR ...] [OPTIONS]
 - `--dev-tree DIR` — the checkout to build from.
 - `--no-cache`, `--engine docker|podman`, `--uid N`, `--gid N` — passed to
   `docker/build.sh` (below). `--engine` defaults to
-  `kanban.cfg [docker] docker_exe`, else `docker`.
+  `kanban.cfg [docker] docker_exe`, else `docker`. Without `--uid` a docker
+  build uses your host user's id; `--uid` builds for another user.
 - `--dry-run` — print each build command, and the tag command `--latest` would
   run, and run nothing.
 - `--operator-approved` — accepted and ignored.
@@ -3010,13 +3376,17 @@ Usage: build.sh FLAVOR [OPTIONS]
   `debian`, `rocky9` or `claude-abliterated`.
 - `--tag TAG` — tag `pgai-kanban:TAG` instead of `pgai-kanban:latest`;
   `pgai-kanban:<flavor>` is always added.
+- `--repository NAME` — tag into `NAME` instead of `pgai-kanban`
+  (`NAME:<flavor>` and `NAME:latest` or `NAME:TAG`), so a test build leaves
+  your `pgai-kanban` images untouched.
 - `--no-cache` — build without the engine's layer cache.
 - `--engine docker|podman` — the engine to build with. Default: when
   `PGAI_AGENT_KANBAN_ROOT_PATH` is exported, `[docker] docker_exe` in that
   root's `kanban.cfg` when set; otherwise `docker`.
-- `--uid N` / `--gid N` — build the image's user or group with id `N` instead
-  of 1000. Under docker `--uid` must equal your host user's id:
-  `--uid "$(id -u)"`.
+- `--uid N` / `--gid N` — build the image's user or group with id `N`. Without
+  `--uid` a docker build uses your host user's id (`id -u`), and 1000 when that
+  is 0 or 1000; podman keeps 1000. Give `--uid` to build for another user.
+  Without `--gid` the group keeps 1000.
 - `--dry-run` — print the build command and run nothing.
 - `--operator-approved` — accepted and ignored.
 
@@ -3121,6 +3491,76 @@ $KANBAN_ROOT/scripts/run-detached.sh wait gated
 $KANBAN_ROOT/scripts/run-detached.sh stop gated   # to abandon the run instead
 ```
 
+### Probes in a throwaway root
+
+#### sandbox-run.sh — run a command in a throwaway kanban root
+
+Makes a throwaway kanban root, then runs a command in it with every live name
+removed and nothing else the caller was given removed. A shell inside a wake
+inherits variables that hold resolved paths of the live install — the live
+names — and each one outranks the root names for the code that reads it, so a
+command started with a scratch root that still carries one acts on the live
+install. Use this command for any probe, a command run by hand against a
+scratch copy; agents follow
+[test-authoring-guidelines.md](test-authoring-guidelines.md), "Live-install
+safety".
+
+```text
+Usage: sandbox-run.sh --new [--slug WORD]
+       sandbox-run.sh --root DIR [--home] -- COMMAND [ARG...]
+       sandbox-run.sh --help
+```
+
+- `--new` — makes a new sandbox root under the kanban temp root, at
+  `<temp root>/harness/WORD/run.XXXXXX`, holding `tmp/`, the marker file
+  `.pgai-sandbox-root` and a crontab stand-in, and prints its path as the only
+  line on stdout.
+- `--slug WORD` — with `--new`: the folder under `harness/` the root is made
+  in. Default: `sandbox`. Letters, digits, `.`, `_` and `-`, starting with a
+  letter or digit.
+- `--root DIR -- COMMAND [ARG...]` — runs COMMAND in sandbox root DIR with the
+  environment below. The exit status is COMMAND's: 127 when it cannot be
+  found, 126 when it cannot be started.
+- `--home` — with `--root`: also sets `HOME` to `DIR/home` (created) and
+  removes `CLAUDE_CONFIG_DIR` and `PGAI_PROJECT_NAME`. Use it for a probe of
+  `install.sh` or `upgrade.sh`, which write under `$HOME`.
+- `-h`, `--help` — prints the options and the live names, and changes
+  nothing.
+
+The command started with `--root DIR` gets:
+
+- every live name removed. The list is kept once, in
+  `pgai_agent_kanban/lib/sandbox_env.py`; `--help` prints it;
+- `KANBAN_ROOT` and `PGAI_AGENT_KANBAN_ROOT_PATH` set to `DIR`, and
+  `PGAI_AGENT_KANBAN_TEMP_DIR` set to `DIR/tmp`;
+- `PGAI_CRONTAB_CMD` set to `DIR/.sandbox/crontab`, a stand-in that records
+  each call in `DIR/.sandbox/crontab-calls.log` and keeps the sandbox's own
+  crontab in `DIR/.sandbox/crontab.txt`. It never runs the real `crontab`, so
+  your crontab is unchanged;
+- every other variable as the caller had it, `PATH`, `PGAI_AGENT_ROLE` and
+  `PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE` among them. It never empties the
+  whole environment, which would also remove the names the git boundary guard
+  needs.
+
+Refusals print the three-part error on stderr; nothing is made and no command
+is started.
+
+| Key | Cause | Exit |
+|---|---|---|
+| `sandbox_run.not_a_sandbox` | `DIR` is not a directory holding `.pgai-sandbox-root`: `--new` did not make it, and it may be a live install. A live install has no marker, so it can never be the target. The remedy makes a new sandbox and runs the same command there. | `1` |
+| `sandbox_run.usage` | A command line it cannot read: an unknown argument, `--new` with `--root`, `--slug` without `--new`, `--home` without `--root`, or no command after `--`. | `2` |
+
+A script started with a root and an inherited live path that disagree refuses
+with `env.live_path_mismatch` and prints its own command line run through
+`sandbox-run.sh` as the remedy: [OPERATIONS.md](OPERATIONS.md), "Environment:
+Source-Then-Fail-Loud".
+
+```bash
+# Example: a cleanup dry run in a new sandbox root instead of the live install.
+S="$($KANBAN_ROOT/scripts/sandbox-run.sh --new)"
+$KANBAN_ROOT/scripts/sandbox-run.sh --root "$S" -- bash $KANBAN_ROOT/scripts/cleanup/cleanup.sh --temp-only --dry-run
+```
+
 ### Releases and pushing
 
 #### cm/finalize-release.sh — push a finished release by hand
@@ -3146,6 +3586,7 @@ configured remote for one run.
 has uncommitted changes that arrived after `cm/release.sh` ran, the script
 commits that polish together with a regenerated `CHANGELOG.md` and moves the
 local release tag onto the new commit, so the tag carries the polished notes.
+Anything else that is staged stays staged and out of that commit.
 With no pending polish the step does nothing. Before staging anything it
 refuses, committing nothing, in three cases:
 
@@ -3169,8 +3610,10 @@ Usage: cm/finalize-release.sh [--project <name>] [-y|--yes] [<version-tag>] [--h
 - `--project` — falls back to `$PGAI_PROJECT_NAME`; with neither, it refuses.
 - `-y`/`--yes` — skip the confirmation prompt.
 - `<version-tag>` — the release tag exactly as it exists locally, branch prefix
-  included (`ai_v1.5.0` under the `ai_` prefix). Omitted, it uses the most
-  recent release tag on the main branch.
+  included (`ai_v1.5.0` under the `ai_` prefix). Omitted, it uses the newest
+  release tag on the local main branch, whatever is checked out (the remote's
+  main branch when there is no local one, or when it holds everything the
+  local one does).
 
 ```bash
 $KANBAN_ROOT/scripts/cm/finalize-release.sh --project my-app ai_v1.5.0   # example project and tag
@@ -3185,17 +3628,23 @@ remote, each tag by its explicit ref; no other tag is ever pushed. Once main
 is on the remote, it also retries the RC-branch delete a `## Push Lag Event`
 lists as still on the remote: only `<branch_prefix>rc/<Version>` for that
 event's own version, on that remote; any other listed branch is logged as
-skipped, and no other remote branch is deleted. It uses each
+skipped, and no other remote branch is deleted. When the event names an
+`RC Tip`, the delete is leased on the branch's remote tip and runs only while
+that tip is the `RC Tip` commit or an ancestor of it; a branch that gained a
+commit is logged as kept. It uses each
 project's `git_remote_name` (`origin` when absent or blank). It skips a
 halted project, a local-only project (`push_to_remote = false`) and one it
 cannot resolve to a dev tree — those last two with one log line each — before
 running any git command. Every action and failure is logged to
-`projects/<name>/logs/cm-push-watchdog.log`, and it always exits 0, so a
-network failure never mails you from cron. The shipped crontab templates do
+`projects/<name>/logs/cm-push-watchdog.log`, and a run exits 0 whatever its
+pushes do, so a network failure never mails you from cron. `--project` takes a
+registered name or an unambiguous prefix; any other name exits 1 with the
+`project_resolve.not_found` (or `project_resolve.ambiguous`) block before any
+git command runs. The shipped crontab templates do
 not include it; add a line yourself if you want it.
 
 ```text
-Usage: cm/push-watchdog.sh [--dry-run] [--project <name>] [--help]
+Usage: cm/push-watchdog.sh [--dry-run] [--project <name>] [--kanban-root DIR] [--help]
 ```
 
 ```bash
@@ -3278,6 +3727,85 @@ Usage: import-kanban-config.sh --file <archive> [--force] [--help]
 tar -tzf "$HOME/kanban-config.tar.gz"                                                # example path; list contents
 $KANBAN_ROOT/scripts/import-kanban-config.sh --file "$HOME/kanban-config.tar.gz"           # restore; refuses to overwrite
 $KANBAN_ROOT/scripts/import-kanban-config.sh --file "$HOME/kanban-config.tar.gz" --force   # overwrite, backing up each file
+```
+
+#### export-project.sh — archive one project
+
+Writes a `.tar.gz` of a registered project's whole `projects/<name>/` tree
+plus, when it exists, its `archive/<name>/` tree with `ARCHIVE-LEDGER.tsv`,
+and a `MANIFEST` carrying the kanban version, the project's folder
+(`project_root`) and its `projects.cfg` section. It reads the project and changes nothing. A name `projects.cfg`
+does not register exits 2. Not
+exposed over HTTP: [operator-api.md](operator-api.md), "export-project and
+import-project — the one intentional non-parity".
+
+```text
+Usage: export-project.sh [--project NAME] [--out FILE] [--kanban-root DIR] [-h|--help]
+```
+
+- `--project NAME` — the project to export. Default: `$PGAI_PROJECT_NAME`.
+- `--out FILE` — the archive path. Default:
+  `./<name>-export-<UTC timestamp>.tar.gz`.
+- `--kanban-root DIR` — act on a different kanban root.
+
+```bash
+$KANBAN_ROOT/scripts/export-project.sh --project my-app --out "$HOME/my-app.tar.gz"   # example project and path
+```
+
+#### import-project.sh — restore a project from its archive
+
+Extracts an `export-project.sh` archive into `projects/<name>/`, and into
+`archive/<name>/` when the export carries the project's archive. An imported
+project resumes where it left off. `dev_tree_path` and `git_repo_url` are
+kept when the recorded dev tree is a git checkout on this host; otherwise
+both are blanked and a `NOTICE:` says why. They are also blanked when another
+project registered in this kanban root, parked or not, names that checkout,
+and the `NOTICE:` names that project; a restore of a still-registered project
+under its own name keeps them. The next steps a blanking `NOTICE:` suggests
+follow the imported `push_to_remote`, as `create-project.sh`'s do: a project
+that pushes is told to run `init-project-git-repo.sh`, a local-only one to
+create its base branch in its dev tree, with nothing pushed. A value that is
+neither `true` nor `false` pushes nothing, so it gets the local step, which
+names the value. Not exposed over
+HTTP, for the reason `export-project.sh` gives.
+
+**What it changes.** It writes `projects/<final-name>/` (and
+`archive/<name>/`), where `<final-name>` is `--name` when given. Without
+`--force`, a destination that already exists is refused with exit 4 before
+anything is extracted. `--force` moves the existing directory to
+`<dir>.bak-<UTC timestamp>` and deletes nothing; no other project is
+touched. The work files record absolute paths into the project's folder, so
+the `MANIFEST`'s `project_root` is replaced with `projects/<final-name>/` in
+`project.cfg`, `requirements/*.md` and in each task's `README.md`, `status.md`
+and every `artifacts/*plan*.json` (a plan whose own `.materialized.<hash>`
+receipt sits beside it is left as it is, and an unfinished run's
+`.materializing.<hash>` record is renamed to the rewritten plan's hash); in a
+plan it rewrites, the import also sets a `project_name` naming the original
+project to `<final-name>`. A path in the backslash-quoted form of a PM
+ticket's command is written in that form. The paths are changed before the
+project is registered. Every other byte is kept,
+one that is not UTF-8 included, and one line says how many files changed; nothing is
+rewritten when the two folders are the same, and an archive with no
+`project_root` changes no paths and prints one `WARNING:`. Without
+`--register`, `projects.cfg` is not changed: a `NOTICE:`
+prints the entry to add by hand. There is no dry-run flag: list the archive
+with `tar`, then run without `--force`.
+
+```text
+Usage: import-project.sh --archive PATH [--name NEWNAME] [--register] [--force] [--kanban-root DIR] [-h|--help]
+```
+
+- `--archive PATH` — the archive to import. Required.
+- `--name NEWNAME` — import under a different project name.
+- `--register` — add the project to `projects.cfg` from the archive's
+  `MANIFEST`.
+- `--force` — replace an existing destination, backing it up first.
+- `--kanban-root DIR` — act on a different kanban root.
+
+```bash
+tar -tzf "$HOME/my-app.tar.gz"                                                     # example path; list contents
+$KANBAN_ROOT/scripts/import-project.sh --archive "$HOME/my-app.tar.gz" --register           # restore and register; refuses to overwrite
+$KANBAN_ROOT/scripts/import-project.sh --archive "$HOME/my-app.tar.gz" --register --force   # replace, backing up the existing folder
 ```
 
 ### Cleanup and disk hygiene
@@ -3456,9 +3984,11 @@ $KANBAN_ROOT/scripts/migrate/projects-cfg.sh             # convert
 
 **What it changes.** For every requirements bundle whose target version has a
 tag in the project's dev tree, it rewrites `## Status` from `running` to
-`done` in each bug or priority file the bundle lists. Files at any other
-status, and files no shipped bundle lists, are left alone. Each project needs
-`dev_tree_path` set in its `project.cfg`. Its usage lives in its header
+`done` in each bug or priority file the bundle lists that a `DONE` task of
+that version claims, live or archived. An item the release did not fix is
+left alone and reported as `carried (no DONE task claims it)`. Files at any
+other status, and files no shipped bundle lists, are left alone. Each project
+needs `dev_tree_path` set in its `project.cfg`. Its usage lives in its header
 comment.
 
 ```text
@@ -3572,7 +4102,7 @@ before merging.
 | Script | What it does | Who runs it |
 |---|---|---|
 | cm/promote_bundled_items.py | Moves each bug or priority file a shipped bundle lists from `running` to `done`, but only when a DONE task claims its fix. | CM's release, and the document workflow's finalize step. |
-| `cleanup/test-cleanup.sh` | Lists folders older than 60 minutes and owned by you that the kanban's tests may have leaked: `pgai-test-run.*` scratch roots in `test-runs/` under the kanban temp root, where the unit runner makes them, and directly in the system temp folder or the kanban temp root, where earlier versions made them; and `tmp.*` folders directly in the kanban temp root; removes them with `--delete`. The scheduled temp purge (`cleanup/cleanup.sh`) also removes a `test-runs/pgai-test-run.*` scratch root older than one day that no process works in. Never removed: another program's `/tmp/tmp.*`, another user's folders, anything newer than 60 minutes, a `pgai-test-run.*` scratch root whose runner (named in its `.runner-record`) is still running, and — while any wake lock is held (`locks/repo-wake-*.lock` or `locks/wake-batch-*.lock` naming a running holder) — every listed folder, since a running task may own it; it says how many it left and why, and a later run removes them. Lock files are only read. | On demand, after interrupted test runs. |
+| `cleanup/test-cleanup.sh` | Lists folders older than 60 minutes and owned by you that the kanban's tests may have leaked: `pgai-test-run.*` scratch roots in `test-runs/` under the kanban temp root, where the unit runner makes them, and directly in the system temp folder or the kanban temp root, where earlier versions made them; and `tmp.*` folders directly in the kanban temp root; removes them with `--delete`. The scheduled temp purge (`cleanup/cleanup.sh`) also removes a `test-runs/pgai-test-run.*` scratch root older than one day that no process works in. Never removed: another program's `/tmp/tmp.*`, another user's folders, anything newer than 60 minutes, a `pgai-test-run.*` scratch root whose runner (named in its `.runner-record`) is still running, and — while any wake lock is held (`locks/repo-wake-*.lock` or `locks/wake-batch-*.lock` naming a running holder) — every listed folder, since a running task may own it; it says how many it left and why, and a later run removes them. Lock files are only read. It also lists the private tmux servers killed test runs left running — a server on a `pgai-test-<pid>-<hex>` socket in your tmux directory or a per-test tmux directory whose `<pid>` is no live process — and with `--delete` ends each and removes its socket, at any age and also while a wake lock is held; a server whose test process is alive, or on a socket under any other name, is never ended. The scheduled temp purge ends such servers once they are older than one day. | On demand, after interrupted test runs. |
 | `cleanup/test-stale-artifact-branches.sh` | Smoke tests for `cleanup-stale-artifact-only-branches.sh`. | On demand. |
 | `migrations/migrate_v2.22.5_to_v2.23.0.sh` | Seeds the commented `overwatch_resolve` key into every existing project's `project.cfg`. | `upgrade.sh`, through `migrations/run-migrations.sh`, when an upgrade crosses that version. |
 | `migrations/migrate_v2.24.7_to_v2.24.8.sh` | Seeds the OVERWATCH queue file into every existing project. | `upgrade.sh`, through `migrations/run-migrations.sh`, when an upgrade crosses that version. |
@@ -3848,9 +4378,10 @@ hook skipped as missing or not executable, --dry-run, or a scheduled run
 not due (no record written); 1 = verdict failed or timed-out (a bug per
 failed check filed or cited), or the record could not be written, or
 refused: --image or --operator-approved before the bare --, unregistered
---project, a non-executable in-repo hook, an unwritable log folder, an
-unreadable result, an unrecognized [release] deep_verify value, or
-[hooks] deep_verify_scheduled_args that is not shell words.
+--project, a non-executable in-repo hook, a python3 older than 3.12, an
+unwritable log folder, an unreadable result, an unrecognized [release]
+deep_verify value, or [hooks] deep_verify_scheduled_args that is not shell
+words.
 ```
 <!-- OPERATOR-VERBS-GENERATED:END verb=deep-verify -->
 
@@ -4227,17 +4758,20 @@ Usage: reset.sh [OPTIONS]
 Reset agent tasks or intake items to re-pickable state (operator power tool).
 
 Options:
-  --project NAME     Project name (default: $PGAI_PROJECT_NAME)
+  --project NAME     Project the item lives in (required; $PGAI_PROJECT_NAME is not read)
   --key KEY          Arbitrary key or identifier
-  --keep-artifacts   Preserve the task's artifacts/ contents (default: clear them; agent-task resets only)
+  --keep-artifacts   Preserve the task's artifacts/ contents (default: clear them, keeping a saved patch of uncommitted work and the journal of a plan run that never finished; agent-task resets only)
   --force            Override safety guards
-  --discard-branch   Delete the task's feature branch even when it holds unmerged commits (default: keep it and resume from it; agent-task resets only)
+  --discard-branch   Delete the task's feature branch even when it holds unmerged commits, and a saved patch of uncommitted work (default: keep both and resume; agent-task resets only)
   --kanban-root DIR  Kanban root to act on, anywhere on the command line (default: $PGAI_AGENT_KANBAN_ROOT_PATH, else this install's shell-env)
   --help, -h         Show this help and exit
   (--force is the stale-worktree cleanup flag: clears any residual
-   worktree registration and on-disk path before resetting the task;
-   without --force a detected stale worktree causes a warning and
-   non-zero exit.  Agent-task resets only.)
+   worktree registration and on-disk path before resetting the task,
+   first saving the worktree's uncommitted changes to the task's
+   artifacts/block-evidence/dirty.patch (not with --discard-branch);
+   a file it cannot save stops it with exit 1 before anything is
+   removed.  Without --force a detected stale worktree causes a
+   warning and non-zero exit.  Agent-task resets only.)
   (A feature branch holding commits no other branch has is kept by
    default: the reset prints its tip and commit count, keeps the
    task's logs/progress.log, and the next dispatch resumes from the
@@ -4261,7 +4795,8 @@ Examples:
 
 Exit codes:
   0  reset completed
-  1  usage error or missing argument
+  1  usage error or missing argument; or --force could not save the
+     uncommitted work, or left the worktree registered
   2  ambiguous key; WORKING state refusal (agent-task resets only); or
      stale worktree detected without --force (recipe printed to stderr)
   3  key not found
@@ -4396,7 +4931,9 @@ Options:
 
 Guard: deletion is refused unless the item is in a terminal state:
 DONE, WONT-DO or DUPLICATE (or the retired SUPERSEDED, read as WONT-DO).
-Use --force to bypass the guard (data-loss risk: no undo available).
+Use --force to bypass the guard; an unfinished task is retired (WONT-DO) first.
+A deleted task moves to the project's archive, and archive.sh restores it
+(archive.sh --help says how); a deleted intake file is removed, with no undo.
 Use --dry-run to preview: it applies the same guard and refusals as the
 real run and removes nothing.
 ```
@@ -4462,6 +4999,8 @@ BUG-* numbering:
                      refiling
       ordinals:      second, third, ... tenth, 2nd, 3rd, ...
       a counter:     one trailing number (the -3 in lock-leak-3)
+    Two slugs that end in two different numbers name two defects:
+    login-returns-404 and login-returns-500 are distinct.
     Every other word or number names the defect: pane-shows-3-columns
     and pane-shows-4-columns are distinct, and so are slugs differing
     by first, once or another. An ID mentioned in passing, or a remark
@@ -4473,18 +5012,36 @@ BUG-* numbering:
     Operator Answers sections. The same slug with a changed body is
     deposited as a new bug.
 
+PRIORITY-* names:
+  - The name must be PRIORITY-NNNN-<slug>.md (lower-case kebab slug,
+    optional -YYYYMMDD- after the number), the name discovery accepts;
+    any other PRIORITY-* name is REFUSED (exit 2,
+    intake.priority_filename_malformed) before anything is written.
+
 Requirements files:
+  - The name must be one discovery plans for the project's version
+    semantics: vX.Y.Z-<slug>.md on a semver project, any v<digit>...md
+    name on a label one. Any other is REFUSED (exit 2,
+    intake.requirements_filename_malformed) before anything is written.
   - The vX.Y.Z in a vX.Y.Z-<slug>.md name is the target version. A
     '## Target Version' naming a different version is REFUSED (exit 2)
     before anything is written; the message names both. Leave the
     section empty (or vX.Y.Z) to take the name's version, or write
     auto / next-patch for the next free patch.
+  - On a semver project a version at or below the last release, or
+    at or below the Active RC while an RC is open
+    (intake.requirements_version_released), or one another file in
+    requirements/ or archive/<name>/requirements/ already carries,
+    whatever its status (intake.requirements_version_taken), is
+    REFUSED (exit 2) before anything is written; the remedy renames
+    the file to the next free patch version. auto / next-patch is
+    not checked.
 
 NOTE: intake.sh does NOT validate file contents or check headings
 (a BUG-* draft's body is read only for the same-defect check above,
 a requirements file's only for its '## Target Version').
-The discovery pipeline checks names afterwards and quarantines a file
-it keeps rejecting into
+The discovery pipeline checks names again afterwards and quarantines a
+file it keeps rejecting into
 projects/<name>/rejected/ (legacy fallback: <intake>/.rejected/);
 list-rejected.sh and recover-rejected.sh find and restore it.
 
@@ -4495,9 +5052,11 @@ Examples:
 Exit codes:
   0  File deposited (prints the deposited path)
   1  Usage error, source file problem, or destination directory missing
-  2  Refused: unknown intake prefix, not a bare file name, a BUG-*
-     name off the ledger filename contract, or a requirements file
-     whose '## Target Version' differs from its name's version
+  2  Refused: unknown intake prefix, not a bare file name, a BUG-* or
+     PRIORITY-* name off the ledger filename contract, or a
+     requirements file whose name discovery would skip, whose
+     '## Target Version' differs from its name's version, or whose
+     version is taken, already released or at or below the Active RC
   3  PRIORITY-* or requirements target already exists (no clobber),
      live or archived
   4  Filesystem error during copy
@@ -4702,10 +5261,12 @@ Usage: ship-rc.sh --project <name> --key vX.Y.Z [--dry-run] [--help]
 
 Ship a release candidate by squash-merging it directly into main (single-lane).
 
-Both --project and --key are REQUIRED. Positional invocation is not supported.
+--key is REQUIRED, and so is --project unless PGAI_PROJECT_NAME is set (the
+fallback). Positional invocation is not supported.
 
 Arguments:
-  --project <name>  Required. Project name; drives project resolution via the pp layer.
+  --project <name>  Required unless PGAI_PROJECT_NAME is set (the fallback).
+                    Project name; drives project resolution via the pp layer.
   --key vX.Y.Z      Required. Release version in format vX.Y.Z (e.g. v0.5.0).
   --dry-run         Print the plan (project, version, branch names, the approval
                     gate's state) and exit 0, or report the Active RC refusal
@@ -4748,7 +5309,7 @@ remote.
 
 Git remote
 ----------
-Every remote step (the RC branch check, the fetch, the fast-forward of main,
+Every remote step (the RC branch check, the fetch, taking the remote's main in,
 the push of main and the release tag, the RC branch delete) uses the
 project's git remote: project.cfg [project] git_remote_name, origin when
 absent or blank. A name that is not a valid remote name is refused with
@@ -4920,8 +5481,9 @@ Environment:
 Exit codes:
   0  Report printed (also when metrics files are missing or malformed for
      a project -- that block renders '(no metrics yet)')
-  1  Usage error: unknown argument, more than one span flag, --window or
-     --last not a positive integer, or --since not of the form vX.Y.Z
+  1  Usage error: unknown argument, a --project with no value or an empty
+     one, more than one span flag, --window or --last not a positive
+     integer, or --since not of the form vX.Y.Z
 
 Read-only: never writes kanban state, never builds or refreshes a code
 graph, and never runs git. The arithmetic and rounding live in
@@ -4949,7 +5511,8 @@ Usage: cancel-rc.sh --project <name> --key vX.Y.Z [--yes] [--force] [--help]
 
 Cancel an active release candidate branch and reset release-state.md.
 
-Both --project and --key are REQUIRED. Positional invocation is not supported.
+--key is REQUIRED, and so is --project unless PGAI_PROJECT_NAME is set (the
+fallback). Positional invocation is not supported.
 
 Arguments:
   --project <name>  project name; drives project resolution via the pp layer
@@ -4968,16 +5531,28 @@ project's git remote: project.cfg [project] git_remote_name, origin when
 that key is absent or blank.
 
   TOUCHES:
+    worktrees on rc/<version>    each linked worktree checked out on it is
+                                 removed (git worktree remove --force) before
+                                 any branch is deleted; never the main worktree
     <remote>/rc/<version>        deleted (git push <remote> --delete) only when
-                                 push_to_remote is not false (in a registered
-                                 project with a dev_tree_path), PGAI_AGENT_ROLE
-                                 is cm (any case) or unset, and the branch is
-                                 present on <remote>; otherwise skipped with a
-                                 line saying why
+                                 push_to_remote is true, blank or absent (in a
+                                 registered project with a dev_tree_path),
+                                 PGAI_AGENT_ROLE is cm (any case) or unset, and
+                                 the branch is present on <remote>; otherwise
+                                 skipped with a line saying why
     local rc/<version>           deleted (git branch -D)
     release-state.md             Active RC / RC Opened At / RC Opened By Task
                                  reset to 'none'
-    main branch (local)          checked out; fast-forward pulled from <remote> when push_to_remote=true
+    main branch (local)          checked out; when push_to_remote=true, <remote>'s main
+                                 is taken in: a fast-forward, or a merge commit when
+                                 local main holds commits of its own;
+                                 first reset (git reset --keep) to the commit before
+                                 the commits an unfinished release of <version> left
+                                 on it, unless its tag holds them or they cannot be
+                                 told from other work (one WARNING); before that,
+                                 the files of rc/<version> a killed release left
+                                 staged on it, exactly as the RC has them, go back
+                                 (git restore); checked out before any delete
     HUMAN-APPROVE-<version>-NNN  each approval gate of the version is retired:
                                  its README gains a ## Retired section, so no
                                  later cut of the version counts it; its
@@ -5006,8 +5581,10 @@ that key is absent or blank.
   priority files, bug files) use the top-level
   scripts/unwind-rc.sh instead.
 
-  NOTE: To re-run the CM release step without deleting the rc branch, use
-  reset.sh --project <name> --key <version> instead.
+  NOTE: To re-run the CM release step without deleting the rc branch, reset
+  the CM release task by its task ID (CM-YYYYMMDD-NNN-release-X-Y-Z, listed by
+  scripts/dashboard/show-queues.sh --project <name> --details):
+  reset.sh --project <name> --key <cm-task-id>
 
 Configuration:
   PGAI_PROJECT_NAME   fallback project name (when --project flag not used)
@@ -5296,7 +5873,8 @@ Examples:
 
 Exit codes:
   0  deployed or already the same for at least one provider, list or plan printed, or help shown
-  1  no staged agent files, or an agent home could not be written (error / message / remedy on stderr)
+  1  no staged agent files, an agent home could not be written, or python3 is older than 3.12
+     (error / message / remedy on stderr)
   2  usage error (error / message / remedy on stderr)
   3  a changed agent file was left as is (re-run with --force to overwrite it), or every
      requested provider was skipped for its missing CLI binary, so nothing was deployed
@@ -5330,18 +5908,35 @@ The tools are asked in the environment a wake has (shell-env, claude-env and sec
 loaded first) through their own status commands: claude auth status, codex login
 status. Only the login state and method are printed, never an account, email address
 or credential. Sessions are the liveness records whose process runs on this host.
+A key-based Codex provider -- the Codex config.toml a wake reads ($CODEX_HOME, else
+~/.codex) has a model_provider naming a [model_providers.<id>] table with an env_key --
+has no Codex login: its login reads "key provider (<VARIABLE> set)" (--json state
+key-provider) and it is ready when that variable is set and non-empty in the wake
+environment; unset or empty, the line names it and the secrets and claude-env files to
+export it in. Its value is never printed. A config.toml that is not valid TOML leaves
+the codex login check as it is and adds one warning naming the file.
 A tool missing from the PATH the scheduled wakes run with (the crontab job line's PATH=
 with shell-env sourced over it, or the bundled scheduler's environment) is marked
 "(not on the scheduler's PATH)" with the shell-env export PATH line that fixes it.
-No model is called; nothing is written.
+A scheduler: line states which scheduler drives the root (crontab, bundled scheduler
+or none configured) and whether the bundled scheduler runs, with its last fired age.
+A provider whose usage-limit pause is in force gets a paused: line naming the time
+dispatch resumes (--json: paused_until); the pause marker is read, never changed.
+When shell-env, claude-env or secrets cannot be loaded, each tool reads "unknown (the
+wake environment could not be loaded)" and its login unknown (--json tool_state
+unknown), with one warning: line naming why and, for a refusal, its remedy.
+No model is called, no server is contacted; nothing is written.
 
 Examples:
   provider-status.sh
   provider-status.sh --json
 
 Exit codes:
-  0  the active provider is installed, logged in and on the scheduler's PATH
-  3  it is not (not installed, not logged in, login unknown, or not on the scheduler's PATH)
+  0  the active provider is installed, logged in (key-based: its key variable set), on
+     the scheduler's PATH and not paused
+  3  it is not (not installed, tool unknown because the wake environment could not be
+     loaded, not logged in, login unknown, key variable unset or empty, not on the
+     scheduler's PATH, or paused at its usage limit)
   2  usage error
 ```
 <!-- OPERATOR-VERBS-GENERATED:END verb=provider-status -->

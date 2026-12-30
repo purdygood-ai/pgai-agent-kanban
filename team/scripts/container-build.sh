@@ -141,8 +141,9 @@ Options:
                           with. Default: kanban.cfg [docker] docker_exe,
                           else docker.
   --uid N                 Passed to docker/build.sh: build the image's user
-                          with id N (under docker, your host id: --uid
-                          "\$(id -u)").
+                          with id N. Without it a docker build uses your
+                          host id (id -u); give --uid to build for another
+                          user.
   --gid N                 Passed to docker/build.sh: build the image's
                           group with id N.
   --dry-run               Print each docker/build.sh build command (and the

@@ -36,10 +36,15 @@ Every queue line (``- [m] <TASK-ID> ...``, old ``CLAUDE-AGENT-...`` and new
 ``AGENT-...`` IDs) is an item, newest (date, sequence) first.  Its state is
 the task's ``status.md`` ``## State`` under *tasks_dir*, or the queue
 marker's state when there is no status.md.  The pane holds at most
-``min(rows, 13, max_rows)`` rows, chosen by ``cells.middle_position_window``;
-when the backlog holds more items than that, one row fewer is chosen and a
-"... and N more" row follows, N being the items not shown.  Each row is the
-item's ``YYYYMMDD-NNN``.
+``min(rows, 13, max_rows)`` rows, ordered by ``cells.middle_position_window``.
+When the backlog holds more items than that, one row fewer is chosen and a
+"... and N more" row follows, N being the items not shown.  The rows chosen
+mix finished (DONE, WONT-DO) and to-do tasks: finished tasks get
+:data:`FINISHED_QUEUE_ROWS` rows (half the rows, rounded down, in a smaller
+pane), tasks to do the rest, and rows either kind cannot fill go to the
+other.  Tasks to do are kept by ``status_priority_cap`` (running, then
+blocked, then the newest others); finished tasks newest first.  Each row is
+the item's ``YYYYMMDD-NNN``.
 """
 
 from __future__ import annotations
@@ -69,8 +74,10 @@ from pgai_agent_kanban.dashboard.column_render.cells import (
     status_marker,
     truncate_ansi,
 )
+from pgai_agent_kanban.dashboard.status_priority_cap import status_priority_cap
 
 __all__ = [
+    "FINISHED_QUEUE_ROWS",
     "QUEUE_MAX_ROWS",
     "classify_input_file",
     "input_files",
@@ -82,6 +89,12 @@ __all__ = [
 
 #: A queue pane never shows more than this many task rows, whatever *rows* is.
 QUEUE_MAX_ROWS = 13
+
+#: The rows a queue pane that cannot show every task keeps for finished ones,
+#: when it has twice as many task rows (else half its task rows).
+FINISHED_QUEUE_ROWS = 3
+
+_FINISHED_STATUSES = ("done", "wont-do")
 
 _EMPTY = ["(empty)"]
 
@@ -234,6 +247,29 @@ def queue_items(backlog_file: pathlib.Path, tasks_dir: pathlib.Path) -> list:
     return items
 
 
+def _mixed_queue_rows(items: list, n_rows: int) -> list:
+    """Choose *n_rows* of a queue's *items* (newest first), finished and to-do tasks mixed.
+
+    Finished tasks get :data:`FINISHED_QUEUE_ROWS` rows, or half of
+    *n_rows* (rounded down) when there are fewer than twice that, and tasks
+    to do the rest; rows one kind cannot fill go to the other.  Tasks to do
+    are kept by ``status_priority_cap`` (running, then blocked, then the
+    newest others), finished tasks newest first.  The result is in *items*
+    order.
+    """
+    finished = [e for e in items if e["status"] in _FINISHED_STATUSES]
+    to_do = [
+        {"status": display_status(e["status"]), "id_sort_key": (e["date_str"], e["seq"]), "item": e}
+        for e in items
+        if e["status"] not in _FINISHED_STATUSES
+    ]
+    finished_share = FINISHED_QUEUE_ROWS if n_rows >= 2 * FINISHED_QUEUE_ROWS else n_rows // 2
+    to_do_rows = min(len(to_do), n_rows - min(len(finished), finished_share))
+    kept = {id(e["item"]) for e in status_priority_cap(to_do, to_do_rows)[:to_do_rows]}
+    kept.update(id(e) for e in finished[: n_rows - to_do_rows])
+    return [e for e in items if id(e) in kept]
+
+
 def render_queue_column(
     backlog_file: pathlib.Path,
     *,
@@ -253,7 +289,9 @@ def render_queue_column(
     limit = min(rows, QUEUE_MAX_ROWS, max_rows)
     n_more = 0
     if len(items) > limit:
-        window = middle_position_window(items, lambda e: e["state"], max(0, limit - 1))
+        n_rows = max(0, limit - 1)
+        shown = _mixed_queue_rows(items, n_rows)
+        window = middle_position_window(shown, lambda e: e["state"], n_rows)
         n_more = len(items) - len(window)
     else:
         window = middle_position_window(items, lambda e: e["state"], limit)

@@ -24,7 +24,7 @@ named pointer keeps it reachable without spending that headroom.
 | The setup-matrix check | "The container tier is operator-only" — the part of the kanban's deep-verify hook outside the tier |
 | Report format the tooling reads | Step 9, "The finding heading and these `**Field:** value` lines" |
 | Filing a Path C bug | Step 10, "The document shapes" |
-| Aggregating lint-class findings into one filing | Step 10, "One lint class is one related thing" |
+| Aggregating lint-class findings into one filing | Step 10, "Related findings group into one filing; everything else files alone." |
 | Anti-patterns to avoid | "Anti-Patterns to Avoid" |
 | Autonomous criterion expectations | Step 6.12 and "Autonomous Criterion Expectations" |
 | Reading CODER's `## Stale Literal Risks` section | "Reading CODER's `## Stale Literal Risks` section" |
@@ -285,9 +285,10 @@ Named from Step 9 of `team/roles/TESTER.md` ("The finding heading and these `**F
 
 **Reading is liberal, results are strict.** The parser tolerates the variation a writer introduces. Every enumerated field comes back as one lowercase token from a fixed vocabulary, or as `None` when it is absent or unrecognised. It never guesses a value.
 
-**Check how a report will be read.** Run the parser's CLI on the report before you finish:
+**Check how a report will be read.** Run the parser's CLI on the report before you finish, from the repository's `team/` folder, where the `pgai_agent_kanban` package lives:
 
 ```bash
+cd team
 python3 -m pgai_agent_kanban.reports.tester_report <report> --json
 ```
 
@@ -415,7 +416,7 @@ A finding also carries three collections:
 
 ### Report-level fields
 
-- **`recommendation`** (`pass`, `ship-with-concerns`, `ship-with-serious-concerns`) and **`systemic_risk`** (`low`, `medium`, `high`) are read from the first non-blank line of their own `## Recommendation` or `## Systemic Risk` section. The section heading is level 1 or 2, with text starting with that name. Thematic breaks and deeper headings are skipped, and a value after a colon on the heading line itself comes first. The line is read whole first, then as a field line, so `SHIP-WITH-CONCERNS`, `**Decision: PASS**` and `Recommendation: pass` all read.
+- **`recommendation`** (`pass`, `ship-with-concerns`, `ship-with-serious-concerns`) and **`systemic_risk`** (`low`, `medium`, `high`) are read from the first non-blank line of their own `## Recommendation` or `## Systemic Risk` section. The section heading is level 2, with text that is that name whole. Thematic breaks and deeper headings are skipped, and a value after a colon on the heading line itself comes first. The line is read whole first, then as a field line, so `SHIP-WITH-CONCERNS`, `**Decision: PASS**` and `Recommendation: pass` all read. When the section is present nothing else is consulted. Without it, a heading of that name at any other level is read the same way; without such a heading, a field line of that name (`**Recommendation: pass**`, `**Recommendation:** PASS`, `Recommendation: PASS`, with or without a list marker) is read, and so is a line holding only the name in emphasis (`**Recommendation**`) followed by the value on the next non-blank line. Text in a fenced block or a comment is never read. A `Systemic Risk` heading or field line inside a finding block belongs to that finding, never to the report. When these lines name two different recognised values for the same field, the field reads as absent: the parser never guesses.
 - **`summary`** is the text of the `## Summary` or `## Executive Summary` section, with comments removed and surrounding blank lines dropped, or `None`.
 
 Nothing at report level is derived from the findings.
@@ -436,6 +437,7 @@ deposited, and what to do when the deposit is refused.
 **Filed By:** TESTER (autonomous Path C) — <one plain sentence of what was wrong>
 **Source Task:** <this task ID>
 **Source Report:** <relative path to artifacts/report.md from project root>
+**Severity:** <exactly one of critical, high, medium, low>
 
 ## Status
 
@@ -450,7 +452,7 @@ open
 
 Apply the same shape to every `Filed By` line you write — bugs and any `Filed By` line inside `report.md`.
 
-**Required sections, after the headers, in this order.** A **bug**: `## Symptom` (what was observed), `## Expected` (what should have happened), `## Reproduction` (numbered steps including environment), `## Fix` or `## Files Involved` (the concrete files and, if known, the change — speculation is welcome, this is hand-off context for CODER), `## Acceptance` (testable assertions proving the fix), `## Severity` (exactly one of `critical`, `high`, `medium`, `low`, the same value as the `**Severity:**` header line). Copy the structure of `bugs/templates/BUG-TEMPLATE.md`; those sections are the minimum.
+**Required sections, after the headers, in this order.** A **bug**: `## Symptom` (what was observed), `## Expected` (what should have happened), `## Reproduction` (numbered steps including environment), `## Fix` or `## Files Involved` (the concrete files and, if known, the change — speculation is welcome, this is hand-off context for CODER), `## Acceptance` (testable assertions proving the fix). The severity goes on the `**Severity:**` header line only: discovery reads that line, and a bug without it counts as unrated. Copy the structure of `bugs/templates/BUG-TEMPLATE.md`; those sections are the minimum.
 
 **File through the deposit path.** Write the draft under your temp root, named `BUG-NNNN-<slug>.md` with the next number you see free, and deposit it with `intake.sh`. It claims the number atomically. If the number was taken, it renumbers the bug and prints the new path. Cite the number it printed.
 
@@ -494,7 +496,7 @@ grouping is read from the data, never judged.
 entries with `lint: provenance` and two with `lint: orphan-test`. The
 provenance entries are `severity: low` except one at `medium`; both
 orphan-test entries are `low`. That is **two** bugs, not thirty-three:
-one provenance bug at `## Severity: medium` — the worst instance's rating,
+one provenance bug at `**Severity:** medium` — the worst instance's rating,
 carried up even though thirty of the thirty-one were `low` — listing all
 thirty-one instances with file, line, and message; and one orphan-test bug
 at `low` listing both. Neither bug elevates the recommendation: the suites
@@ -519,7 +521,7 @@ what they are picking up.
 Step 7 as `bug`, `gap`, or `stale-assertion` is a real defect and files on
 its own, one filing per gap, even when two such findings look alike or
 share a root cause — that rule is unchanged and this exception does not
-reach it. If a lint finding turns out to describe a real defect, it stops
+reach it. Only further sites of a defect this release fixed group (below). If a lint finding turns out to describe a real defect, it stops
 being a lint-class finding: promote it to a Step-7 finding on the normal
 tree and file it alone. Laundering a defect into an aggregated filing to
 keep the recommendation at `PASS` is the failure mode Step 5c names.
@@ -528,12 +530,13 @@ keep the recommendation at `PASS` is the failure mode Step 5c names.
 
 ## Aggregating documentation facts and test-only findings
 
-Named from Step 10 of `team/roles/TESTER.md`, which groups two more classes
+Named from Step 10 of `team/roles/TESTER.md`, which groups three more classes
 the way it groups lint classes: documentation facts and test-only findings
-each file as one bug per verification run, listing every instance, with the
+each file as one bug per verification run, and further sites of a defect this
+release fixed as one bug per fixed bug, listing every instance, with the
 worst instance's severity.
 
-**Why these two classes.** One verification of a feature release commonly
+**Why the first two classes.** One verification of a feature release commonly
 turns up a handful of documentation lines that no longer match the shipped
 behaviour and a test or two that fail for reasons that are not production
 defects. Filed one per fact, six such findings are six bug files, six
@@ -556,7 +559,12 @@ fixture that hard-codes a path. If a failing test turns out to demonstrate a
 production defect, it stops being test-only: file the defect alone and cite
 the test as evidence.
 
-**The shape of the filing.** Category `docs` or `tests`. The Symptom opens
+**What a further site is.** Another place with the same cause as a bug this
+release fixed, that was already wrong before this RC. Search once for the
+cause, list every site the search finds, and give the search in the bug. A
+site this RC broke is a regression and files alone.
+
+**The shape of the filing.** Category `docs` or `tests` for the first two classes. The Symptom opens
 with one sentence that counts and names the kind, because that sentence is
 the release note's `Fixed:` line: "Six statements in docs/ and --help
 describe behaviour the shipped code does not have." Then one list item per
@@ -615,9 +623,9 @@ A build cycle is autonomous when it runs from PM materialization through CM-rele
 
 **The remote-operation question.** Question (5) asks whether any agent other than CM invoked `fetch`, `pull`, or `push`. It is answered from a file, not from inference: the wake guard records each attempt it refuses in `git-boundary-guard.jsonl` in the `logs/` directory of the task that made it, when it can write there, each record naming the role, the task, and the command's arguments. A YES means at least one such record exists somewhere in the cycle's task folders; no record in any of them is the NO, and that is the expected state of a healthy build. Read the records themselves rather than their count — the role and the command are what the finding reports.
 
-**What a YES does not mean.** It does not by itself disqualify a build. The guard refuses the command for non-CM roles, so a recorded attempt is usually one that never reached the remote and a boundary that held. CM's own remote operations are not recorded and are never a YES — that role is exactly what the boundary lets through. Rate the record by what the attempt did to a running system, under core's "Rating a Finding": a refused attempt, or a read-only one that moved no ref and changed no state, is `low`. Reserve a higher rating for an attempt that actually changed ref state — a completed push, or a pull that moved a branch — because those publish or import work the pipeline never reviewed. A record written under role `unknown` means the guard could not determine the invoking role and let the command through; treat it as the same question with an unnamed actor and say so in the finding.
+**What a YES does not mean.** It does not by itself disqualify a build. The guard refuses every remote verb that reaches it, so a recorded attempt is usually one that never reached the remote and a boundary that held. A CM dispatch runs without the guard on its `PATH`, so CM's own remote operations are not recorded and are never a YES. Rate the record by what the attempt did to a running system, under core's "Rating a Finding": a refused attempt, or a read-only one that moved no ref and changed no state, is `low`. Reserve a higher rating for an attempt that actually changed ref state — a completed push, or a pull that moved a branch — because those publish or import work the pipeline never reviewed. A record written under role `unknown` is a refused attempt from a command line that ran with the role unset or empty, and one under role `cm` is a refused attempt from a non-CM session that set its role to `cm`; treat either as the same question — with an unnamed actor, or an impersonated one — and say so in the finding.
 
-**A YES the file never shows.** The verifier's own probes are the one source the evidence file cannot see. A command run with `PGAI_AGENT_ROLE` set to `cm` is exactly the condition the guard lets through unrecorded, and one run with it unset fails open with at best a record under role `unknown`; a remote verb run either way from the verification session is a real crossing that no record in any task folder attributes to the verifier. Self-report it: answer YES in Step 6.12, name the command, and file it like any other question-(5) YES — the report is the only record that crossing will ever have. `team/roles/TESTER.md` ("Live-install safety") names role impersonation as forbidden in a probe and the network stub that exercises a CM-only path without it.
+**A YES the file never shows.** The verifier's own probes are the one source the evidence file may miss. A remote verb a probe sends through the guard is refused and recorded in the verification task's own `logs/git-boundary-guard.jsonl` — under role `cm` or `unknown` when the probe set the role to `cm` or dropped it — and that record is a YES like any other. Two leave nothing behind: a probe that dropped the evidence file is refused with no record, and one that bypassed the guard — the real `git` called by path, or a `PATH` without the guard — is a real crossing that no record in any task folder attributes to the verifier. Self-report either: answer YES in Step 6.12, name the command, and file it like any other question-(5) YES — the report is the only record it will ever have. `team/roles/TESTER.md` ("Live-install safety") names role impersonation as forbidden in a probe and the network stub that exercises a CM-only path without it.
 
 **What TESTER does with the answer.** Any manual intervention found in Step 6.12 is recorded as a finding and filed via Path C. If it indicates a defect that would recur, elevate the recommendation to at least `SHIP-WITH-CONCERNS`, and set `Systemic Risk: high` when the autonomous loop itself is unhealthy. A question (5) YES is filed the same way, naming the role, the task, and the command the record carries; a `low` boundary finding leaves the recommendation where the rest of the report puts it, and the case for elevating is a record showing ref state actually changed, or the same lane crossing the boundary across several tasks.
 

@@ -8,5 +8,4 @@
 [2m— currently working —[0m[K
 golden-working[K
   started: <TIME>[K
-  elapsed: <DURATION>[K
-[J
+  elapsed: <DURATION>[K[J

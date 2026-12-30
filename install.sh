@@ -13,8 +13,9 @@
 # install.sh refuses and directs the operator to upgrade.sh instead. With
 # --force it installs over it: the wake schedule is kept unless --wake-tier is
 # given (the crontab is left untouched and pseudocron.cfg is kept), and every
-# file under the installed directories that the source tree does not ship is
-# moved to retired/<UTC timestamp>/ (see "Orphan sweep").
+# file under the installed directories that the source tree does not ship, and
+# every file templates/retired-files.txt lists, is moved to
+# retired/<UTC timestamp>/ (see "Orphan sweep").
 # It also refuses, before depositing anything, a source tree that has no
 # team/scripts/lib/version_stamp.sh (the helper that writes VERSION).
 #
@@ -690,24 +691,27 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-# The version is read from `python3 --version` ("Python X.Y.Z", a suffix
-# after Z ignored), as lib/wake_bootstrap.sh reads it; output with no X.Y in
-# it reads as 0.0.
-PY_MAJOR=0
-PY_MINOR=0
+# A python3 older than 3.12 is refused here, before anything is written: the
+# wake, the OVERWATCH sweep, the cleanup scripts and every operator command
+# refuse it, so an install over it could run nothing. The check is the one
+# operator verbs run (lib/python_version_guard.sh, pgai_python_command_check,
+# from this checkout): one python_version_guard.too_old refusal naming the
+# python3's path and version, with a remedy that puts a 3.12+ python3 first
+# on PATH, and no inbox entry. --dry-run refuses the same way.
+# shellcheck source=team/scripts/lib/python_version_guard.sh
+source "${_INSTALL_SCRIPT_DIR}/team/scripts/lib/python_version_guard.sh"
+if ! pgai_python_command_check install.sh; then
+  # BLOCK-WORTHY (docs/blocking-site-census.md): every job the install would
+  # schedule and every command it would deposit refuses this interpreter, so
+  # finishing would report a working install that cannot run.
+  # CENSUS-ANCHOR: install-python-too-old-01
+  exit 1
+fi
+PY_VERSION="0.0"
 if [[ "$(python3 --version 2>&1)" =~ ([0-9]+)\.([0-9]+) ]]; then
-  PY_MAJOR="${BASH_REMATCH[1]}"
-  PY_MINOR="${BASH_REMATCH[2]}"
+  PY_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
 fi
-PY_VERSION="${PY_MAJOR}.${PY_MINOR}"
-
-if [[ "$PY_MAJOR" -lt 3 ]] || [[ "$PY_MAJOR" -eq 3 && "$PY_MINOR" -lt 12 ]]; then
-  warn "Python $PY_VERSION detected — version 3.12+ is required"
-  warn "the wake, the OVERWATCH sweep, the cleanup scripts and every operator command refuse Python older than 3.12"
-  warn "Consider activating a newer Python in your bashrc"
-else
-  ok "Python $PY_VERSION OK"
-fi
+ok "Python $PY_VERSION OK"
 
 if ! command -v claude >/dev/null 2>&1; then
   warn "claude CLI not found in PATH"
@@ -728,9 +732,11 @@ if ! python3 -m pytest --version >/dev/null 2>&1; then
 fi
 
 # Whether yaml imports is asked of the module probe beside this script (its
-# own tree, whatever tree a version-targeted install lays down).
+# own tree, whatever tree a version-targeted install lays down). -P keeps the
+# working directory off sys.path, so another pgai_agent_kanban package in the
+# folder install.sh is started from never answers in its place.
 if ! PYTHONPATH="${_INSTALL_SCRIPT_DIR}/team${PYTHONPATH:+:${PYTHONPATH}}" \
-    python3 -m pgai_agent_kanban.lib.module_probe yaml >/dev/null 2>&1; then
+    python3 -P -m pgai_agent_kanban.lib.module_probe yaml >/dev/null 2>&1; then
   warn "pyyaml not found — workflow YAML support requires it"
   warn "Install it with: pip install pyyaml --break-system-packages"
 else
@@ -744,7 +750,7 @@ fi
 _install_ts_missing=()
 for _install_ts_module in tree_sitter tree_sitter_bash; do
   if ! PYTHONPATH="${_INSTALL_SCRIPT_DIR}/team${PYTHONPATH:+:${PYTHONPATH}}" \
-      python3 -m pgai_agent_kanban.lib.module_probe "$_install_ts_module" >/dev/null 2>&1; then
+      python3 -P -m pgai_agent_kanban.lib.module_probe "$_install_ts_module" >/dev/null 2>&1; then
     _install_ts_missing+=("$_install_ts_module")
   fi
 done
@@ -763,7 +769,7 @@ unset _install_ts_missing _install_ts_module
 # floor and the install command), and its result never changes the exit
 # status. Absent, it prints one info line naming that file.
 if ! PYTHONPATH="${_INSTALL_SCRIPT_DIR}/team${PYTHONPATH:+:${PYTHONPATH}}" \
-    python3 -m pgai_agent_kanban.lib.module_probe tree_sitter_language_pack >/dev/null 2>&1; then
+    python3 -P -m pgai_agent_kanban.lib.module_probe tree_sitter_language_pack >/dev/null 2>&1; then
   info "tree_sitter_language_pack not found (optional) — code-graph languages beyond Python and bash stay uncovered; to add them see requirements-codegraph-languages.txt"
 else
   ok "tree_sitter_language_pack found"
@@ -813,6 +819,9 @@ info ""
 # Values: "" (ask each time), "all" (overwrite all remaining), "quit" (skip all remaining).
 # Reset to empty at script start; set to "all" or "quit" by user during a run.
 _INSTALL_PATH_BULK_CHOICE=""
+# The labels install_path left in place for want of a terminal to ask on;
+# a run that skipped any stamps no VERSION (see the VERSION stamp step).
+_INSTALL_PATH_NO_TTY_SKIPS=()
 
 # --- Helper: the shell-env text for a fresh root ---
 # _install_write_shell_env <example> <root>
@@ -889,6 +898,7 @@ install_path() {
         err "  $dst differs from source but no TTY is available for prompting."
         err "  Run with --force to overwrite silently in unattended contexts."
         warn "Skipped (no-TTY): $label"
+        _INSTALL_PATH_NO_TTY_SKIPS+=("$label")
         return 0
       fi
 
@@ -994,6 +1004,17 @@ if [[ "$DRY_RUN" != "true" ]]; then
     ok "Initialized: shell-env (exports PGAI_AGENT_KANBAN_ROOT_PATH=$_install_abs_root; the rest of shell-env_example stays commented)"
     unset _install_abs_root
   fi
+else
+  # The plan for the two config files a real run creates when absent and
+  # never rewrites; shell-env is named by the closing hint below.
+  for _install_cfg in kanban.cfg claude-env; do
+    if [[ -f "$KANBAN_ROOT/$_install_cfg" ]]; then
+      info "[dry-run] would keep: $_install_cfg (already exists, not rewritten)"
+    else
+      info "[dry-run] would create: $_install_cfg (from ${_install_cfg}_example)"
+    fi
+  done
+  unset _install_cfg
 fi
 
 # --- Install kanban tree ---
@@ -1081,7 +1102,12 @@ fi
 # The rules are existing_install_orphans' (team/scripts/lib/
 # existing_install.sh): operator plugin directories, caches and generated
 # files are never moved, and projects/, kanban.cfg and the other operator
-# files at the root are outside the scanned directories.
+# files at the root are outside the scanned directories; skills/ is not
+# scanned, since operators keep their own skills there. A file outside those
+# directories is moved only when the source tree's templates/retired-files.txt
+# lists it (SOP.md, say), after that manifest passes the check of
+# team/scripts/lib/retired_files_lint.sh, as upgrade.sh's retirement step
+# moves it.
 # ---------------------------------------------------------------------------
 if [[ "$FORCE" == "true" && "$INSTALL_OVER_EXISTING" == "true" && "$DRY_RUN" != "true" ]]; then
   _orphan_dirs=()
@@ -1089,12 +1115,30 @@ if [[ "$FORCE" == "true" && "$INSTALL_OVER_EXISTING" == "true" && "$DRY_RUN" != 
     [[ -d "$SCRIPT_DIR/team/$item" ]] && _orphan_dirs+=("$item")
   done
   [[ -d "$SCRIPT_DIR/docs" ]] && _orphan_dirs+=("docs")
+  [[ -d "$SCRIPT_DIR/subagents" ]] && _orphan_dirs+=("subagents")
   _orphan_ts="$(date -u +%Y%m%dT%H%M%SZ)"
   _orphan_moved=0
   _orphan_kept=0
+  _orphan_list="$(existing_install_orphans "$KANBAN_ROOT" "$SCRIPT_DIR" "${_orphan_dirs[@]}" || true)"
+  _retired_manifest="$SCRIPT_DIR/team/templates/retired-files.txt"
+  if [[ -f "$_retired_manifest" ]]; then
+    _retired_lint="$SCRIPT_DIR/team/scripts/lib/retired_files_lint.sh"
+    # shellcheck source=team/scripts/lib/retired_files_lint.sh
+    [[ -f "$_retired_lint" ]] && source "$_retired_lint"
+    if ! declare -f lint_retired_files_manifest >/dev/null; then
+      warn "Retired-files manifest not checked (no $_retired_lint), so the files it lists are left in place: $_retired_manifest"
+    elif lint_retired_files_manifest "$_retired_manifest"; then
+      while IFS= read -r _orphan_rel || [[ -n "$_orphan_rel" ]]; do
+        [[ -z "$_orphan_rel" || "$_orphan_rel" == \#* ]] && continue
+        [[ -f "$KANBAN_ROOT/$_orphan_rel" ]] && _orphan_list+=$'\n'"$_orphan_rel"
+      done < "$_retired_manifest"
+    else
+      warn "Retired-files manifest failed its check (above), so the files it lists are left in place: $_retired_manifest"
+    fi
+  fi
   info "Checking the installed directories for files the source tree does not ship..."
   while IFS= read -r _orphan_rel; do
-    [[ -n "$_orphan_rel" ]] || continue
+    [[ -n "$_orphan_rel" && -e "$KANBAN_ROOT/$_orphan_rel" ]] || continue
     if existing_install_move_aside "$KANBAN_ROOT" "$_orphan_ts" "$_orphan_rel"; then
       warn "Orphan moved aside: ${_orphan_rel} -> retired/${_orphan_ts}/${_orphan_rel} (restore by moving back)"
       _orphan_moved=$(( _orphan_moved + 1 ))
@@ -1102,13 +1146,13 @@ if [[ "$FORCE" == "true" && "$INSTALL_OVER_EXISTING" == "true" && "$DRY_RUN" != 
       warn "Orphan (left in place): ${_orphan_rel} -- retired/${_orphan_ts}/${_orphan_rel} already exists or the move failed"
       _orphan_kept=$(( _orphan_kept + 1 ))
     fi
-  done < <(existing_install_orphans "$KANBAN_ROOT" "$SCRIPT_DIR" "${_orphan_dirs[@]}")
+  done <<< "$_orphan_list"
   if [[ $(( _orphan_moved + _orphan_kept )) -eq 0 ]]; then
     info "No orphaned files: every file in the installed directories is in the source tree."
   else
     info "Orphans: ${_orphan_moved} moved aside to retired/${_orphan_ts}/, ${_orphan_kept} left in place."
   fi
-  unset item _orphan_dirs _orphan_ts _orphan_moved _orphan_kept _orphan_rel
+  unset item _orphan_dirs _orphan_ts _orphan_moved _orphan_kept _orphan_rel _orphan_list _retired_manifest _retired_lint
 fi
 
 # Copy the example template files (but not as the active files — leave that to the user).
@@ -1184,6 +1228,10 @@ if [[ "$DRY_RUN" != "true" ]]; then
   # last-resort fallback all come from the resolver, none from here). The
   # configured form ignores PGAI_AGENT_KANBAN_TEMP_DIR: install prepares the
   # root kanban.cfg names, not a per-shell override.
+  # pgai_temp_root_ensure creates it mode 0700 (or makes an existing one of
+  # this user private, or refuses another user's folder with its own line),
+  # and pgai_temp_dir_writable then asks whether this user can write it: a
+  # folder it cannot is one warning naming the fix, never "Ensured".
   _tmp_lib="${SCRIPT_DIR}/team/scripts/lib/temp.sh"
   _tmp_cfg="${KANBAN_ROOT}/kanban.cfg"
   PGAI_TEMP_DIR=""
@@ -1194,12 +1242,16 @@ if [[ "$DRY_RUN" != "true" ]]; then
   fi
   if [[ -z "$PGAI_TEMP_DIR" ]]; then
     warn "Source missing (skipping framework temp directory): $_tmp_lib — the first wake creates it"
-  elif mkdir -p "$PGAI_TEMP_DIR" 2>/dev/null; then
-    ok "Ensured framework temp directory: $PGAI_TEMP_DIR"
-  else
+  elif ! _tmp_refusal="$(pgai_temp_root_ensure "$PGAI_TEMP_DIR" 2>&1)"; then
+    warn "framework temp directory: ${_tmp_refusal}"
+  elif [[ ! -d "$PGAI_TEMP_DIR" ]]; then
     warn "Could not create framework temp directory: $PGAI_TEMP_DIR (check permissions)"
+  elif ! pgai_temp_dir_writable "$PGAI_TEMP_DIR"; then
+    warn "framework temp directory $PGAI_TEMP_DIR is not writable by $(id -un 2>/dev/null || echo "uid ${EUID}"); set [paths] tmp_root in ${_tmp_cfg} (or PGAI_AGENT_KANBAN_TEMP_DIR) to a folder this user owns"
+  else
+    ok "Ensured framework temp directory: $PGAI_TEMP_DIR"
   fi
-  unset PGAI_TEMP_DIR _tmp_lib _tmp_cfg
+  unset PGAI_TEMP_DIR _tmp_lib _tmp_cfg _tmp_refusal
 
   # Make scripts executable
   chmod +x "$KANBAN_ROOT/scripts/"*.sh 2>/dev/null || true
@@ -2045,6 +2097,37 @@ echo ""
 #
 # The helper was sourced during the preflight checks; a source tree without
 # it is refused there, before anything is deposited.
+#
+# A shipped file or folder install_path left in place for want of a terminal
+# means this tree is not installed: no VERSION or VERSION_DETAIL is written,
+# and the run ends naming what was skipped and the --force run that finishes
+# it. A skip a person chose at the prompt stamps as before.
+
+if [[ "$DRY_RUN" != "true" && ${#_INSTALL_PATH_NO_TTY_SKIPS[@]} -gt 0 ]]; then
+  _install_finish="PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "$KANBAN_ROOT") $(printf '%q' "${REPO_SOURCE_DIR}/install.sh")"
+  [[ -n "$REQUESTED_VERSION" ]] && _install_finish+=" $(printf '%q' "$REQUESTED_VERSION")"
+  if [[ "$NO_SYSTEM_CRON" == "true" ]]; then
+    _install_finish+=" --wake-tier none"
+  elif [[ "$WAKE_TIER_GIVEN" == "true" ]]; then
+    _install_finish+=" --wake-tier ${WAKE_TIER}"
+  fi
+  [[ -n "$STAMP_VERSION" ]] && _install_finish+=" --stamp-version $(printf '%q' "$STAMP_VERSION")"
+  for _install_flag in add-claude-agents add-codex-agents add-claude-skills add-codex-skills; do
+    argparse_has "$_install_flag" && _install_finish+=" --${_install_flag}"
+  done
+  _install_finish+=" --force"
+  # shellcheck source=team/scripts/lib/error_contract.sh
+  source "${_INSTALL_SCRIPT_DIR}/team/scripts/lib/error_contract.sh"
+  # BLOCK-WORTHY (docs/blocking-site-census.md): stamping VERSION over a
+  # deposit that left shipped files in place would name a tree that is not
+  # installed -- a state-corrupting partial install.
+  pgai_emit_error_contract \
+    "install.files-left-in-place" \
+    "No terminal was available to ask about ${#_INSTALL_PATH_NO_TTY_SKIPS[@]} shipped item(s) that differ from what ${KANBAN_ROOT} holds, so they were left in place: ${_INSTALL_PATH_NO_TTY_SKIPS[*]}. The install is not finished and no VERSION was written. Run the remedy to overwrite them with the shipped files (--force) and finish the install." \
+    "${_install_finish}"
+  # CENSUS-ANCHOR: install-files-left-in-place-01
+  exit 1
+fi
 
 if [[ "$DRY_RUN" != "true" ]]; then
   if [[ -n "$STAMP_VERSION" ]]; then

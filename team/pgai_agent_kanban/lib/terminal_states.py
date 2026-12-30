@@ -46,7 +46,8 @@ Public API:
     LEGACY_STATE_ALIASES      → mapping: retired state -> the state it reads as
     TERMINAL_STATES           → frozenset of CLOSED_STATES
     normalize(state)          → str: strip + lowercase; stable canonical form
-    canonical_state(state)    → str: normalize, then map a legacy alias
+    canonical_state(state)    → str: normalize, cut a first word to the word,
+                                then map a legacy alias
     is_terminal(state)        → bool: True when the canonical state is terminal
 
 Callers implementing selection filtering may import ``is_terminal`` directly:
@@ -62,6 +63,7 @@ usage to stderr and exits 2.
 
 from __future__ import annotations
 
+import re
 import sys
 from types import MappingProxyType
 from collections.abc import Mapping, Sequence
@@ -105,6 +107,12 @@ LEGACY_STATE_ALIASES: Mapping[str, str] = MappingProxyType({"superseded": "wont-
 TERMINAL_STATES: frozenset[str] = frozenset(CLOSED_STATES)
 
 
+#: One state word with what may follow it up to the next blank: leading
+#: asterisks, the word (letters, digits, ``_``, ``-``), then any non-blank
+#: tail such as ``,`` or ``**``.  canonical_state keeps the word.
+_STATE_WORD_RE = re.compile(r"\**([a-z0-9_-]+)\S*")
+
+
 # ---------------------------------------------------------------------------
 # Public helpers
 # ---------------------------------------------------------------------------
@@ -140,7 +148,14 @@ def canonical_state(state: str) -> str:
 
     Readers of an existing file's ``## Status`` / ``## State`` use this so a
     retired value (``superseded``) is treated as the closed state it stands
-    for (``wont-do``).  Any other value is returned normalized and unchanged.
+    for (``wont-do``).
+
+    A value with no blank in it -- the first word of a status line -- is cut
+    to its word: leading asterisks are dropped and the word ends at the first
+    character that is not a letter, digit, ``_`` or ``-``, so ``wont-do,``
+    and ``**wont-do**`` read ``wont-do``.  A value with a blank in it (a whole
+    task ``## State`` line such as ``DONE, push still open``) is returned
+    normalized and unchanged, as is a value with no word in it.
 
     Examples:
         >>> canonical_state("superseded")
@@ -149,8 +164,17 @@ def canonical_state(state: str) -> str:
         'done'
         >>> canonical_state("open")
         'open'
+        >>> canonical_state("Wont-do,")
+        'wont-do'
+        >>> canonical_state("**duplicate**")
+        'duplicate'
+        >>> canonical_state("done (merged)")
+        'done (merged)'
     """
     s = normalize(state)
+    word = _STATE_WORD_RE.fullmatch(s)
+    if word is not None:
+        s = word.group(1)
     return LEGACY_STATE_ALIASES.get(s, s)
 
 

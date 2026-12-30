@@ -46,15 +46,6 @@ The bare ``rc`` capture rewrite appends a ``drain_capture`` record to
 pgai_agent_kanban.lib.sentinel_provenance) whenever it changes the file; a
 record that cannot be appended is a stderr warning and changes nothing else.
 
-A sentinel at the kanban root stops every project at once, so its drain is
-judged by :func:`check_fleet_drain` on every enabled project, each on its
-own tasks and release-state.md: a role token drains when its condition
-holds in every project, a bare ``rc`` drains when every project's Active RC
-reads "none", and ``rc:vX.Y.Z`` drains when every project has released at
-or past the version (the project-scope rule) with no RC open. The root
-sentinel is never rewritten -- no one captured version could stand for
-every project's version line.
-
 While the drain condition is NOT yet satisfied, the chain runs normally.
 HALT-AFTER does not gate wakes during drain — it only triggers promotion when
 drain completes.
@@ -70,7 +61,6 @@ branch.  See rc_gate.py's module docstring for the full RC-close invariant.
 
 import logging
 import pathlib
-from collections.abc import Iterable
 
 # Version ordering: ``ge`` compares two normalized X.Y.Z strings numerically.
 from pgai_agent_kanban.lib.semver import ge as _semver_ge
@@ -286,10 +276,6 @@ def check_drain(
         release_state_root: Optional path to the directory containing
                             ``release-state.md``.  When provided, this path is used
                             instead of *project_root* for the ``rc`` drain check.
-                            Pass this when the HALT-AFTER sentinel lives at a
-                            different scope than the project root (e.g. a root-scope
-                            HALT-AFTER at ``$KANBAN_ROOT`` while release-state.md is
-                            at ``$KANBAN_ROOT/projects/<name>/release-state.md``).
                             Defaults to *project_root* when absent or ``None``.
 
     Returns:
@@ -306,9 +292,6 @@ def check_drain(
     _release_state_dir = pathlib.Path(release_state_root) if release_state_root is not None else project_root
 
     if event == "rc" or event.startswith("rc:"):
-        # release-state.md may live at a different path than the HALT-AFTER
-        # sentinel (e.g. root-scope HALT-AFTER at $KANBAN_ROOT while
-        # release-state.md is at $KANBAN_ROOT/projects/<name>/release-state.md).
         # _release_state_dir was resolved from the caller-supplied
         # release_state_root (or defaults to project_root when absent).
         release_state = _release_state_dir / "release-state.md"
@@ -423,92 +406,3 @@ def check_drain(
     raise ValueError(
         f"check_drain: unsupported event token {event!r}. " f"Supported: rc, rc:vX.Y.Z, pm, coder, writer, tester, cm."
     )
-
-
-_ROLE_TOKENS = ("pm", "coder", "writer", "tester", "cm")
-
-
-def check_fleet_drain(event: str, project_roots: Iterable[str | pathlib.Path]) -> bool:
-    """Return True when *event*'s drain condition holds in every one of *project_roots*.
-
-    The drain of a sentinel at the kanban root, which stops every project at
-    once. Each project is judged on its own ``tasks/`` and its own
-    release-state.md, and nothing is written:
-
-    - a role token (pm, coder, writer, tester, cm): :func:`check_drain`'s
-      own condition, in each project;
-    - bare ``rc``: each project's Active RC reads "none". The bare token
-      captures nothing;
-    - ``rc:vX.Y.Z``: each project is judged by the project-scope rule --
-      its Last Released is at or past the version (semver) -- and has no
-      RC open. Every project that does not yet satisfy it is logged with
-      the version it waits for, so a project whose version line never
-      reaches the version is named on every evaluation.
-
-    Args:
-        event:         A canonical (lowercase) event token, as for check_drain.
-        project_roots: The project roots to judge -- for the wake loop and
-                       CM, every project projects.cfg leaves enabled.
-
-    Returns:
-        ``True`` only when every project is drained. An empty
-        *project_roots* is not drained: with no project to judge, the fleet
-        is never halted on that.
-
-    Raises:
-        ValueError: when *event* is not a supported token.
-    """
-    rc_family = event == "rc" or event.startswith("rc:")
-    if not rc_family and event not in _ROLE_TOKENS:
-        raise ValueError(
-            f"check_fleet_drain: unsupported event token {event!r}. "
-            "Supported: rc, rc:vX.Y.Z, pm, coder, writer, tester, cm."
-        )
-    roots = [pathlib.Path(root) for root in project_roots]
-    if not roots:
-        logger.info("drain.check_fleet_drain %s: no project to judge; not drained", event)
-        return False
-    if event.startswith("rc:"):
-        waiting = [root for root in roots if not _project_released_at_or_past(event, root)]
-        if waiting:
-            return False
-    else:
-        for root in roots:
-            if rc_family:
-                active_rc = read_state_field(str(root / "release-state.md"), "Active RC")
-                drained = active_rc.strip().lower() == "none"
-            else:
-                drained = check_drain(event, root)
-            if not drained:
-                logger.info("drain.check_fleet_drain %s: not drained in project %s", event, root.name)
-                return False
-    logger.info("drain.check_fleet_drain %s: drained in all %d project(s)", event, len(roots))
-    return True
-
-
-def _project_released_at_or_past(event: str, root: pathlib.Path) -> bool:
-    """Judge one project for a root ``rc:vX.Y.Z``: released at or past it, no RC open.
-
-    The version test is :func:`check_drain`'s own project-scope rule (Last
-    Released semver >= the version). A project that does not satisfy both
-    halves is logged at INFO naming the version it waits for and its own
-    Last Released and Active RC, so the operator sees what the root
-    sentinel is waiting on.
-    """
-    version = event[3:]
-    release_state = str(root / "release-state.md")
-    active_rc = read_state_field(release_state, "Active RC").strip()
-    released = check_drain(event, root)
-    rc_closed = active_rc.lower() == "none"
-    if released and rc_closed:
-        return True
-    last_released = read_state_field(release_state, "Last Released").strip() or "none"
-    logger.info(
-        "drain.check_fleet_drain %s: project %s waits for %s (Last Released %s, Active RC %s)",
-        event,
-        root.name,
-        version,
-        last_released,
-        active_rc or "none",
-    )
-    return False

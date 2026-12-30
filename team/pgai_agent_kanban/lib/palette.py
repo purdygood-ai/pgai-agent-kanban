@@ -49,6 +49,13 @@ Public API:
         parity test in team/tests/unit/test_palette_bash_python_parity.py
         proves structurally.
 
+    dashboard_color_names(kanban_root, environ, roles=None) -> dict[str, str]
+        The dashboard's configurable colour names (done, working, blocked,
+        waiting, label, halt): the ``PGAI_DASHBOARD_COLOR_<ROLE>``
+        variable, else kanban.cfg ``[dashboard] color_<role>``, else the
+        built-in default (green, yellow, red, yellow, cyan, red). The one
+        rule the queue pane, the board columns and the legend all call.
+
     resolve_semantic_color(key, use_color, palette_path=None) -> str
         Look up a semantic key and return its ANSI escape (via
         ansi_code()), or the empty string when use_color is False.
@@ -75,7 +82,9 @@ from __future__ import annotations
 import functools
 import pathlib
 import re
+from collections.abc import Iterable, Mapping
 
+from pgai_agent_kanban.lib import ini
 from pgai_agent_kanban.lib.error_contract import format_error_contract
 
 __all__ = [
@@ -275,6 +284,58 @@ def ansi_code(color_name: str, use_color: bool) -> str:
     if not use_color:
         return ""
     return _ANSI_CODES.get(color_name, "")
+
+
+# ---------------------------------------------------------------------------
+# Configurable dashboard colours
+# ---------------------------------------------------------------------------
+
+#: Colour roles read from the environment, then kanban.cfg [dashboard], then
+#: the default: role -> (environment variable, kanban.cfg key or None, default name).
+DASHBOARD_COLOR_SETTINGS: dict[str, tuple[str, str | None, str]] = {
+    "done": ("PGAI_DASHBOARD_COLOR_DONE", "color_done", "green"),
+    "working": ("PGAI_DASHBOARD_COLOR_WORKING", "color_working", "yellow"),
+    "blocked": ("PGAI_DASHBOARD_COLOR_BLOCKED", "color_blocked", "red"),
+    "waiting": ("PGAI_DASHBOARD_COLOR_WAITING", "color_waiting", "yellow"),
+    "label": ("PGAI_DASHBOARD_COLOR_LABEL", "color_label", "cyan"),
+    "halt": ("PGAI_DASHBOARD_COLOR_HALT", None, "red"),
+}
+
+
+def dashboard_color_names(
+    kanban_root: str | pathlib.Path | None,
+    environ: Mapping[str, str],
+    roles: Iterable[str] | None = None,
+) -> dict[str, str]:
+    """Return the colour name of each dashboard colour role.
+
+    Each role's name is its ``PGAI_DASHBOARD_COLOR_<ROLE>`` variable in
+    *environ* when non-empty, else ``<kanban_root>/kanban.cfg``
+    ``[dashboard] color_<role>`` when that is non-empty, else the default in
+    ``DASHBOARD_COLOR_SETTINGS``. kanban.cfg is read only when a role needs
+    it; with *kanban_root* empty or ``None`` it is never read.
+
+    Args:
+        kanban_root: The kanban root whose kanban.cfg is read, or None.
+        environ:     The environment holding the overrides.
+        roles:       The roles to resolve (default: every role).
+
+    Returns:
+        ``{role: colour name}``; turn a name into its escape with
+        :func:`ansi_code`.
+
+    Raises:
+        KeyError: A role not in ``DASHBOARD_COLOR_SETTINGS``.
+    """
+    cfg = pathlib.Path(kanban_root) / "kanban.cfg" if kanban_root else None
+    names: dict[str, str] = {}
+    for role in DASHBOARD_COLOR_SETTINGS if roles is None else roles:
+        env_var, cfg_key, default = DASHBOARD_COLOR_SETTINGS[role]
+        name = environ.get(env_var, "")
+        if not name and cfg_key is not None and cfg is not None:
+            name = ini.get_value(cfg, "dashboard", cfg_key)
+        names[role] = name or default
+    return names
 
 
 # ---------------------------------------------------------------------------

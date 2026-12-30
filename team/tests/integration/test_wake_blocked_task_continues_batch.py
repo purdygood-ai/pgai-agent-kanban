@@ -180,6 +180,8 @@ def _install_stub_provider(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathli
         for _arg in "$@"; do
           [[ "$_arg" == "--version" ]] && {{ echo "2.1.251 (Claude Code)"; exit 0; }}
         done
+        # The model preflight's login question: logged in, not a dispatch.
+        [[ "${{1:-}}" == "auth" ]] && {{ echo '{{"loggedIn": true}}'; exit 0; }}
         task="${{PGAI_TASK_ID:-<unset>}}"
         echo "${{PGAI_PROJECT_NAME:-<unset>}} $task" >> {str(ledger)!r}
         prompt="" _prev=""

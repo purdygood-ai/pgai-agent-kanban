@@ -131,7 +131,11 @@
 # of total_cost_usd and model_usage, so historical files remain readable.
 # When the two schemas meet in one task (its calls ran on two providers),
 # the flat side is converted to the per-model schema before summing, its
-# cost priced from token_pricing.json, so the totals keep every call.
+# cost priced from token_pricing.json, so the totals keep every call. A
+# call that reports no tokens -- no model_usage and every count 0, such as
+# a claude response that errored before any model answered -- leaves a
+# per-model record per-model: model_usage is unchanged and total_cost_usd
+# grows only by the call's own cost.
 #
 # A failed call (usage record {"captured":false,"reason":"..."}) merges like
 # any other: captured:false and reason lead the record and describe that
@@ -477,7 +481,8 @@ token_capture_merge_into_task_artifacts() {
         return 0
     fi
 
-    # Ensure artifacts directory exists
+    # Ensure artifacts directory exists. For a task deleted during its session this makes a new folder;
+    # the wake moves it into the archived one (wd_finalize_deleted_task, wake_driver_finalize.sh).
     if ! mkdir -p "$task_artifact_dir" 2>/dev/null; then
         echo "token_capture.sh: WARNING: cannot create artifacts dir '${task_artifact_dir}' — skipping token capture" >&2
         return 0

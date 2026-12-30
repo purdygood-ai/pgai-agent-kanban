@@ -36,10 +36,14 @@ malformed neighbor.
 
 Command line (``python3 -m pgai_agent_kanban.overwatch.intent``):
 
-  declares INTENT_FILE REASON
-      Exit 0 when some entry's declaration text is exactly REASON, 1
-      otherwise (including an absent or unreadable file). Prints nothing.
-      cm-release reads this to admit OVERWATCH's Lane B ship path.
+  declares INTENT_FILE REASON VERSION
+      Exit 0, printing nothing, when some entry's declaration text is
+      exactly REASON and names VERSION (the open release) whole: v1.0.10
+      does not name v1.0.1, rc/v1.0.1 does. Otherwise exit 1 and print one
+      line saying which test failed: no entry is REASON (an absent or
+      unreadable file included), VERSION is no release (``none``), or the
+      entry does not name VERSION. cm-release reads this to admit
+      OVERWATCH's Lane B ship path.
 
 A wrong argument count prints the usage on stderr and exits 2; ``--help``
 prints this text and exits 0.
@@ -65,7 +69,10 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.overwatch.resolution_matrix import _names_whole  # noqa: E402
 from pgai_agent_kanban.task_status import read_section  # noqa: E402
+
+_RELEASE_VERSION_RE = re.compile(r"v\d+\.\d+\.\d+")
 
 # ---------------------------------------------------------------------------
 # Entry model
@@ -211,10 +218,17 @@ def read_project_intent(kanban_root: str, project_name: str) -> list[IntentEntry
     return parse_entries(intent_path_for_project(kanban_root, project_name))
 
 
-def declares(intent_path: str, declaration: str) -> bool:
-    """True when some entry of the INTENT.md at *intent_path* declares exactly
-    *declaration* (fail-closed, as parse_entries())."""
-    return any(entry.declaration == declaration for entry in parse_entries(intent_path))
+def declares(intent_path: str, declaration: str, version: str) -> str | None:
+    """None when some entry of the INTENT.md at *intent_path* declares exactly
+    *declaration* and names the open release *version* whole; otherwise the
+    test that failed, as one line (fail-closed, as parse_entries())."""
+    if not any(entry.declaration == declaration for entry in parse_entries(intent_path)):
+        return f"no live entry of {intent_path} is exactly the --reason text"
+    if not _RELEASE_VERSION_RE.fullmatch(version):
+        return f"release-state.md names no open release (Active RC {version or 'empty'}), so no entry can name it"
+    if not _names_whole(declaration, version):
+        return f"the INTENT.md entry that is the --reason text does not name the open release {version}"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,10 +237,16 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
-    if len(args) != 3 or args[0] != "declares":
-        print("usage: python3 -m pgai_agent_kanban.overwatch.intent declares INTENT_FILE REASON", file=sys.stderr)
+    if len(args) != 4 or args[0] != "declares":
+        print(
+            "usage: python3 -m pgai_agent_kanban.overwatch.intent declares INTENT_FILE REASON VERSION",
+            file=sys.stderr,
+        )
         return 2
-    return 0 if declares(args[1], args[2]) else 1
+    failed = declares(args[1], args[2], args[3])
+    if failed:
+        print(failed)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -28,8 +28,9 @@
 #       Runs the original Steps 8, 8b, 11b, 11c, and 11d in their original
 #       order:
 #         8.  Generate release-notes/$ACTIVE_RC.md from a bundled requirements
-#             file's categorized items (preferred; every bug report goes under
-#             Bug Fixes) or else RC commit subjects, list the release's DONE
+#             file's categorized items (preferred; only items a DONE task of
+#             the release claims; every bug report goes under Bug Fixes) or
+#             else RC commit subjects, list the release's DONE
 #             WRITER tickets under ## Documentation, add any ship-posture
 #             auto-ship line under ## Known Issues, and commit on
 #             $MAIN_BRANCH. Idempotency-guarded: skipped entirely when the
@@ -194,13 +195,13 @@ cm_release_generate_notes() {
   _cm_bundle_file_for_notes=""
   _cm_notes_project_root="$(KANBAN_ROOT="$KANBAN_ROOT" pp_project_root "$PROJECT_NAME" 2>/dev/null)" || _cm_notes_project_root=""
   _cm_notes_requirements_dir="${_cm_notes_project_root}/requirements"
-  # The first match in code-point order (LC_ALL=C), the file every other lookup picks.
+  # The first match in code-point order (LC_ALL=C) that an unwind did not withdraw, the file every other lookup picks.
   if [[ -n "$_cm_notes_project_root" && -d "$_cm_notes_requirements_dir" ]]; then
     while IFS= read -r -d '' _f; do
       _cm_bundle_file_for_notes="$_f"
       break
     done < <(find "$_cm_notes_requirements_dir" -maxdepth 1 -type f \
-              -name "${ACTIVE_RC}-*.md" -print0 2>/dev/null | LC_ALL=C sort -z)
+              -name "${ACTIVE_RC}-*.md" ! -iname '*.SUPERSEDED-on-cancel-*' -print0 2>/dev/null | LC_ALL=C sort -z)
   fi
 
   # Directory this file itself lives in -- resolved at load, never
@@ -235,11 +236,12 @@ cm_release_generate_notes() {
   #      header/separator and every rendered cell already passed through the
   #      internal-ID scrub — the generator renders it as-is under
   #      "## Bugs Skipped", it does not rebuild it. Under status KNOWN-BUGS
-  #      the generator also lists its medium-and-higher rows under
-  #      "## Known Issues".)
+  #      "## Known Issues" holds one sentence pointing at that table, which
+  #      names each bug once.)
   #   11: the project's tasks/ directory (empty when the project root
   #      cannot be resolved), where the generator finds the DONE WRITER
-  #      tickets of $ACTIVE_RC for "## Documentation".
+  #      tickets of $ACTIVE_RC for "## Documentation" and the DONE tasks
+  #      whose claims decide which bundled items the notes list.
   PGAI_CM_INTERNAL_ID_SCRUB_DIR="$_cm_release_notes_lib_dir" \
     pp_run_ops pgai_agent_kanban.cm.release_notes_generator \
     "${_cm_bundle_file_for_notes:-none}" \
@@ -260,7 +262,7 @@ cm_release_generate_notes() {
   # Commit the release notes file on main (alongside the squash commit just made).
   # Idempotency: if release notes already exist unchanged from a prior run, the index
   # is empty after git add — detect via exit code, not git prose.
-  git_step "git add release-notes" git -C "$REPO_ROOT" add "release-notes/${ACTIVE_RC}.md"
+  git_step "git add release-notes" git -C "$REPO_ROOT" add --force "release-notes/${ACTIVE_RC}.md"
   if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
     echo "[Step 11a] step 11a: already complete, continuing — release notes already committed from prior run (no staged changes)."
   else
@@ -306,7 +308,7 @@ cm_release_generate_notes() {
     _POLISH_PORCELAIN="$(git -C "$REPO_ROOT" status --porcelain "release-notes/${_BARE_VERSION_FOR_POLISH}.md" 2>/dev/null || true)"
     if [[ -n "$_POLISH_PORCELAIN" ]]; then
       echo "  [Step 8b] Uncommitted WRITER polish detected; committing before CHANGELOG regeneration..."
-      git_step "git add release-notes (polish)" git -C "$REPO_ROOT" add "release-notes/${_BARE_VERSION_FOR_POLISH}.md"
+      git_step "git add release-notes (polish)" git -C "$REPO_ROOT" add --force "release-notes/${_BARE_VERSION_FOR_POLISH}.md"
       if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
         echo "  [Step 8b] step 8b: already complete, continuing — no staged polish changes to commit."
       else
@@ -358,8 +360,14 @@ cm_release_generate_notes() {
   # two runs on identical inputs are byte-identical under any seed.
   # PYTHONHASHSEED=0 is kept as defense in depth.
   # pp_run_ops sets PYTHONPATH to include the own-tree root and KANBAN_ROOT fallback.
+  # --releasing/--tasks-dir name the release being cut: its bugs are closed
+  # and stamped only after the tag, so without them a bug this release fixes
+  # would render as an open known issue in the tagged file. With them it
+  # renders as the render after the close does (a running bug with no
+  # Fixed In that a DONE task of $ACTIVE_RC claims shows as fixed in it).
   PYTHONHASHSEED=0 \
     pp_run_ops pgai_agent_kanban.cm.changelog_writer \
+    --releasing "$ACTIVE_RC" --tasks-dir "${_CM_PROJECT_ROOT}/tasks" \
     "$REPO_ROOT" "$_cl_bugs_dir" \
     > "$_cl_buf"
 
@@ -393,7 +401,7 @@ cm_release_generate_notes() {
   fi
   echo "  [Step 11b] Safety pass: no internal BUG-[0-9] tokens in regenerated CHANGELOG.md."
 
-  git_step "git add CHANGELOG.md" git -C "$REPO_ROOT" add "CHANGELOG.md"
+  git_step "git add CHANGELOG.md" git -C "$REPO_ROOT" add --force "CHANGELOG.md"
   # Idempotency: CHANGELOG.md already committed from a prior run — detect via exit code,
   # not git prose. An empty index after git add means nothing changed.
   if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
@@ -417,8 +425,10 @@ cm_release_generate_notes() {
 
   # --- Step 11c: Add CHANGELOG.md reference to README.md (one-time) ---
   # If the project README does not already mention CHANGELOG.md, append a
-  # pointer so readers know where to find release history.
-  if [[ -f "$REPO_ROOT/README.md" ]]; then
+  # pointer so readers know where to find release history. A README.md an
+  # ignore rule matches and git does not track is the project's own private
+  # file: it is left alone.
+  if [[ -f "$REPO_ROOT/README.md" ]] && ! git -C "$REPO_ROOT" check-ignore --quiet README.md; then
     if ! grep -q "CHANGELOG.md" "$REPO_ROOT/README.md"; then
       printf '\nSee CHANGELOG.md for release history.\n' >> "$REPO_ROOT/README.md"
       git_step "git add README.md (changelog ref)" git -C "$REPO_ROOT" add "README.md"

@@ -1,0 +1,60 @@
+{
+  "recommendation": "pass",
+  "systemic_risk": "low",
+  "summary": "A one-line fix to the shipping-rate cache. Everything verifies.",
+  "findings": [
+    {
+      "number": 1,
+      "label": "1",
+      "title": "the cache refreshes on a rate change",
+      "heading": "Finding 1: the cache refreshes on a rate change",
+      "level": 3,
+      "body": "**Category:** pass-with-caveat\n**Fix Effort:** small\n**Systemic Risk:** low\n**Caveat:** checked against the sandbox carrier only",
+      "filed_as": null,
+      "filed_by": null,
+      "severity": null,
+      "category": "pass-with-caveat",
+      "regression": null,
+      "integrity": null,
+      "fix_effort": "small",
+      "systemic_risk": "low",
+      "extra": {
+        "caveat": "checked against the sandbox carrier only"
+      },
+      "raw": {
+        "category": "pass-with-caveat",
+        "fix_effort": "small",
+        "systemic_risk": "low"
+      },
+      "sub_findings": []
+    },
+    {
+      "number": 2,
+      "label": "2",
+      "title": "the slow carrier check",
+      "heading": "Finding 2: the slow carrier check",
+      "level": 3,
+      "body": "**Category:** pass (not triggered, run anyway)\n**Regression:** no\n**Integrity:** none",
+      "filed_as": null,
+      "filed_by": null,
+      "severity": null,
+      "category": "pass",
+      "regression": "no",
+      "integrity": "none",
+      "fix_effort": null,
+      "systemic_risk": null,
+      "extra": {},
+      "raw": {
+        "category": "pass (not triggered, run anyway)",
+        "regression": "no",
+        "integrity": "none"
+      },
+      "sub_findings": []
+    }
+  ],
+  "raw": {
+    "recommendation": "PASS",
+    "systemic_risk": "Low"
+  },
+  "integration_tests": null
+}

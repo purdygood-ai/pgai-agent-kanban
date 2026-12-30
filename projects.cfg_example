@@ -42,10 +42,13 @@
 #     each narrates one "disabled in projects.cfg (enabled=false) — skipped"
 #     line per firing. `why` reports the project IDLE, and dashboards and
 #     GET /projects still list it.
-#     true and false are read in any case, surrounding spaces and an
-#     inline comment ignored (enabled = false  # parked reads as false).
-#     An absent or empty value reads as true. Any other value (for example
-#     enabled=no) leaves the project disabled and prints one warning.
+#     Only true and false, exactly, are accepted; surrounding spaces and an
+#     inline comment are ignored (enabled = false  # parked reads as false).
+#     An absent or empty value reads as true. Any other value, another case
+#     included (enabled=True, enabled=False, enabled=on, enabled=no), is
+#     refused with an error naming the project, the value and this file and
+#     a sed command that fixes it, and the project is skipped as disabled
+#     until the value is true or false: enabled=True does not run a project.
 #     Optional. Default: true.
 #     Example: enabled=false
 #

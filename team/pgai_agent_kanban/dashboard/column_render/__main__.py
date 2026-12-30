@@ -40,10 +40,15 @@ no snapshot is written (narrated); the column is still printed.
 
 The colour options take the ANSI escapes the caller resolved (empty when
 colour is off), so the caller's NO_COLOR / TERM=dumb decision is the only
-one.  The needs-operator colour and the label colour (the AGENTS column's
-role prefixes) are read here from the semantic palette's
-``status_needs_operator`` and ``frame_label`` keys when ``--use-color=true``.  Bash callers reach
-this through ``pp_run_ops``.
+one.  The running, done and blocked colours are resolved here when
+``--use-color=true`` and ``--yellow`` / ``--green`` / ``--red`` are left
+empty: ``PGAI_DASHBOARD_COLOR_WORKING`` / ``_DONE`` / ``_BLOCKED``, else
+``<--config-root>/kanban.cfg`` ``[dashboard] color_working`` /
+``color_done`` / ``color_blocked``, else yellow / green / red
+(``lib.palette.dashboard_color_names``).  The needs-operator colour and the
+label colour (the AGENTS column's role prefixes) are read here from the
+semantic palette's ``status_needs_operator`` and ``frame_label`` keys when
+``--use-color=true``.  Bash callers reach this through ``pp_run_ops``.
 
 ``input``'s ``--max-major`` / ``--max-minor`` / ``--max-patch`` take the
 ceiling in effect as the ``pp_max_*`` accessors print it: a whole number,
@@ -77,6 +82,7 @@ from pgai_agent_kanban.dashboard.column_render import board_snapshot  # noqa: E4
 from pgai_agent_kanban.dashboard.column_render.cells import (  # noqa: E402
     FRAME_LABEL_PALETTE_KEY,
     NEEDS_OPERATOR_PALETTE_KEY,
+    STATUS_COLOR_ROLES,
     CeilingCards,
     DeferCards,
     Palette,
@@ -96,7 +102,7 @@ from pgai_agent_kanban.dashboard.column_render.single import (  # noqa: E402
     render_input_column,
     render_queue_column,
 )
-from pgai_agent_kanban.lib.palette import resolve_semantic_color  # noqa: E402
+from pgai_agent_kanban.lib.palette import ansi_code, dashboard_color_names, resolve_semantic_color  # noqa: E402
 
 _PROG = "python3 -m pgai_agent_kanban.dashboard.column_render"
 
@@ -134,23 +140,44 @@ def _add_palette_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--use-color", type=_bool, default=False, metavar="true|false", help="colour rows (default false)"
     )
-    for name in ("red", "yellow", "green", "white", "dim", "reset"):
+    for name, rows in _STATUS_COLOR_OPTIONS.items():
+        parser.add_argument(
+            f"--{name}",
+            default="",
+            metavar="ESC",
+            help=f"ANSI escape for {rows} rows (default: the configured colour; see --config-root)",
+        )
+    for name in ("white", "dim", "reset"):
         parser.add_argument(
             f"--{name}", default="", metavar="ESC", help=f"ANSI escape for {name} (empty when colour is off)"
         )
+    parser.add_argument(
+        "--config-root",
+        default="",
+        metavar="DIR",
+        help="kanban root whose kanban.cfg [dashboard] color_working / color_done / color_blocked colour "
+        "running, done and blocked rows under the PGAI_DASHBOARD_COLOR_* variables (default: none read)",
+    )
+
+
+#: The status colour options: option -> the rows it colours (``cells.status_color``).
+_STATUS_COLOR_OPTIONS = {"red": "blocked", "yellow": "running", "green": "done, wont-do and duplicate"}
 
 
 def _palette(args: argparse.Namespace) -> Palette:
+    """The palette the options describe; an empty status escape takes the configured colour."""
+    use_color = args.use_color
+    status = dashboard_color_names(args.config_root, os.environ, STATUS_COLOR_ROLES)
     return Palette(
-        args.use_color,
-        args.red,
-        args.yellow,
-        args.green,
-        args.white,
-        args.dim,
-        args.reset,
-        needs_operator=resolve_semantic_color(NEEDS_OPERATOR_PALETTE_KEY, args.use_color),
-        label=resolve_semantic_color(FRAME_LABEL_PALETTE_KEY, args.use_color),
+        use_color,
+        blocked=args.red or ansi_code(status["blocked"], use_color),
+        working=args.yellow or ansi_code(status["working"], use_color),
+        done=args.green or ansi_code(status["done"], use_color),
+        white=args.white,
+        dim=args.dim,
+        reset=args.reset,
+        needs_operator=resolve_semantic_color(NEEDS_OPERATOR_PALETTE_KEY, use_color),
+        label=resolve_semantic_color(FRAME_LABEL_PALETTE_KEY, use_color),
     )
 
 

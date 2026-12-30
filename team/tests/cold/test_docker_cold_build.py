@@ -43,7 +43,8 @@ lane closes.
 Environmental gap vs. Dockerfile defect
 -----------------------------------------
 Every discovered flavor's base image(s) are pulled standalone via
-`<engine> pull <image_ref>` BEFORE the real build starts (_environmental_build_gap).
+`<engine> pull <image_ref>` BEFORE the real build starts (environmental_build_gap,
+tests/fixtures/base_image_probe.py, which the other image fixtures share).
 A probe failure (registry unreachable) is what narrate-skips -- never a bare
 non-zero build exit. Once a build starts, reachability of every base image
 is already confirmed, so any non-zero exit from that point on is attributed
@@ -77,6 +78,16 @@ real, not merely present in the file:
     does), so the assertion is coupled to the layer split the shipped file
     actually has today, not to an author's memory of it.
 
+Images and build cache a build leaves
+-------------------------------------
+Every test whose build is meant to fail, and the cold_built_image fixture,
+runs its build inside
+tests.fixtures.build_image_cleanup.removing_images_built_within, which
+removes, on a pass, a failure or an interrupt, the build's tag, the untagged
+layers the build committed and the engine build cache records it made, under
+whichever engine built them. Images and build cache on the machine before
+the test are never removed, and no volume is touched.
+
 Test naming (roles/TESTER.md anti-pattern 6):
 Names describe behavior, never bug IDs, task IDs, or scaffolding labels.
 """
@@ -92,6 +103,8 @@ from typing import NamedTuple
 
 import pytest
 
+from tests.fixtures.base_image_probe import environmental_build_gap, extract_base_images
+from tests.fixtures.build_image_cleanup import removing_images_built_within
 from tests.fixtures.container_images import load_container_images, load_selected_container_images
 from tests.fixtures.docker_cli_pins import cli_pins_build_args, load_cli_pins
 
@@ -172,8 +185,6 @@ def _first_selected_flavor(flavors: list[_FlavorConfig] | None = None) -> _Flavo
 # from lane coverage.
 _ENGINES: tuple[str, ...] = ("docker", "podman")
 
-_FROM_LINE = re.compile(r"^\s*FROM\s+(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
-
 # Step-line formats emitted by the three builders this lane exercises, in
 # the order tried. Each captures the Dockerfile instruction text of a
 # logged build step -- ANY instruction (RUN, COPY, ARG, WORKDIR, USER, ...),
@@ -231,28 +242,6 @@ def _narrate_skip(reason: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _extract_base_images(dockerfile: pathlib.Path) -> list[str]:
-    """
-    Return the external image references named by dockerfile's FROM lines.
-
-    Handles multi-stage builds: a later `FROM <alias>` that refers to an
-    earlier stage's `AS <alias>` name resolves to a local build stage, not
-    an external registry pull, and is excluded from the result.
-    """
-    stage_aliases: set[str] = set()
-    images: list[str] = []
-    for line in dockerfile.read_text().splitlines():
-        match = _FROM_LINE.match(line)
-        if not match:
-            continue
-        image_ref, alias = match.group(1), match.group(2)
-        if image_ref not in stage_aliases:
-            images.append(image_ref)
-        if alias:
-            stage_aliases.add(alias)
-    return images
-
-
 def _extract_failing_step(build_output: str) -> str:
     """
     Best-effort extraction of the Dockerfile step that failed, from raw
@@ -275,56 +264,6 @@ def _extract_failing_step(build_output: str) -> str:
         return last_match
     lines = [ln.strip() for ln in build_output.splitlines() if ln.strip()]
     return lines[-1] if lines else "(no build output captured)"
-
-
-# ---------------------------------------------------------------------------
-# Registry-reachability probe (environmental gap discriminator)
-# ---------------------------------------------------------------------------
-
-
-def _probe_base_image_reachable(engine: str, image_ref: str) -> tuple[bool, str]:
-    """
-    Probe registry reachability for image_ref via a standalone
-    `<engine> pull`, independent of any build step. A pull of an image
-    already present locally at the current digest returns 0 without a full
-    re-download, so re-running this probe against a cached image is cheap.
-
-    Returns (True, "") on success. Returns (False, detail) on failure,
-    where detail is the last non-empty output line -- the skip-reason tail
-    naming what the probe actually observed.
-    """
-    result = subprocess.run(
-        [engine, "pull", image_ref],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if result.returncode == 0:
-        return True, ""
-    lines = [ln.strip() for ln in (result.stderr or result.stdout).splitlines() if ln.strip()]
-    detail = lines[-1] if lines else f"{engine} pull exited {result.returncode}"
-    return False, detail
-
-
-def _environmental_build_gap(engine: str, flavor: _FlavorConfig) -> str | None:
-    """
-    Return a narrate-skip reason when one of flavor's base images is
-    unreachable under engine, or None when the build should proceed.
-
-    Discriminates BEFORE the build runs: every external FROM image in the
-    Dockerfile is probed for reachability with a standalone pull. A probe
-    failure names the specific engine, flavor, and image reference, rather
-    than inferring a network cause from a bare non-zero build exit later.
-    """
-    for image_ref in _extract_base_images(flavor.dockerfile):
-        reachable, detail = _probe_base_image_reachable(engine, image_ref)
-        if not reachable:
-            return (
-                f"{flavor.name} base-image reachability probe failed under {engine}: "
-                f"`{engine} pull {image_ref}` did not succeed ({detail}); treating this "
-                "as an environmental network gap rather than a Dockerfile defect"
-            )
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +291,7 @@ def _build_flavor_image(
     their own, or exactly the ARG(s) their own test passes explicitly).
 
     Discriminates an environmental failure from a Dockerfile defect BEFORE
-    attempting the build (_environmental_build_gap) and narrate-skips only
+    attempting the build (environmental_build_gap) and narrate-skips only
     when a base-image probe fails. Once the build starts, every base image
     is already confirmed reachable, so a non-zero build exit is always
     attributed to the Dockerfile and fails the suite loud, naming the
@@ -364,7 +303,7 @@ def _build_flavor_image(
             "ensure the file was committed to the repository"
         )
 
-    gap_reason = _environmental_build_gap(engine, flavor)
+    gap_reason = environmental_build_gap(engine, flavor)
     if gap_reason is not None:
         _narrate_skip(gap_reason)
 
@@ -439,7 +378,8 @@ def cold_built_image(
     command. Narrate-skips this specific pair (never the whole lane) when
     engine is unavailable on the host, or when the flavor's base-image
     registry is unreachable under engine. Removes the built image in
-    teardown so the lane leaves no images behind on success or failure.
+    teardown, then the untagged layers and the engine build cache the build
+    made, so the lane leaves neither behind on success, failure or interrupt.
 
     Passes CLAUDE_CODE_VERSION and CODEX_VERSION as --build-arg, resolved
     from docker/cli-versions.env via cli_pins_build_args() -- every
@@ -457,15 +397,20 @@ def cold_built_image(
             f"{flavor.name} flavor under {engine}"
         )
 
-    image_tag = _build_flavor_image(engine, flavor, build_arg_flags=cli_pins_build_args())
+    # The build, the tests and the tag removal all run inside the block, so
+    # its exit -- on a pass, a failed build or an interrupt -- removes the
+    # untagged layers and the engine build cache this build made, after the
+    # tag is gone and nothing else needs them.
+    with removing_images_built_within(engine, label="cold-build"):
+        image_tag = _build_flavor_image(engine, flavor, build_arg_flags=cli_pins_build_args())
 
-    yield engine, flavor.name, image_tag
+        yield engine, flavor.name, image_tag
 
-    subprocess.run([engine, "image", "rm", "--force", image_tag], capture_output=True)
-    print(
-        f"[cold-build] [{engine}] [{flavor.name}] Removed image tag: {image_tag}",
-        flush=True,
-    )
+        subprocess.run([engine, "image", "rm", "--force", image_tag], capture_output=True)
+        print(
+            f"[cold-build] [{engine}] [{flavor.name}] Removed image tag: {image_tag}",
+            flush=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -483,21 +428,21 @@ def test_flavor_list_is_the_declared_manifest_and_each_dockerfile_exists() -> No
 
 
 def test_extract_base_images_returns_each_stage_image(tmp_path: pathlib.Path) -> None:
-    """_extract_base_images returns every external image in a multi-stage Dockerfile."""
+    """extract_base_images returns every external image in a multi-stage Dockerfile."""
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text(
         "FROM node:20-bookworm AS nodejs\n"
         "FROM python:3.12-bookworm\n"
         "COPY --from=nodejs /usr/local/bin/node /usr/local/bin/node\n"
     )
-    assert _extract_base_images(dockerfile) == ["node:20-bookworm", "python:3.12-bookworm"]
+    assert extract_base_images(dockerfile) == ["node:20-bookworm", "python:3.12-bookworm"]
 
 
 def test_extract_base_images_skips_local_stage_reference(tmp_path: pathlib.Path) -> None:
     """A later FROM referencing an earlier stage's alias is not an external pull."""
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text("FROM debian:12 AS base\n" "FROM base\n" "RUN echo hi\n")
-    assert _extract_base_images(dockerfile) == ["debian:12"]
+    assert extract_base_images(dockerfile) == ["debian:12"]
 
 
 def test_engine_unavailable_reports_false(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -555,8 +500,9 @@ def test_broken_run_step_fails_loud_on_reachable_base_image(
     dockerfile = _write_broken_dockerfile(tmp_path, "alpine:3")
     flavor = _FlavorConfig(name="synthetic-broken-run", dockerfile=dockerfile, build_context=tmp_path)
     tag = _image_tag(engine, flavor.name, "broken")
-    with pytest.raises(pytest.fail.Exception):
-        _build_flavor_image(engine, flavor, tag=tag)
+    with removing_images_built_within(engine, tags=[tag], label="cold-build"):
+        with pytest.raises(pytest.fail.Exception):
+            _build_flavor_image(engine, flavor, tag=tag)
 
 
 @pytest.mark.parametrize("engine", _ENGINES)
@@ -661,13 +607,14 @@ def test_bad_codex_version_fails_the_smoke_check_layer_naming_codex(
     # dedicated smoke-check layer, and that layer is where the failure
     # surfaces.
     bad_codex_version = "0.0.0-deliberately-broken-mutation"
-    with pytest.raises(pytest.fail.Exception) as exc_info:
-        _build_flavor_image(
-            engine,
-            flavor,
-            tag=tag,
-            build_arg_flags=["--build-arg", f"CODEX_VERSION={bad_codex_version}"],
-        )
+    with removing_images_built_within(engine, tags=[tag], label="cold-build"):
+        with pytest.raises(pytest.fail.Exception) as exc_info:
+            _build_flavor_image(
+                engine,
+                flavor,
+                tag=tag,
+                build_arg_flags=["--build-arg", f"CODEX_VERSION={bad_codex_version}"],
+            )
     failure_text = str(exc_info.value)
     assert "codex --version" in failure_text, (
         "expected the failure to be attributed to the 'RUN codex --version' "
@@ -768,8 +715,9 @@ def test_real_flavor_build_without_pins_fails_naming_the_unset_arg(engine: str, 
 
     flavor = _first_selected_flavor()
     tag = _image_tag(engine, flavor.name, "unpinned-guard")
-    with pytest.raises(pytest.fail.Exception) as exc_info:
-        _build_flavor_image(engine, flavor, tag=tag, build_arg_flags=[])
+    with removing_images_built_within(engine, tags=[tag], label="cold-build"):
+        with pytest.raises(pytest.fail.Exception) as exc_info:
+            _build_flavor_image(engine, flavor, tag=tag, build_arg_flags=[])
     failure_text = str(exc_info.value)
     assert "CLAUDE_CODE_VERSION" in failure_text, (
         "expected the failure to name the unset CLAUDE_CODE_VERSION build-arg "
@@ -811,18 +759,19 @@ def test_real_flavor_bad_codex_version_fails_the_smoke_check_layer_naming_codex(
     # that layer, extracted from the shipped file, is where the failure
     # surfaces.
     bad_codex_version = "0.0.0-deliberately-broken-mutation"
-    with pytest.raises(pytest.fail.Exception) as exc_info:
-        _build_flavor_image(
-            engine,
-            synthetic_flavor,
-            tag=tag,
-            build_arg_flags=[
-                "--build-arg",
-                f"CLAUDE_CODE_VERSION={good_claude_version}",
-                "--build-arg",
-                f"CODEX_VERSION={bad_codex_version}",
-            ],
-        )
+    with removing_images_built_within(engine, tags=[tag], label="cold-build"):
+        with pytest.raises(pytest.fail.Exception) as exc_info:
+            _build_flavor_image(
+                engine,
+                synthetic_flavor,
+                tag=tag,
+                build_arg_flags=[
+                    "--build-arg",
+                    f"CLAUDE_CODE_VERSION={good_claude_version}",
+                    "--build-arg",
+                    f"CODEX_VERSION={bad_codex_version}",
+                ],
+            )
     failure_text = str(exc_info.value)
     assert "codex --version" in failure_text, (
         "expected the failure to be attributed to the real flavor's own "

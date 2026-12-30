@@ -9,7 +9,8 @@
 # All functions write output in greppable log-tagged form:
 #   [WOULD PURGE]    <path>  (apply=false / dry-run mode)
 #   [PURGED]         <path>  (apply=true, delete succeeded)
-#   [SKIP]           <path>  (item preserved: too recent, wrong state, no status.md, etc.)
+#   [SKIP]           <path>  (item preserved: too recent, wrong state, no status.md,
+#                             a prerequisite of an unfinished task, etc.)
 #   [SKIP active-RC] <path>  (task referenced by current active RC bundle — never purge)
 #   [SKIP blocked]   <path>  (task in BLOCKED state; use --include-blocked to override)
 #   [PURGED dir]     <path>  (empty directory removed after purge run)
@@ -63,6 +64,15 @@
 #   stands for: "superseded" is purged as wont-do and its log line reads
 #   "(status=wont-do; recorded as superseded)".  When the list cannot be
 #   loaded, nothing reads as closed and both functions purge nothing.
+#
+# Needed tasks
+# ------------
+#   purge_tasks keeps a task folder while a task that is not DONE or WONT-DO
+#   names it under "## Prerequisites": the wake reads a prerequisite with no
+#   folder as unmet, so the waiting task would wait for good.  The map comes
+#   from the archive planner's own reader (python3 -m pgai_agent_kanban.archive
+#   needed_tasks), loaded once per call through _purge_load_needed_tasks.
+#   When it cannot be read, purge_tasks purges no task folder.
 #
 # Output conventions
 # ------------------
@@ -130,6 +140,32 @@ _purge_load_closed_states() {
 }
 
 # ---------------------------------------------------------------------------
+# Internal helper: _purge_load_needed_tasks <map_name> <project_root>
+# Fill the caller's associative array <map_name> (declared with local -A)
+# with each task ID an unfinished task of <project_root> names under
+# "## Prerequisites", mapped to the first task that names it.  Costs one
+# python start.  Returns 1, leaving the map empty and printing one
+# diagnostic on stderr, when the map cannot be read -- the caller then
+# purges no task folder.
+# ---------------------------------------------------------------------------
+_purge_load_needed_tasks() {
+    local -n _purge_needed_map="$1"
+    local project_root="$2"
+    local listing prerequisite waiting read_exit=0
+    listing="$(pp_run_ops pgai_agent_kanban.archive needed_tasks --project-root "${project_root}" 2>/dev/null)" \
+        || read_exit=$?
+    if (( read_exit != 0 )); then
+        echo "purge-helpers: could not read which tasks unfinished tasks of ${project_root} wait on (pgai_agent_kanban.archive needed_tasks exited ${read_exit}); no task folder will be purged" >&2
+        return 1
+    fi
+    while read -r prerequisite waiting; do
+        [[ -n "${prerequisite}" && -n "${waiting}" ]] || continue
+        _purge_needed_map["${prerequisite}"]="${waiting}"
+    done <<< "${listing}"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Internal helper: _purge_status_note <recorded_status> <closed_status>
 # Print the "status=..." text for a closed item's log line: the closed state,
 # plus the recorded value when a legacy alias was read as that state.
@@ -188,9 +224,10 @@ _purge_collect_active_rc_tasks() {
         return 0
     fi
     # Bundle files are named like: vX.Y.Z-bugfix-bundle-*.md or vX.Y.Z-priority-bundle-*.md
-    local bundle_pattern="${req_dir}/${active_rc}-*bundle*.md"
-    local referenced=""
-    for bundle_file in ${bundle_pattern}; do
+    # The folder and the version stay quoted so a root whose path holds a
+    # space is not split; only the `*` is left to the shell.
+    local referenced="" bundle_file
+    for bundle_file in "${req_dir}/${active_rc}-"*bundle*.md; do
         [[ -f "${bundle_file}" ]] || continue
         local ids
         ids="$(kanban_task_ids_in_files "${bundle_file}")"
@@ -272,9 +309,13 @@ _purge_do_delete() {
 # Scan <project_root>/tasks/ for terminal-state task folders -- every folder
 # whose name is a task ID (kanban_task_id_is_canonical; the legacy CLAUDE-
 # prefix is optional) --
-# (DONE or WONT-DO, and optionally BLOCKED) whose status.md mtime is older
-# than <days> days.  Respects active-RC defense: tasks referenced by the
-# current RC's bundle requirements are never purged.
+# (DONE or WONT-DO, and optionally BLOCKED) whose folder and every file in
+# it are older than <days> days: the newest change anywhere in the folder is
+# the task's age.  Respects active-RC defense: tasks referenced by the
+# current RC's bundle requirements are never purged.  A task that a task
+# not DONE or WONT-DO names under "## Prerequisites" is kept with a [SKIP]
+# line naming that task, and is purged on a later run once nothing
+# unfinished names it; when that map cannot be read no task is purged.
 #
 # Args:
 #   $1  project_root    — absolute path to the project root directory
@@ -296,6 +337,13 @@ purge_tasks() {
 
     # Guard: no tasks directory.
     if [[ ! -d "${tasks_dir}" ]]; then
+        echo "0 0"
+        return 0
+    fi
+
+    # Tasks an unfinished task still waits on, read once for the whole loop.
+    local -A needed_by=()
+    if ! _purge_load_needed_tasks needed_by "${project_root}"; then
         echo "0 0"
         return 0
     fi
@@ -354,6 +402,21 @@ purge_tasks() {
                 continue
                 ;;
         esac
+
+        # A task's age is its newest change: a file changed within the
+        # retention keeps the folder. Files only — removing an old log
+        # renews its subfolder's time and is not work on the task.
+        if [[ -n "$(find "${task_dir}" -type f -mtime "-$(( days + 1 ))" -print -quit 2>/dev/null)" ]]; then
+            echo "[SKIP] ${task_dir} (holds a file changed within ${days} days)"
+            continue
+        fi
+
+        # A task an unfinished task names as a prerequisite stays until that
+        # task finishes: the wake reads a prerequisite with no folder as unmet.
+        if [[ -n "${needed_by["${task_id}"]:-}" ]]; then
+            echo "[SKIP] ${task_dir} (a prerequisite of unfinished task ${needed_by["${task_id}"]})"
+            continue
+        fi
 
         # Size before potential deletion.
         local item_bytes

@@ -407,6 +407,17 @@ def teardown_private_tmux(
     guard.teardown(_kill_and_unlink)
 
 
+def scratch_tmux_env(parent: pathlib.Path) -> dict[str, str]:
+    """``TMUX_TMPDIR`` and ``PGAI_TEST_TMUX_ROOT`` both naming
+    ``<parent>/no_tmux``, a folder nothing creates. A subprocess given these
+    -- a cleanup run whose temp purge, or a test-cleanup run, looks for
+    leftover private tmux servers -- reads no tmux directory of the
+    operator's and finds no server to end. A test that starts servers gives
+    the short_tmux_tmpdir() folder instead."""
+    folder = str(pathlib.Path(parent) / "no_tmux")
+    return {"TMUX_TMPDIR": folder, "PGAI_TEST_TMUX_ROOT": folder}
+
+
 @contextlib.contextmanager
 def short_tmux_tmpdir() -> Iterator[pathlib.Path]:
     """Yield a fresh private directory to use as a test's ``TMUX_TMPDIR``.

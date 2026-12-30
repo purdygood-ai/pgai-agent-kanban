@@ -30,7 +30,7 @@
 #    top of the pane's shell protects every descendant that shell ever
 #    forks or execs into -- `watch`, a `while true` loop running in the
 #    SAME shell process, or the operator-shell pane's own
-#    `bash -l -c '...; exec bash -l'` re-exec chain.  Verified empirically
+#    `bash -l -c '...; exec env -u HISTFILE bash -l'` re-exec chain.  Verified empirically
 #    (not just reasoned about) against tmux 3.2a: a bare `kill -USR1
 #    $pane_pid` against an unwrapped `watch` pane takes the whole private
 #    tmux server down (the session's only pane's shell dies); the same
@@ -93,6 +93,10 @@ source "${_pgai_pane_readiness_self_dir}/state_dir.sh"
 # constants.
 # shellcheck source=../../lib/dashboard_constants.sh
 source "${_pgai_pane_readiness_self_dir}/../../lib/dashboard_constants.sh"
+# The one list of the live names (dashboard_set_session_install_env reads it):
+# pgai_agent_kanban/lib/sandbox_env.py, three folders up from this one in the
+# repository's team/ folder and in an install alike.
+DASHBOARD_LIVE_NAMES_MODULE="${_pgai_pane_readiness_self_dir%/*/*/*}/pgai_agent_kanban/lib/sandbox_env.py"
 unset _pgai_pane_readiness_self_dir
 
 # The signal every pane's top-level shell ignores as its first act.
@@ -107,7 +111,12 @@ PGAI_DASHBOARD_PANE_SIGNAL="${PGAI_DASHBOARD_PANE_SIGNAL:-USR1}"
 # kanban install's. A dashboard therefore never relies on it: every pane's
 # first command exports the four values below, and create.sh sets the same
 # four in its session's environment (dashboard_set_session_install_env),
-# which tmux gives every pane, hook and run-shell of that session.
+# which tmux gives every pane, hook and run-shell of that session. The same
+# function settles every live name (PGAI_PROJECT_ROOT, STOP_FILE and the rest
+# of the list in pgai_agent_kanban/lib/sandbox_env.py) in the session's
+# environment too: the value create.sh itself runs with, or removed when
+# create.sh has none, so no pane inherits a live path of another install
+# from the server and is refused by the shared prelude for it.
 #
 # DASHBOARD_PANE_INSTALL_ENV holds the export statement the two wrap
 # functions put right after the trap (dashboard_install_env_export builds
@@ -144,15 +153,37 @@ dashboard_install_env_export() {
 # dashboard_set_session_install_env <session_name> <kanban_root> <temp_dir>
 # Set the four install values in <session_name>'s own tmux environment
 # (`tmux set-environment -t`), so every pane, hook and run-shell the session
-# starts from now on carries them instead of the server's global ones.
+# starts from now on carries them instead of the server's global ones. Then
+# settle each live name (`sandbox_env.py live-names`, read once per call) the
+# same way: set to the value the caller's own environment holds, which the
+# shared prelude has already checked against this install's root, or marked
+# removed (`set-environment -r`) when the caller holds none, so a value in the
+# server's global environment never reaches the session. A list that cannot
+# be read leaves the live names to the server and says so on stderr with the
+# command that reads it; the four install values are set either way.
 dashboard_set_session_install_env() {
     local session_name="${1:?dashboard_set_session_install_env: session_name required}"
     local kanban_root="${2:?dashboard_set_session_install_env: kanban_root required}"
     local temp_dir="${3:?dashboard_set_session_install_env: temp_dir required}"
-    local values=() i
+    local values=() live_names=() listed="" i name
     mapfile -t values < <(dashboard_install_env_values "$kanban_root" "$temp_dir" "$session_name") || return 1
     for i in "${!DASHBOARD_INSTALL_ENV_NAMES[@]}"; do
         tmux set-environment -t "$session_name" "${DASHBOARD_INSTALL_ENV_NAMES[$i]}" "${values[$i]}"
+    done
+    listed="$(python3 -I "$DASHBOARD_LIVE_NAMES_MODULE" live-names 2>/dev/null)" || listed=""
+    [[ -n "$listed" ]] && mapfile -t live_names <<<"$listed"
+    if [[ "${#live_names[@]}" -eq 0 ]]; then
+        printf 'warning: the dashboard session %s keeps the live names of the tmux server: the list could not be read (run: python3 -I %q live-names)\n' \
+            "$session_name" "$DASHBOARD_LIVE_NAMES_MODULE" >&2
+        return 0
+    fi
+    for name in "${live_names[@]}"; do
+        [[ -n "$name" ]] || continue
+        if [[ -n "${!name:-}" ]]; then
+            tmux set-environment -t "$session_name" "$name" "${!name}"
+        else
+            tmux set-environment -t "$session_name" -r "$name"
+        fi
     done
 }
 
@@ -176,16 +207,18 @@ dashboard_pane_armed_dir() {
 # dashboard_pane_wrap_cmd <armed_dir> <pane_label> <inner_cmd>
 # Echo a command string suitable for `tmux send-keys ... Enter`:
 #   1. `trap '' <signal>` -- the pane's first executed statement, always.
-#   2. The install export (DASHBOARD_PANE_INSTALL_ENV), when set.
-#   3. Write <armed_dir>/<pane_label> -- the armed report
+#   2. `HISTFILE=` -- the pane's shell saves no history, also when a
+#      start-up file of the user set HISTFILE again after the pane's own
+#      empty value (PGAI_DASHBOARD_PANE_ENV).
+#   3. The install export (DASHBOARD_PANE_INSTALL_ENV), when set.
+#   4. Write <armed_dir>/<pane_label> -- the armed report
 #      (dashboard_pane_arm_report) -- only when the first word of
 #      <inner_cmd> resolves in the pane's shell (`command -v`), so a pane
 #      whose command cannot start is never counted ready. A first word
 #      that is an assignment or holds an expansion is not checked.
-#   4. Run <inner_cmd> -- unchanged, verbatim, last to run.
-#   5. The typed-line source tag (dashboard_typed_line), a trailing comment
-#      that marks the line as the dashboard's in shell history and runs
-#      nothing.
+#   5. Run <inner_cmd> -- unchanged, verbatim, last to run.
+#   6. The typed-line source tag (dashboard_typed_line), a trailing comment
+#      that marks the line as the dashboard's and runs nothing.
 #
 # Test-only delay hook: when PGAI_DASHBOARD_PANE_ARM_DELAY_LABEL is set and
 # equals <pane_label>, a `sleep PGAI_DASHBOARD_PANE_ARM_DELAY_SECONDS`
@@ -209,7 +242,7 @@ dashboard_pane_wrap_cmd() {
     fi
 
     local arming_line
-    arming_line="$(printf 'trap %s %s; %s%s%s%s; %s' \
+    arming_line="$(printf 'trap %s %s; HISTFILE=; %s%s%s%s; %s' \
         "''" \
         "${PGAI_DASHBOARD_PANE_SIGNAL}" \
         "$(_dashboard_pane_install_clause)" \
@@ -308,9 +341,10 @@ dashboard_pane_marker_pane_id() {
 
 # ---------------------------------------------------------------------------
 # dashboard_pane_wrap_cmd_no_marker <inner_cmd>
-# Same trap-install half and install export as dashboard_pane_wrap_cmd (and
-# the same trailing typed-line source tag), WITHOUT touching the armed marker -- for the small set of panes whose first command's LAST
-# statement is a bare `exec bash` / `exec bash -l` (no further exec, no
+# Same trap-install half, empty HISTFILE and install export as
+# dashboard_pane_wrap_cmd (and the same trailing typed-line source tag),
+# WITHOUT touching the armed marker -- for the small set of panes whose first command's LAST
+# statement is a bare `exec env -u HISTFILE bash` / `... bash -l` (no further exec, no
 # script argument): verified empirically against tmux 3.2a / bash 5.x
 # (via /proc/<pid>/status SigIgn straddling the exec) that a freshly
 # started interactive bash resets an inherited SIG_IGN disposition for a
@@ -336,7 +370,7 @@ dashboard_pane_wrap_cmd_no_marker() {
     local inner_cmd="${1:?dashboard_pane_wrap_cmd_no_marker: inner_cmd required}"
 
     local arming_line
-    arming_line="$(printf 'trap %s %s; %s%s' \
+    arming_line="$(printf 'trap %s %s; HISTFILE=; %s%s' \
         "''" \
         "${PGAI_DASHBOARD_PANE_SIGNAL}" \
         "$(_dashboard_pane_install_clause)" \

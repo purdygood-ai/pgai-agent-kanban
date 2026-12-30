@@ -168,8 +168,10 @@ _HOOK = (
 #   push          project.cfg push_to_remote value (default: key absent)
 #   cfg_extra     extra project.cfg lines (a [hooks] section)
 #   hooks         {phase: exit code} kanban-side hooks under projects/P/hooks/
-#   in_repo_hooks {phase: "exec"|"noexec"} untracked hooks under the
-#                 repository's .pgai/hooks/ (with cfg_extra allowing them)
+#   in_repo_hooks {phase: "exec"|"noexec"} hooks under the repository's
+#                 .pgai/hooks/ (with cfg_extra allowing them): untracked in
+#                 the working tree, except a pre-squash hook, which is read
+#                 from the RC branch and so is committed there
 #   abs_hook      {phase: exit code} hooks outside both trees, named by an
 #                 absolute path in project.cfg [hooks]
 #   rerun         run the CLI twice; the second run is the one recorded
@@ -233,7 +235,7 @@ _SCENARIOS: dict[str, dict] = {
         "rest": True,
     },
     "hook-pre-tag-required-missing": {
-        "cfg_extra": "[hooks]\ncm_release_pre_tag_hook_required = True\n",
+        "cfg_extra": "[hooks]\ncm_release_pre_tag_hook_required = true\n",
         "rest": True,
     },
     "hook-in-repo-pre-squash-not-executable": {
@@ -320,6 +322,12 @@ def _build_repo(base: pathlib.Path, spec: dict) -> pathlib.Path:
     conflict = spec.get("conflict")
     _git(seed, "checkout", "-q", "-b", rc)
     (seed / "feature.txt").write_text("the release's feature\n", encoding="utf-8")
+    pre_squash_mode = spec.get("in_repo_hooks", {}).get("pre-squash")
+    if pre_squash_mode:
+        hook = seed / ".pgai" / "hooks" / "cm-release-pre-squash.sh"
+        hook.parent.mkdir(parents=True)
+        hook.write_text(_HOOK.format(phase="pre-squash", code=0), encoding="utf-8")
+        hook.chmod(0o755 if pre_squash_mode == "exec" else 0o644)
     if conflict == "content":
         (seed / "a.txt").write_text("alpha, as the RC has it\n", encoding="utf-8")
     elif conflict == "modify-delete":
@@ -372,6 +380,8 @@ def _build_repo(base: pathlib.Path, spec: dict) -> pathlib.Path:
     if spec.get("dirty"):
         (repo / "README.md").write_text("# fixture, edited and not committed\n", encoding="utf-8")
     for phase, mode in spec.get("in_repo_hooks", {}).items():
+        if phase == "pre-squash":
+            continue
         hook = repo / ".pgai" / "hooks" / f"cm-release-{phase}.sh"
         hook.parent.mkdir(parents=True, exist_ok=True)
         hook.write_text(_HOOK.format(phase=phase, code=0), encoding="utf-8")
@@ -467,6 +477,10 @@ def _normalise_ledger(text: str) -> str:
     return text
 
 
+# The time a ship closes the release record is a clock reading.
+_CLOSED_AT_RE = re.compile(r'("closed_at": )"[^"]*"')
+
+
 def _files_under(top: pathlib.Path, base: pathlib.Path) -> dict:
     files: dict = {}
     if not top.is_dir():
@@ -477,6 +491,8 @@ def _files_under(top: pathlib.Path, base: pathlib.Path) -> dict:
             text = normalise(path.read_text(encoding="utf-8", errors="replace"), base)
             if path.name == "refusal-ledger.md":
                 text = _normalise_ledger(text)
+            if path.parent.name == "release-state" and path.suffix == ".json":
+                text = _CLOSED_AT_RE.sub(r'\1"<CLOSED_AT>"', text)
             files[rel] = text
     return files
 
@@ -577,10 +593,26 @@ _ROLLED_BACK = (
     "conflicted index) on main; the ship now resets main to its pre-ship commit and says so"
 )
 
+_HOOK_FAILURE_NAMES_ITS_FILE = (
+    "a failed blocking hook's remedy names the file to fix, here the kanban-side hook's own path; the "
+    "pre-squash remedy used to say only 'fix the hook', and the pre-tag stop printed no remedy"
+)
+
 _IN_REPO_HOOKS_OPT_IN = (
     "an in-repo hook used to be consulted with no project.cfg setting; it is now consulted only "
     "with [hooks] allow_in_repo_hooks = true, which the scenario's project.cfg carries, and an "
     "allowed hook's resolution line names its path and blob id"
+)
+
+_PRE_SQUASH_ON_THE_RC = (
+    "the pre-squash hook used to be resolved from, and run on, main; it is now resolved with the RC "
+    "branch and runs with that branch checked out, as cm/release.sh runs it, so the ship checks the RC "
+    "branch out for the hook and main again after it"
+)
+
+_PRE_SQUASH_RESOLVED_ON_THE_RC = (
+    "the pre-squash hook used to be resolved from main's working copy; it is now resolved with the RC "
+    "branch, so the halt names the in-repo location as of the RC branch"
 )
 
 # Scenarios whose behaviour changed on purpose. Their recorded pre-port
@@ -596,10 +628,16 @@ _CHANGED = {
     "modify-delete-auto-resolved": _AUTO_RESOLVE_NAMES_THE_RC,
     "fidelity-divergence": _ROLLED_BACK,
     "content-conflict": _ROLLED_BACK,
-    "hook-pre-tag-fails": _ROLLED_BACK,
+    "hook-pre-tag-fails": f"{_ROLLED_BACK}; {_HOOK_FAILURE_NAMES_ITS_FILE}",
     "hook-in-repo-pre-tag-not-executable": _ROLLED_BACK,
     "hook-pre-tag-required-missing": _ROLLED_BACK,
-    "hook-in-repo-pre-squash-not-executable": _IN_REPO_HOOKS_OPT_IN,
+    "hook-in-repo-pre-squash-not-executable": (
+        _IN_REPO_HOOKS_OPT_IN + "; the pre-squash hook is now read from the RC branch, where the scenario "
+        "commits it, so the refusal names its path on that branch and the git command that makes it executable"
+    ),
+    "hooks-all-pass": _PRE_SQUASH_ON_THE_RC,
+    "hook-pre-squash-fails": f"{_PRE_SQUASH_ON_THE_RC}; {_HOOK_FAILURE_NAMES_ITS_FILE}",
+    "hook-pre-squash-required-missing": _PRE_SQUASH_RESOLVED_ON_THE_RC,
     "hook-in-repo-post-tag-not-executable": _IN_REPO_HOOKS_OPT_IN,
     "hook-in-repo-pre-tag-runs": _IN_REPO_HOOKS_OPT_IN,
     "dev-tree-from-environment": (
@@ -661,14 +699,49 @@ _APPROVAL_GATE_CHANGES = (
 )
 
 
+# Step 3 takes the remote's main in through pgai_agent_kanban.cm.remote_main
+# rather than allowing a fast-forward only; --help names the step so.
+_REMOTE_MAIN_HELP_CHANGES = (
+    (
+        "Every remote step (the RC branch check, the fetch, the fast-forward of main,\n",
+        "Every remote step (the RC branch check, the fetch, taking the remote's main in,\n",
+    ),
+)
+
+
+# A ship closes the release's own record before it resets release-state.md:
+# one stdout line, and release-state/<version>.json reading shipped. The rerun
+# scenario's recorded stdout is its second run's, while its first run shipped.
+_RECORD_FILE = f"kanban_root/projects/{_PROJECT}/release-state/{_VERSION}.json"
+_POST_SHIP_LINE = "[Post-ship] Reconciling release-state.md...\n"
+
+
+def _with_release_record(name: str, recorded: dict) -> dict:
+    shipped_now = _POST_SHIP_LINE in recorded["stdout"]
+    if not (shipped_now or _SCENARIOS[name].get("rerun")):
+        return recorded
+    if shipped_now:
+        recorded["stdout"] = recorded["stdout"].replace(
+            _POST_SHIP_LINE,
+            f"{_POST_SHIP_LINE}  Per-RC release-state JSON updated (shipped): <BASE>/{_RECORD_FILE}\n",
+        )
+    files = dict(recorded["after"]["files"])
+    record = json.loads(files[_RECORD_FILE]) if _RECORD_FILE in files else {"rc": _VERSION}
+    record.update(outcome="shipped", closed_at="<CLOSED_AT>")
+    files[_RECORD_FILE] = json.dumps(record, indent=2, sort_keys=True) + "\n"
+    recorded["after"] = {**recorded["after"], "files": files}
+    return recorded
+
+
 def expected(name: str) -> dict:
     """The recorded outcome *name* must produce: pre-port, or the listed change,
-    with the approval-gate lines applied to its stdout."""
+    with the approval-gate and Step 3 help lines applied to its stdout and the
+    release record a ship closes."""
     golden = _golden()
     recorded = dict(golden["changed"][name]["outcome"] if name in _CHANGED else golden["scenarios"][name])
-    for old, new in _APPROVAL_GATE_CHANGES:
+    for old, new in _APPROVAL_GATE_CHANGES + _REMOTE_MAIN_HELP_CHANGES:
         recorded["stdout"] = recorded["stdout"].replace(old, new)
-    return recorded
+    return _with_release_record(name, recorded)
 
 
 # ---------------------------------------------------------------------------
@@ -759,7 +832,7 @@ def test_dry_run_changes_nothing(tmp_path: pathlib.Path) -> None:
     assert outcome["after"]["files"] == untouched["files"]
 
 
-@pytest.mark.parametrize("name", sorted(n for n, reason in _CHANGED.items() if reason == _ROLLED_BACK))
+@pytest.mark.parametrize("name", sorted(n for n, reason in _CHANGED.items() if reason.startswith(_ROLLED_BACK)))
 def test_a_stop_before_the_tag_leaves_main_as_it_was(tmp_path: pathlib.Path, name: str) -> None:
     """A squash conflict, a fidelity divergence and each pre-tag hook stop roll main back."""
     built = tmp_path / "built"
@@ -990,7 +1063,8 @@ class TestShipPushGate:
         assert run.returncode == 0, _ship_out(run)
         calls = [line.split() for line in case.network_calls()]
         assert ["git", "-C", str(case.repo), "push", "origin", "main", f"refs/tags/{_VERSION}"] in calls, calls
-        assert ["git", "-C", str(case.repo), "push", "origin", "--delete", f"rc/{_VERSION}"] in calls, calls
+        # Step 8 reads the remote RC branch's tip before deleting it (the stub remote reports none).
+        assert ["git", "-C", str(case.repo), "ls-remote", "--heads", "origin", f"refs/heads/rc/{_VERSION}"] in calls
         assert _gate_skip_lines(_ship_out(run)) == []
         assert "Push policy" not in run.stdout
 

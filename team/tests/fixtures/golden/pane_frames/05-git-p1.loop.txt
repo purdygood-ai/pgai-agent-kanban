@@ -10,5 +10,4 @@
 [K
   [0;32m[1mv0.1.0                        [0m  [2m<DATE>[0m[K
 [K
-[2mupdated <DATETIME>[0m[K
-[J
+[2mupdated <DATETIME>[0m[K[J

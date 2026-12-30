@@ -26,7 +26,7 @@ Scan set (the boundary this lint checks, and why)
 ---------------------------------------------------
 The default scan set has two sources, unioned.
 
-The first is the 14 documents named in ``team/config/docs-manifest.txt`` —
+The first is the 15 documents named in ``team/config/docs-manifest.txt`` —
 "the docs an install actually receives" (see that file's own header) —
 minus three that are excluded by name (``_SCAN_SET_EXCLUSIONS`` below):
 ``blocking-site-census.md``, ``read-order-manifests.md``, and
@@ -50,23 +50,31 @@ grows with no second registration step (short of the three standing
 exclusions).
 
 The second source is ``team/config/doc-truth-extra-scan-docs.txt``, read via
-``--extra-scan-manifest`` (default that path). It names the documents a
-stranger reads first — ``README.md``, ``HOW_TO.md`` and ``ARCHITECTURE.md``
-at the repository root, plus ``docs/docker.md`` — and it is a genuinely
+``--extra-scan-manifest`` (default that path), together with the pages of the
+shipped skills. The file names four pages a reader takes commands from: the
+documents a stranger reads first — ``README.md``, ``HOW_TO.md`` and
+``ARCHITECTURE.md`` at the repository root, plus ``docs/docker.md``. The
+skills are not listed by name: every ``*.md`` file, at any depth, of each
+``skills/<provider>/<name>/`` folder that holds a ``SKILL.md`` is read
+(``_shipped_skill_pages``), because ``install.sh`` lays down every file of
+such a folder for an assistant that runs the commands in them. A tree with
+no ``skills/`` folder adds no page. The skills name optional hook files a
+project may add, which this tree does not hold; they are written with a
+``.../`` placeholder path so they are not reported. The list is a genuinely
 separate file rather than an addition to ``docs-manifest.txt``, on purpose:
 ``docs-manifest.txt``'s own header states its one job as "what
 install.sh and upgrade.sh copy into an installed root," and none of these
-four documents clear that bar. The three root documents live above ``docs/``
-entirely, so they were never candidates for that manifest's own closure rule
-to begin with; ``docs/docker.md`` IS inside ``docs/`` but is
+pages clear that bar. The root documents and the skills live outside
+``docs/`` entirely, so they were never candidates for that manifest's own
+closure rule to begin with; ``docs/docker.md`` IS inside ``docs/`` but is
 ``docs-manifest.txt``'s own recorded, deliberate exclusion (see that file's
 "Recorded exclusions" note) because every step it documents happens before
 an install exists. Folding this second list into ``docs-manifest.txt`` would
 either break its documented closure rule (root documents are not under
 ``docs/``) or contradict its own recorded exclusion (``docker.md``) — so
 this lint keeps its own, separate scan-set source instead of bending that
-file's stated purpose. Together the two sources scan 15 documents by
-default: the eleven manifest survivors plus these four.
+file's stated purpose. By default the lint scans the twelve manifest
+survivors, these four pages, and every page of the shipped skills.
 
 Override the first source with ``--docs-manifest``/``--docs-root``, the
 second with ``--extra-scan-manifest``, or bypass BOTH sources at once with
@@ -118,13 +126,16 @@ Anything else (shell builtins, generic tools like ``git``/``curl``/``cat``,
 words that are neither a script-shaped path nor a declared verb) is not a
 citation this lint tracks — per the brief, this lint resists being clever
 about argument semantics, so it only ever asks "does the named thing exist
-and answer --help," never "is this invocation well-formed." Two narrow
+and answer --help," never "is this invocation well-formed." Three narrow
 exclusions keep the classifier from tripping on shapes that were never
 citations to begin with: a candidate containing ``*`` (a glob pattern in
-running prose, e.g. ``test_*.py``) names no single file, and a bare
+running prose, e.g. ``test_*.py``) names no single file; a bare
 basename starting with ``test_`` (a pytest test-module reference, the
 universal way this codebase's docs point a reader at test coverage) is not
-an operator- or contributor-invocable command.
+an operator- or contributor-invocable command; and the bare package-marker
+name ``__init__.py`` (prose saying what makes a folder a Python package)
+is no command either. Only the bare name is exempt: a path ending in
+``__init__.py`` is still a script citation.
 
 Two checks, per unique resolved target
 -----------------------------------------
@@ -443,6 +454,7 @@ from pgai_agent_kanban.lib.markdown_fence import (  # noqa: E402
     find_fence_close,
     match_fence_opener,
 )
+from pgai_agent_kanban.lib.sandbox_env import LIVE_NAMES  # noqa: E402
 from pgai_agent_kanban.lib.temp_root import resolve_temp_root  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -490,6 +502,9 @@ _BARE_VAR_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\}$")
 
 _INTERPRETERS = frozenset({"bash", "sh", "python3", "python"})
 _SCRIPT_SUFFIXES = (".sh", ".py")
+# The Python package-marker file name: prose names it to say what makes a
+# folder a package, never as a command to run.
+_PACKAGE_MARKER = "__init__.py"
 
 
 def _is_placeholder_citation(candidate: str) -> bool:
@@ -694,6 +709,9 @@ def _classify_command(text: str) -> tuple[str | None, str | None]:
 
     if "*" in candidate:
         return None, None  # a glob pattern in prose names no single file
+
+    if candidate == _PACKAGE_MARKER:
+        return None, None  # the package-marker file name, not a command
 
     if candidate.endswith(_SCRIPT_SUFFIXES):
         basename = candidate.rsplit("/", 1)[-1]
@@ -902,7 +920,8 @@ def _make_help_sandbox_root() -> Path:
     team/roles/CODER.md ("Live-Install Safety"), no invocation this lint
     makes may be able to touch a live kanban root, so every --help
     subprocess runs with PGAI_AGENT_KANBAN_ROOT_PATH and KANBAN_ROOT
-    redirected at a throwaway, empty directory: a script that behaves
+    redirected at a throwaway, empty directory, and with every live name
+    (``pgai_agent_kanban.lib.sandbox_env.LIVE_NAMES``) removed: a script that behaves
     (checks --help first) is unaffected, and a script that does not is
     contained to an empty sandbox instead of the operator's real install.
 
@@ -1004,7 +1023,9 @@ def _check_help(resolved: Path, timeout: float, sandbox_root: Path) -> HelpResul
     else:
         argv = ["bash", str(resolved), "--help"]
 
-    env = dict(os.environ)
+    # Every live name is removed: a path of the install this lint runs from (a wake exports them) would point
+    # outside the sandbox root, and the shared prelude refuses such a script before its --help prints.
+    env = {name: value for name, value in os.environ.items() if name not in LIVE_NAMES}
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(sandbox_root)
     env["KANBAN_ROOT"] = str(sandbox_root)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(sandbox_root)
@@ -1197,7 +1218,7 @@ def _load_extra_scan_docs(repo_root: Path, extra_scan_manifest: Path, verbose: b
         if verbose:
             print(
                 f"lint_doc_command_truth: WARNING: extra scan-set manifest not found: "
-                f"{extra_scan_manifest}; the four repo-root/docker additions will not be scanned.",
+                f"{extra_scan_manifest}; the pages listed there will not be scanned.",
                 file=sys.stderr,
             )
         return []
@@ -1220,6 +1241,24 @@ def _load_extra_scan_docs(repo_root: Path, extra_scan_manifest: Path, verbose: b
     return out
 
 
+def _shipped_skill_pages(repo_root: Path) -> list[tuple[Path, str]]:
+    """Return (absolute_path, display_name) for every Markdown page of every
+    shipped skill: each ``skills/<provider>/<name>/`` folder holding a
+    ``SKILL.md`` contributes its ``*.md`` files at any depth, in sorted order.
+
+    ``install.sh`` deposits every file of such a folder, so the pages are
+    found by walking it rather than listed by name. A file that is not
+    Markdown is not read, and a tree with no ``skills/`` folder yields an
+    empty list.
+    """
+    out = []
+    for skill_md in sorted(repo_root.glob("skills/*/*/SKILL.md")):
+        for page in sorted(skill_md.parent.rglob("*.md")):
+            if page.is_file():
+                out.append((page, str(page.relative_to(repo_root))))
+    return out
+
+
 def _load_scan_set(
     repo_root: Path,
     docs_root: Path,
@@ -1232,7 +1271,8 @@ def _load_scan_set(
     scan. *explicit_docs*, when non-empty, overrides BOTH scan-set sources
     entirely — used by callers (including tests) that want a specific
     document set. *extra_scan_manifest*, when given and *explicit_docs* is
-    empty, is read via ``_load_extra_scan_docs`` and unioned onto the
+    empty, is read via ``_load_extra_scan_docs`` and unioned, with the
+    pages of every shipped skill (``_shipped_skill_pages``), onto the
     manifest-derived set (see the module docstring's "Scan set" section);
     omitted (None) means no second source is consulted at all — the caller
     (``main``) always passes one, but a direct test caller that wants only
@@ -1277,9 +1317,10 @@ def _load_scan_set(
 
     if extra_scan_manifest is not None:
         seen_paths = {p for p, _ in out}
-        for p, display in _load_extra_scan_docs(repo_root, extra_scan_manifest, verbose):
+        extra = _load_extra_scan_docs(repo_root, extra_scan_manifest, verbose) + _shipped_skill_pages(repo_root)
+        for p, display in extra:
             if p in seen_paths:
-                continue  # already present via the manifest-derived half
+                continue  # already present via an earlier entry
             seen_paths.add(p)
             out.append((p, display))
 

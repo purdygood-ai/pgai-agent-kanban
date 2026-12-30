@@ -430,7 +430,8 @@ overwatch_log_action() {
 # operator's (or CM's) stop is honoured, not worked through. The fleet-wide
 # HALT, or a project HALT this invocation did not create, defers the fix —
 # <fn> is not run, nothing is changed, and one "fix deferred: HALT present"
-# row is narrated on stderr and in the action log. Detection, reports and
+# row is narrated on stderr and, once while the same HALT stands, in the
+# action log. Detection, reports and
 # bug filing are the callers' and are untouched by a deferral.
 #
 # OVERWATCH remains independent: this wrapper is called only around the
@@ -683,15 +684,34 @@ overwatch_halt_first_fix() {
     # and size are the ones recorded at creation), and always releases the
     # repo lock fd. A HALT that replaced the repair HALT during the repair --
     # an operator's empty HALT, another invocation's -- stays, and so does
-    # one the operator touched or edited: it is now the operator's.
+    # one the operator touched or edited: it is now the operator's, and the
+    # operator mark is appended to it so no later sweep removes it.
+    #
+    # The cleanup reads what it cleans from script-wide copies, never this
+    # function's locals: a signal trap that exits the shell (lock_provenance.sh's
+    # SIGTERM trap) runs the EXIT trap after this function's locals are gone.
+    # The copies are cleared once the cleanup has run, so it runs once.
+    _OVERWATCH_HFF_HALT_PRE_EXISTING="$halt_pre_existing"
+    _OVERWATCH_HFF_HALT_FLAG="$halt_flag"
+    _OVERWATCH_HFF_HALT_STAMP="$halt_stamp"
+    _OVERWATCH_HFF_LOCK_FILE="$project_lock_file"
+    _OVERWATCH_HFF_LOCK_FD="$project_lock_fd"
     _overwatch_hff_cleanup() {
+        [[ -n "${_OVERWATCH_HFF_LOCK_FILE:-}" ]] || return 0
+        local halt_pre_existing="$_OVERWATCH_HFF_HALT_PRE_EXISTING" halt_flag="$_OVERWATCH_HFF_HALT_FLAG"
+        local halt_stamp="$_OVERWATCH_HFF_HALT_STAMP" project_lock_file="$_OVERWATCH_HFF_LOCK_FILE"
+        local project_lock_fd="$_OVERWATCH_HFF_LOCK_FD"
+        _OVERWATCH_HFF_HALT_PRE_EXISTING="" _OVERWATCH_HFF_HALT_FLAG="" _OVERWATCH_HFF_HALT_STAMP=""
+        _OVERWATCH_HFF_LOCK_FILE="" _OVERWATCH_HFF_LOCK_FD=""
         if [[ "$halt_pre_existing" == "false" && -f "${halt_flag}" ]]; then
             if overwatch_halt_has_operator_mark "${halt_flag}"; then
                 echo "overwatch_protocol: overwatch_halt_first_fix: HALT at ${halt_flag} kept: the operator halted the project during the repair" >&2
             elif ! overwatch_halt_is_own_repair_halt "${halt_flag}" "$$"; then
                 echo "overwatch_protocol: overwatch_halt_first_fix: HALT at ${halt_flag} kept: it no longer carries this repair's marker (pid=$$), so another writer replaced it during the repair" >&2
             elif [[ -n "$halt_stamp" && "$(overwatch_repair_halt_stamp "${halt_flag}")" != "$halt_stamp" ]]; then
-                echo "overwatch_protocol: overwatch_halt_first_fix: HALT at ${halt_flag} kept: its modification time or content changed during the repair, so it is now the operator's" >&2
+                local _ohff_marked=""
+                overwatch_halt_mark_operator "${halt_flag}" && _ohff_marked="; the operator mark was appended"
+                echo "overwatch_protocol: overwatch_halt_first_fix: HALT at ${halt_flag} kept: its modification time or content changed during the repair, so it is now the operator's${_ohff_marked}" >&2
             else
                 rm -f "${halt_flag}" 2>/dev/null || true
                 echo "overwatch_protocol: overwatch_halt_first_fix: HALT removed at ${halt_flag}" >&2
@@ -740,7 +760,9 @@ overwatch_halt_first_fix() {
 # An operator who halts the project while the repair runs appends the
 # operator mark ("# halt-operator: ...", halt_provenance's "The operator
 # mark"); from then on the HALT is the operator's, and neither the repair's
-# own cleanup nor a later sweep removes it.
+# own cleanup nor a later sweep removes it. An operator who only touches or
+# edits the HALT gets the same mark from the repair's cleanup
+# (overwatch_halt_mark_operator), which keeps that HALT.
 # ---------------------------------------------------------------------------
 OVERWATCH_REPAIR_HALT_MARKER="# overwatch-repair-halt:"
 
@@ -752,20 +774,38 @@ overwatch_halt_has_operator_mark() {
     grep -qiE '^[[:space:]]*#[[:space:]]*halt-operator[[:space:]]*:' "$1" 2>/dev/null
 }
 
+# overwatch_halt_mark_operator <halt_file>
+# Append the operator mark to the existing <halt_file> through
+# halt_provenance's mark-operator command, the one writer of that line, so
+# the HALT reads as the operator's from then on. Never creates a HALT.
+# Return 0 when the mark was appended, 1 otherwise (no file, the module
+# runner cannot load, or the write failed -- the reason is on stderr).
+overwatch_halt_mark_operator() {
+    overwatch_load_module_runner || return 1
+    if pp_run_ops pgai_agent_kanban.overwatch.halt_provenance mark-operator "$1"; then
+        return 0
+    fi
+    return 1
+}
+
 # overwatch_halt_is_own_repair_halt <halt_file> <pid>
 # Return 0 when <halt_file> is the repair HALT the process <pid> created: its
 # first well-formed creator marker line names pid=<pid> and the file carries
 # no operator mark. Return 1 otherwise -- no file, no marker, another
 # process's marker, or a HALT the operator marked as theirs. The same rule
 # as halt_first._remove_own_repair_halt, the Python repair's cleanup.
+# Every return names its status: a bare 'return' inside a trap handler
+# gives the status from before the trap, not the comparison's.
 overwatch_halt_is_own_repair_halt() {
     local halt_file="$1" pid="$2" line
     [[ -f "$halt_file" && -n "$pid" ]] || return 1
     overwatch_halt_has_operator_mark "$halt_file" && return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" =~ ^\#\ overwatch-repair-halt:\ pid=([0-9]+)\ start=[0-9]+\ fn=[^[:space:]]+\ at=[0-9TZ:-]+$ ]]; then
-            [[ "${BASH_REMATCH[1]}" == "$pid" ]]
-            return
+            if [[ "${BASH_REMATCH[1]}" == "$pid" ]]; then
+                return 0
+            fi
+            return 1
         fi
     done < "$halt_file"
     return 1
@@ -875,8 +915,9 @@ overwatch_clear_dead_repair_halt() {
 # The one "fix deferred: HALT present" narration overwatch_halt_first_fix
 # makes when a HALT defers a fix (sentinel 5): the dual-channel error
 # contract on stderr (shared emitter, error_contract.sh) and an action-log
-# row naming the HALT file and the fix left unrun. Both writes are
-# best-effort — a missing state directory or emitter never turns a deferral
+# row naming the HALT file and the fix left unrun -- once: a row with the
+# same fix and text written no earlier than the HALT file means the fix is
+# already logged as waiting on this HALT. Both writes are best-effort — a missing state directory or emitter never turns a deferral
 # into an error. Always returns 0.
 # ---------------------------------------------------------------------------
 _overwatch_hff_narrate_deferral() {
@@ -899,12 +940,23 @@ _overwatch_hff_narrate_deferral() {
     else
         echo "overwatch_protocol: overwatch_halt_first_fix: fix deferred: HALT present at ${halt_path}; ${fn} not run, nothing changed (sentinel 5)" >&2
     fi
+    local _ohff_reason="fix deferred: HALT present at ${halt_path}; ${fn} not run, nothing changed"
+    local _ohff_log="${KANBAN_ROOT}/projects/${OVERWATCH_PROJECT}/overwatch/actions.log" _ohff_flat _ohff_since
+    overwatch_flatten_field _ohff_flat "$_ohff_reason"
+    _ohff_since="$(date -u -r "$halt_path" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || _ohff_since=""
+    if [[ -n "$_ohff_since" && -f "$_ohff_log" ]] \
+        && OHFF_SINCE="$_ohff_since" OHFF_FN="$fn" OHFF_REASON="$_ohff_flat" awk -F'\t' '
+            $1 >= ENVIRON["OHFF_SINCE"] && $2 == "overwatch-halt-first-fix" && $3 == ENVIRON["OHFF_FN"] &&
+                $4 == "fix-deferred" && $6 == ENVIRON["OHFF_REASON"] { found = 1 }
+            END { exit !found }' "$_ohff_log"; then
+        return 0
+    fi
     overwatch_log_action \
         "overwatch-halt-first-fix" \
         "${fn}" \
         "fix-deferred" \
         "none" \
-        "fix deferred: HALT present at ${halt_path}; ${fn} not run, nothing changed" \
+        "$_ohff_reason" \
         2>/dev/null || true
     return 0
 }
@@ -1241,6 +1293,8 @@ dispatch_record_append() {
 
     local ledger
     ledger="$(_dispatch_record_path "${task_dir}")"
+    # For a task deleted during its session this makes a new folder; the wake appends
+    # its records to the archived ledger (wd_finalize_deleted_task, wake_driver_finalize.sh).
     mkdir -p "$(dirname "${ledger}")" 2>/dev/null || {
         echo "dispatch_record_append: cannot create $(dirname "${ledger}")" >&2
         return 1

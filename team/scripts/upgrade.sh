@@ -31,9 +31,29 @@
 # undeposited — no TTY and no --force, or the operator answers N or q at a
 # prompt — phase 2 stops before the scheduler hooks, the VERSION stamp and
 # the migrations, lists the skipped items, and exits non-zero with the
-# --force re-run command. VERSION keeps the old version, so the re-run
-# selects every migration from it. A managed directory whose every shipped
-# file is already identical in place counts as current, not as differing.
+# --force re-run command, saying what that re-run overwrites and moves aside.
+# VERSION keeps the old version, so the re-run selects every migration from
+# it. A managed directory whose every shipped file is already identical in
+# place counts as current, not as differing.
+#
+# OVERWRITTEN FILES ARE NAMED: every installed file a deposit replaced while
+# it differed from the shipped copy (with --force, or after a y/a answer) is
+# listed, one kanban-root-relative path per line, in
+# logs/upgrade-<UTC timestamp>-overwritten.txt, and the summary prints an
+# "Overwritten:" line with the count, the list and the pre-upgrade tarball
+# holding the old copies ("Overwritten: none", and no list, when no installed
+# file differed).
+#
+# RUNNING WAKES ARE NAMED: just before the deposit, phase 2 reads the wake
+# locks of the install (pgai_lock_held_wake_locks, from the source tree's own
+# lib/lock_provenance.sh). For each project whose locks/repo-wake-<project>.lock
+# is held by a live wake chain (op=wake-chain:<project>) it prints one
+# warning on stderr naming the project, the task and the pid, and the
+# halt-global.sh command for a quiet install, then goes on: it never stops,
+# waits or asks because of a running wake, and takes or changes no lock. A
+# lock held by another operation, a wake-batch-* lock alone and a lock whose
+# holder has ended are not named; a lock file that cannot be read names its
+# project alone.
 #
 # If the dev-tree script fails the bash -n probe or lacks --phase2 support,
 # phase 1 fails loud with the manual-bootstrap instruction (cp + retry) and
@@ -76,12 +96,16 @@
 #   upgrade.sh is an older release without it.
 #
 # OPTIONS:
-#   --force                Overwrite changed managed files without prompting.
+#   --force                Overwrite changed managed files without prompting,
+#                          a shipped file you edited included (the pre-upgrade
+#                          tarball keeps the old copy; the summary's
+#                          "Overwritten:" line names the list of them).
 #                          Without it, a run that leaves any changed item
 #                          undeposited stops before the VERSION stamp and
-#                          migrations and exits non-zero (see PARTIAL DEPOSIT).
-#                          With it, orphaned files are also moved aside
-#                          (see ORPHAN SWEEP).
+#                          migrations and exits non-zero (see PARTIAL DEPOSIT);
+#                          with no terminal, only --force deposits a changed
+#                          item. With it, orphaned files are also moved aside
+#                          to retired/<UTC timestamp>/ (see ORPHAN SWEEP).
 #   --no-backup           Skip the pre-upgrade backup (advanced; not recommended).
 #   --wake-tier small|medium|large|none
 #                          Rewrite the crontab's kanban-managed lines for this
@@ -139,6 +163,8 @@
 # PROTECTED SET (declared once here; never overwritten on upgrade):
 #   Config files:   kanban.cfg, projects.cfg, secrets, shell-env, claude-env,
 #                   pseudocron.env and each project's project.cfg
+#   Install id:     .install-id, which names this install in the owner marker
+#                   of each project temp folder it made (scripts/lib/temp.sh)
 #   Projects dir:   projects/ (all per-project state: tasks, bugs, requirements,
 #                   release-state, queues, release-notes). The one exception is
 #                   each registered project's seeded intake templates -- see
@@ -226,7 +252,15 @@
 #   place. With --force each one is moved, never deleted, to
 #   retired/<UTC-ts>/<relative-path>, the same graveyard the retirement step
 #   uses in the same run; restore by moving it back. The summary prints an
-#   "Orphans:" line with the count. Never scanned or moved: anything outside
+#   "Orphans:" line with the count. An orphan a scheduler entry of this root
+#   still runs -- a non-comment line of <root>/pseudocron.cfg naming its
+#   root-relative or absolute path, or a crontab job line naming its absolute
+#   path -- is reported with each such entry (file and line number): with
+#   --force a "Scheduled orphan:" warning per entry follows its move, and the
+#   "Orphans:" line counts it as still named by a scheduler entry; without
+#   --force its "Orphan (left in place):" line names the entries. Scheduler
+#   files are only read. Keep scripts of your own outside the deposited
+#   directories. Never scanned or moved: anything outside
 #   those directories, the protected set (including projects/), Python
 #   bytecode caches, files install.sh generates into them
 #   (scripts/cron-suggested.txt), an operator's own plugin directories
@@ -240,6 +274,20 @@
 #   The backup INCLUDES the secrets file (cleartext credentials) — keep backups
 #   out of public artifacts; gitignore *-backup-*.tar.gz.
 #   The tarball is chmod 600 on creation.
+#   A run that ends before the deposit starts -- a refused version, a failed
+#   probe, a failed tar -- has changed nothing, so it removes the tarball it
+#   made, prints one line saying so and gives no restore advice. From the
+#   start of the deposit on, a failed run keeps it and prints its path and
+#   the restore command.
+#   PRUNING: once phase 2 has stamped VERSION, it keeps only the newest
+#   [install] upgrade_backups_keep (kanban.cfg; default 3) files in $HOME named
+#   exactly pgai-kanban-backup-YYYYMMDD-HHMMSS.tar.gz whose first archive entry
+#   is this root's directory, and deletes the older ones, printing one line
+#   with the counts. Another root's tarballs and files renamed by hand are
+#   never touched; a run that fails before the stamp prunes none. A value
+#   that is not a whole number of 1 or more is refused dual-channel
+#   (upgrade.invalid_upgrade_backups_keep), nothing is deleted, and the
+#   upgrade still exits 0. --no-backup makes no tarball and still prunes.
 
 set -euo pipefail
 ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
@@ -430,14 +478,44 @@ _upg_resolve_remote_name() {
 }
 
 # ---------------------------------------------------------------------------
+# _upg_version_number <version>
+#
+# Echoes <version> with a branch prefix taken off, so "ai_v2.4.0" reads as
+# "v2.4.0" for a version comparison; any other text is echoed as given.
+# ---------------------------------------------------------------------------
+_upg_version_number() {
+  local version="${1:-}"
+  if [[ "$version" =~ ^.*_(v[0-9].*)$ ]]; then
+    version="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$version"
+}
+
+# ---------------------------------------------------------------------------
+# _upg_installed_version
+#
+# Echoes the live install's VERSION file, whitespace removed and a branch
+# prefix taken off (_upg_version_number), for a version comparison; "" when
+# the file is absent or empty.
+# ---------------------------------------------------------------------------
+_upg_installed_version() {
+  local version=""
+  if [[ -f "$KANBAN_ROOT/VERSION" ]]; then
+    version="$(tr -d '[:space:]' < "$KANBAN_ROOT/VERSION" 2>/dev/null || true)"
+  fi
+  _upg_version_number "$version"
+}
+
+# ---------------------------------------------------------------------------
 # _upg_tree_version <tree> [<branch_prefix>]
 #
 # Echoes the release version <tree> would deposit, with the same precedence
 # stamp_version_files applies when it writes VERSION: the tree's committed
 # VERSION file when present, otherwise the nearest release tag `git describe`
-# reaches (matched with git_describe_tag_pattern, tag prefix stripped, so
-# "ai_v2.4.0" reads as "v2.4.0"). Echoes "" when neither exists -- a tree
-# with no VERSION file that is not a git checkout, or has no release tag.
+# reaches (matched with git_describe_tag_pattern). Either way a branch
+# prefix is taken off, so "ai_v2.4.0" reads as "v2.4.0". Echoes "" when
+# neither exists -- a tree with no VERSION file that is not a git checkout,
+# or has no release tag.
 # ---------------------------------------------------------------------------
 _upg_tree_version() {
   local tree="${1:-}"
@@ -462,13 +540,10 @@ _upg_tree_version() {
       tag="$(git -C "$tree" describe --tags --abbrev=0 --match "$pattern" 2>/dev/null || true)"
       [[ -n "$tag" ]] && break
     done
-    if [[ "$tag" =~ ^.*_(v[0-9].*)$ ]]; then
-      tag="${BASH_REMATCH[1]}"
-    fi
     version="$tag"
   fi
 
-  printf '%s' "$version"
+  _upg_version_number "$version"
 }
 
 # ---------------------------------------------------------------------------
@@ -508,9 +583,7 @@ _upg_noarg_forward_only_check() {
   local prefix dev_version installed_version=""
   prefix="$(_upg_resolve_branch_prefix)"
   dev_version="$(_upg_tree_version "$DEV_TREE" "$prefix")"
-  if [[ -f "$KANBAN_ROOT/VERSION" ]]; then
-    installed_version="$(tr -d '[:space:]' < "$KANBAN_ROOT/VERSION" 2>/dev/null || true)"
-  fi
+  installed_version="$(_upg_installed_version)"
 
   local version_shape='^v?[0-9]+\.[0-9]+'
   if [[ -z "$installed_version" ]]; then
@@ -601,6 +674,7 @@ PROTECTED_FILES=(
   "shell-env"
   "claude-env"
   "pseudocron.env"
+  ".install-id"
 )
 
 PROTECTED_DIRS=(
@@ -644,6 +718,7 @@ ADD_CODEX_AGENTS=false
 ADD_CLAUDE_SKILLS=false
 ADD_CODEX_SKILLS=false
 BACKUP_PATH=""
+_UPG_DEPOSIT_STARTED=false  # true from the first step that can write to the root; read by _cleanup
 STAMP_VERSION=""      # non-empty = write verbatim, skip git resolution
 REQUESTED_VERSION=""  # non-empty = optional positional VERSION argument (e.g. "v2.2.0"):
                        # upgrade TO that tag's tree, forward-only enforced. See
@@ -651,7 +726,10 @@ REQUESTED_VERSION=""  # non-empty = optional positional VERSION argument (e.g. "
 
 # ---------------------------------------------------------------------------
 # Cleanup handler — runs on EXIT (success or failure).
-# Reports backup path on failure so the operator knows recovery is available.
+# On a failure from the deposit on, reports the backup path and the restore
+# command. On a failure before it (_UPG_DEPOSIT_STARTED still false) nothing in
+# the root was changed: the tarball this run made is removed, one line says so,
+# and no restore advice is given. Tarballs of earlier runs are never touched.
 # ---------------------------------------------------------------------------
 _cleanup() {
   local exit_code=$?
@@ -665,8 +743,14 @@ _cleanup() {
   if [[ $exit_code -ne 0 ]]; then
     err "Upgrade failed (exit code $exit_code)."
     if [[ -n "$BACKUP_PATH" && -f "$BACKUP_PATH" ]]; then
-      err "Your pre-upgrade backup is at: $BACKUP_PATH"
-      err "Restore with: tar -xzf \"$BACKUP_PATH\" -C \"\$(dirname \"$KANBAN_ROOT\")\""
+      if [[ "$_UPG_DEPOSIT_STARTED" == "true" ]]; then
+        err "Your pre-upgrade backup is at: $BACKUP_PATH"
+        err "Restore with: tar -xzf \"$BACKUP_PATH\" -C \"\$(dirname \"$KANBAN_ROOT\")\""
+      elif rm -f -- "$BACKUP_PATH" 2>/dev/null && [[ ! -e "$BACKUP_PATH" ]]; then
+        err "Removed the pre-upgrade backup $BACKUP_PATH: nothing in $KANBAN_ROOT was changed."
+      else
+        err "Nothing in $KANBAN_ROOT was changed; the pre-upgrade backup $BACKUP_PATH could not be removed and is not needed."
+      fi
     fi
   fi
   exit $exit_code
@@ -1118,19 +1202,18 @@ if [[ "$_PHASE2_MODE" == "true" ]]; then
     # applies at deposit time). Fall back to the normalized requested string
     # only if that tag's tree predates the committed-VERSION convention.
     if [[ -f "$_UPG_CLEAN_SRC_WORKTREE/VERSION" ]]; then
-      _UPG_TARGET_VERSION="$(tr -d '[:space:]' < "$_UPG_CLEAN_SRC_WORKTREE/VERSION")"
+      _UPG_TARGET_VERSION="$(_upg_version_number "$(tr -d '[:space:]' < "$_UPG_CLEAN_SRC_WORKTREE/VERSION")")"
     fi
     if [[ -z "$_UPG_TARGET_VERSION" ]]; then
       _UPG_TARGET_VERSION="$(version_resolve_normalize "$REQUESTED_VERSION" "$_UPG_BRANCH_PREFIX")"
     fi
 
     # Installed version identity: the LIVE install's own committed VERSION
-    # file. Missing/empty (very old installs predating VERSION tracking)
-    # degrades to v0.0.0 so the comparison below still has a baseline — any
-    # real target will compare newer than v0.0.0.
-    if [[ -f "$KANBAN_ROOT/VERSION" ]]; then
-      _UPG_INSTALLED_VERSION="$(tr -d '[:space:]' < "$KANBAN_ROOT/VERSION")"
-    fi
+    # file, a branch prefix taken off (_upg_installed_version). Missing/empty
+    # (very old installs predating VERSION tracking) degrades to v0.0.0 so
+    # the comparison below still has a baseline — any real target will
+    # compare newer than v0.0.0.
+    _UPG_INSTALLED_VERSION="$(_upg_installed_version)"
     if [[ -z "$_UPG_INSTALLED_VERSION" ]]; then
       warn "No installed VERSION file found at $KANBAN_ROOT/VERSION; treating installed version as v0.0.0 for the forward-only comparison."
       _UPG_INSTALLED_VERSION="v0.0.0"
@@ -1392,7 +1475,7 @@ if ! bash -n "$_DEV_UPGRADE_SH" 2>/dev/null; then
   _bash_n_err="$(bash -n "$_DEV_UPGRADE_SH" 2>&1 || true)"
   err "Dev-tree upgrade.sh failed bash -n syntax check:"
   err "$_bash_n_err"
-  err "Nothing has been deposited.  Your pre-upgrade backup is still intact."
+  err "Nothing has been deposited."
   err "Manual bootstrap: cp ${_DEV_UPGRADE_SH} scripts/ then retry"
   unset _bash_n_err _DEV_UPGRADE_SH
   exit 1
@@ -1402,7 +1485,7 @@ info "bash -n: OK"
 info "Probing dev-tree upgrade.sh: --phase2 support check..."
 if ! grep -q -- '--phase2' "$_DEV_UPGRADE_SH"; then
   err "Dev-tree upgrade.sh does not appear to support --phase2 (it may be an older script or a downgrade)."
-  err "Nothing has been deposited.  Your pre-upgrade backup is still intact."
+  err "Nothing has been deposited."
   err "Manual bootstrap: cp ${_DEV_UPGRADE_SH} scripts/ then retry"
   unset _DEV_UPGRADE_SH
   exit 1
@@ -1602,9 +1685,13 @@ unset _SUBAGENT_DEPLOY_LIB
 #   Every differing item left undeposited (no TTY, N, q) is recorded in
 #   _DEPOSIT_SKIPPED; a non-empty list stops the run before the scheduler
 #   hooks, the VERSION stamp and the migrations (see "PARTIAL DEPOSIT").
+#   Before it writes, every installed file it is about to replace that
+#   differs from the shipped one is recorded in _UPG_OVERWRITTEN (see
+#   _upg_note_overwritten).
 # ---------------------------------------------------------------------------
 _DEPOSIT_BULK_CHOICE=""
 _DEPOSIT_SKIPPED=()
+_UPG_OVERWRITTEN=()
 
 # Python bytecode and test caches: they differ between any two trees that ran
 # Python, so neither the directory-current check below nor the orphan sweep
@@ -1626,6 +1713,33 @@ for _upg_cache_name in "${_UPG_CACHE_NAMES[@]}"; do
   _UPG_CACHE_EXCLUDES+=(--exclude "$_upg_cache_name")
 done
 unset _upg_cache_name
+
+# _upg_note_overwritten <src-path> <kanban-root-relative-path>
+#
+# Appends to _UPG_OVERWRITTEN each kanban-root-relative path the deposit of
+# <src-path> onto <path> is about to replace while it differs from the
+# shipped copy: the file itself, or each regular file under a directory item
+# whose installed copy exists and differs (the caches in _UPG_CACHE_NAMES
+# skipped). Files only one side holds are not overwrites. Reads only.
+_upg_note_overwritten() {
+  local src="$1" rel="$2" dst="${KANBAN_ROOT}/$2" f sub name
+  if [[ -d "$src" ]]; then
+    [[ -d "$dst" ]] || return 0
+    local -a prune=()
+    for name in "${_UPG_CACHE_NAMES[@]}"; do
+      [[ ${#prune[@]} -gt 0 ]] && prune+=(-o)
+      prune+=(-name "$name")
+    done
+    while IFS= read -r -d '' f; do
+      sub="${f#"${src%/}/"}"
+      [[ -f "$dst/$sub" ]] || continue
+      cmp -s "$f" "$dst/$sub" || _UPG_OVERWRITTEN+=("$rel/$sub")
+    done < <(find "${src%/}/" \( "${prune[@]}" \) -prune -o -type f -print0 2>/dev/null | LC_ALL=C sort -z)
+  elif [[ -f "$dst" ]]; then
+    cmp -s "$src" "$dst" || _UPG_OVERWRITTEN+=("$rel")
+  fi
+  return 0
+}
 
 deposit_item() {
   local src="$1"
@@ -1690,7 +1804,8 @@ deposit_item() {
     fi
   fi
 
-  # Write the file or directory tree.
+  # Write the file or directory tree, noting what it replaces.
+  _upg_note_overwritten "$src" "$rel_path"
   if [[ -d "$src" ]]; then
     mkdir -p "$dst"
     cp -r "$src/." "$dst/"
@@ -1702,8 +1817,58 @@ deposit_item() {
 }
 
 # ---------------------------------------------------------------------------
-# Source tree: same items as install.sh deposits.
+# Running wakes: named, never waited for (see RUNNING WAKES ARE NAMED above).
+#
+# _upg_warn_running_wakes reads the held wake locks through the source tree's
+# own lock library, in a subshell so its traps and settings stay there, and
+# prints one warning on stderr when a wake chain holds a project's lock. Any
+# failure to read is silent: the check never stops the upgrade.
 # ---------------------------------------------------------------------------
+_upg_warn_running_wakes() {
+  local lib listing state name pid op task project
+  local -a running=()
+  lib="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/lock_provenance.sh"
+  [[ -f "$lib" ]] || return 0
+  listing="$( (source "$lib" && pgai_lock_held_wake_locks "$KANBAN_ROOT") 2>/dev/null )" || true
+  while IFS=$'\t' read -r state name pid op task _; do
+    [[ "$name" == repo-wake-*.lock ]] || continue
+    project="${name#repo-wake-}"
+    project="${project%.lock}"
+    case "$state" in
+      held)
+        [[ "$op" == wake-chain:* ]] || continue
+        if [[ "$task" == "-" || "$task" == "none" ]]; then
+          running+=("project ${project} (pid ${pid})")
+        else
+          running+=("project ${project}, task ${task} (pid ${pid})")
+        fi
+        ;;
+      unreadable) running+=("project ${project} (its lock record cannot be read)") ;;
+    esac
+  done <<< "$listing"
+  [[ ${#running[@]} -gt 0 ]] || return 0
+  local joined count="${#running[@]}"
+  joined="$(printf '%s; ' "${running[@]}")"
+  joined="${joined%; }"
+  if [[ "$count" -eq 1 ]]; then
+    warn "WARNING: 1 wake is running while its files are replaced: ${joined}." >&2
+    warn "WARNING: Check that task when it ends. To upgrade a quiet install, run $(printf '%q' "$KANBAN_ROOT/scripts/halt-global.sh") first and wait for the running tasks." >&2
+  else
+    warn "WARNING: ${count} wakes are running while their files are replaced: ${joined}." >&2
+    warn "WARNING: Check those tasks when they end. To upgrade a quiet install, run $(printf '%q' "$KANBAN_ROOT/scripts/halt-global.sh") first and wait for the running tasks." >&2
+  fi
+  return 0
+}
+_upg_warn_running_wakes
+
+# ---------------------------------------------------------------------------
+# Source tree: same items as install.sh deposits.
+#
+# The deposit is the first step that writes to the root: from here on a
+# failed run keeps its pre-upgrade backup and _cleanup prints the restore
+# command.
+# ---------------------------------------------------------------------------
+_UPG_DEPOSIT_STARTED=true
 info ""
 info "Depositing upgraded kanban tree..."
 
@@ -2138,6 +2303,26 @@ fi
 unset _provider _deploy_rc _subagent_providers _ANY_PROVIDER_FLAG_SET
 
 # ---------------------------------------------------------------------------
+# Overwritten list: every installed file the deposit replaced while it
+# differed from the shipped copy, one kanban-root-relative path per line, in
+# logs/upgrade-<UTC timestamp>-overwritten.txt. Written before PARTIAL
+# DEPOSIT, so a run that stops there still names what it already replaced;
+# nothing is written when no installed file differed. The summary's
+# "Overwritten:" line names the file.
+# ---------------------------------------------------------------------------
+_UPG_OVERWRITTEN_LIST=""
+if [[ ${#_UPG_OVERWRITTEN[@]} -gt 0 ]]; then
+  _upg_overwritten_path="${KANBAN_ROOT}/logs/upgrade-$(date -u +%Y%m%dT%H%M%SZ)-overwritten.txt"
+  if mkdir -p "${KANBAN_ROOT}/logs" && printf '%s\n' "${_UPG_OVERWRITTEN[@]}" > "$_upg_overwritten_path"; then
+    _UPG_OVERWRITTEN_LIST="$_upg_overwritten_path"
+    info "Overwritten: ${#_UPG_OVERWRITTEN[@]} installed file(s) that differed from the shipped copy; listed in ${_UPG_OVERWRITTEN_LIST}"
+  else
+    warn "Could not write the list of ${#_UPG_OVERWRITTEN[@]} overwritten file(s) to ${_upg_overwritten_path}; the first is ${_UPG_OVERWRITTEN[0]}"
+  fi
+  unset _upg_overwritten_path
+fi
+
+# ---------------------------------------------------------------------------
 # PARTIAL DEPOSIT: stop before the hooks, the VERSION stamp and migrations.
 #
 # deposit_item records every differing item it left undeposited (no TTY and
@@ -2171,7 +2356,7 @@ if [[ ${#_DEPOSIT_SKIPPED[@]} -gt 0 ]]; then
   # -- a state-corrupting partial upgrade.
   pgai_emit_error_contract \
     "upgrade.partial-deposit" \
-    "The upgrade left ${#_DEPOSIT_SKIPPED[@]} changed item(s) undeposited (no TTY and no --force, or an N/q answer): ${_upg_skip_list}. It stopped before the crontab/pseudocron hooks, the VERSION stamp and the migrations: VERSION is still ${_upg_old_version:-unset} and no migration ran. Re-run with --force to deposit everything and finish." \
+    "The upgrade left ${#_DEPOSIT_SKIPPED[@]} changed item(s) undeposited (no TTY and no --force, or an N/q answer): ${_upg_skip_list}. It stopped before the crontab/pseudocron hooks, the VERSION stamp and the migrations: VERSION is still ${_upg_old_version:-unset} and no migration ran. Re-run with --force to deposit everything and finish. That --force re-run overwrites every changed shipped file, local edits included (the pre-upgrade backup tarball keeps the old copies), and moves files the release does not ship out of the deposited directories to retired/<UTC timestamp>/." \
     "${_upg_rerun}"
   # CENSUS-ANCHOR: upgrade-partial-deposit-01
   exit 1
@@ -2757,6 +2942,45 @@ fi
 unset _UPG_BRANCH_PREFIX
 
 # ---------------------------------------------------------------------------
+# Pre-upgrade backup pruning (see BACKUP in the header).
+#
+# Runs only once VERSION is stamped, so an upgrade that fails earlier keeps
+# its own tarball and every older one for the restore. Phase 2 runs from the
+# new release's tree, so a tarball an older phase 1 made is pruned too.
+# Candidates are files in $HOME named exactly
+# pgai-kanban-backup-YYYYMMDD-HHMMSS.tar.gz (the name phase 1 writes) whose
+# first archive entry lies under this root's directory name, so another
+# kanban root in the same home keeps its own. They are ordered by the
+# timestamp in the name and all but the newest [install] upgrade_backups_keep
+# are deleted; a kept tarball is never copied or rewritten, so it stays mode
+# 600. An invalid count is refused dual-channel by
+# _safe_overwrite_backups_keep, nothing is deleted, and the upgrade goes on:
+# the refusal gates only this deletion.
+# ---------------------------------------------------------------------------
+# shellcheck source=lib/safe_overwrite.sh
+declare -F _safe_overwrite_backups_keep >/dev/null 2>&1 \
+  || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/safe_overwrite.sh"
+
+# _upg_prune_upgrade_backups
+_upg_prune_upgrade_backups() {
+  local keep base tarball first line
+  local -a own=()
+  keep="$(_safe_overwrite_backups_keep "$KANBAN_ROOT" upgrade_backups_keep 3 \
+    "upgrade.invalid_upgrade_backups_keep" "upgrade.sh" \
+    "No pre-upgrade backup tarball was removed; the upgrade carries on.")" || return 0
+  base="$(basename "$KANBAN_ROOT")"
+  while IFS= read -r tarball; do
+    first="$(tar -tzf "$tarball" 2>/dev/null | head -n 1)" || true
+    [[ "$first" == "${base}/"* ]] && own+=("$tarball")
+  done < <(_safe_overwrite_list_backups "$HOME" 'pgai-kanban-backup-*.tar.gz' \
+             '^pgai-kanban-backup-[0-9]{8}-[0-9]{6}\.tar\.gz$')
+  line="$(_safe_overwrite_prune_backups "$keep" pre-upgrade upgrade_backups_keep "${own[@]+"${own[@]}"}")"
+  [[ -n "$line" ]] && ok "$line"
+  return 0
+}
+_upg_prune_upgrade_backups
+
+# ---------------------------------------------------------------------------
 # Retired-file migration: move manifest-listed fossils to the graveyard.
 #
 # The retirement manifest ($KANBAN_ROOT/templates/retired-files.txt) lists
@@ -2869,6 +3093,50 @@ _UPG_OPERATOR_PLUGIN_ROOTS=(
 _ORPHAN_COUNT=0
 _ORPHAN_MOVED=0
 _ORPHAN_KEPT=()
+_ORPHAN_SCHEDULED=0
+
+# Scheduler entries naming an orphan: read once, on the first orphan, by
+# _upg_scheduler_entries. _UPG_SCHED_STATE is "unread", "ok" or "off" (the
+# check could not run; orphans are then reported as before).
+_UPG_SCHED_STATE="unread"
+_UPG_SCHED_CRONTAB=""
+
+# _upg_scheduler_entries <kanban-root-relative-path>
+#
+# Sets _UPG_SCHED_HITS to "<source>:<line number>" for each scheduler entry
+# of this root that runs <path> -- a non-comment line of <root>/pseudocron.cfg naming it
+# root-relative or absolute, or a job line of the current user's crontab
+# naming its absolute path -- through the INSTALLED package's
+# pgai_agent_kanban.container.lifecycle scheduler-entries verb, with
+# PYTHONPATH cleared. The crontab is read once, through PGAI_CRONTAB_CMD
+# when set (as _detect_installed_tier reads it). Neither file is written.
+# When the verb cannot run, one warning says so and every later call finds
+# nothing. Called directly, never in a subshell, so the state it keeps
+# survives from one orphan to the next.
+_UPG_SCHED_HITS=()
+_upg_scheduler_entries() {
+  local rel="$1" out rc=0 cmd="${PGAI_CRONTAB_CMD:-crontab}"
+  _UPG_SCHED_HITS=()
+  [[ "$_UPG_SCHED_STATE" == "off" ]] && return 0
+  if [[ "$_UPG_SCHED_STATE" == "unread" ]]; then
+    _UPG_SCHED_STATE="ok"
+    if command -v "$cmd" >/dev/null 2>&1; then
+      _UPG_SCHED_CRONTAB="$("$cmd" -l 2>/dev/null)" || _UPG_SCHED_CRONTAB=""
+    fi
+  fi
+  out="$(printf '%s\n' "$_UPG_SCHED_CRONTAB" | PYTHONPATH="" bash "${KANBAN_ROOT}/scripts/lib/pp_run_ops.sh" \
+    pgai_agent_kanban.container.lifecycle scheduler-entries \
+    --kanban-root "$KANBAN_ROOT" --path "$rel" --crontab-file - 2>&1)" || rc=$?
+  case "$rc" in
+    0) mapfile -t _UPG_SCHED_HITS < <(grep -E '^(pseudocron\.cfg|crontab):[0-9]+$' <<< "$out" || true) ;;
+    3) ;;
+    *)
+      _UPG_SCHED_STATE="off"
+      warn "Scheduler check skipped: the pseudocron.cfg and crontab entries naming moved files could not be read (exit ${rc}: ${out%%$'\n'*}); check them by hand: grep -n scripts/ '${KANBAN_ROOT}/pseudocron.cfg'"
+      ;;
+  esac
+  return 0
+}
 
 # _upg_source_path <kanban-root-relative-path>
 #
@@ -2944,12 +3212,28 @@ for _upg_sweep_root in "${_upg_sweep_roots[@]+"${_upg_sweep_roots[@]}"}"; do
     _upg_orphan_exempt "$_upg_orphan_rel" && continue
     _upg_in_deposited_tree "$_upg_orphan_rel" && continue
     _ORPHAN_COUNT=$(( _ORPHAN_COUNT + 1 ))
+    _upg_scheduler_entries "$_upg_orphan_rel"
+    _upg_sched_entries=("${_UPG_SCHED_HITS[@]+"${_UPG_SCHED_HITS[@]}"}")
     if [[ "$FORCE_UPGRADE" != "true" ]]; then
-      warn "Orphan (left in place): ${_upg_orphan_rel} -- not in the deposited tree"
+      _upg_sched_note=""
+      if [[ ${#_upg_sched_entries[@]} -gt 0 ]]; then
+        _upg_sched_note=" -- scheduled by"
+        for _upg_sched_entry in "${_upg_sched_entries[@]}"; do
+          _upg_sched_note+=" ${_upg_sched_entry%:*} line ${_upg_sched_entry##*:},"
+        done
+        _upg_sched_note="${_upg_sched_note%,}; --force would move it"
+      fi
+      warn "Orphan (left in place): ${_upg_orphan_rel} -- not in the deposited tree${_upg_sched_note}"
       _ORPHAN_KEPT+=("$_upg_orphan_rel")
     elif _upg_move_aside "$_upg_orphan_rel"; then
       warn "Orphan moved aside: ${_upg_orphan_rel} -> retired/${_RETIRED_TS}/${_upg_orphan_rel} (restore by moving back)"
       _ORPHAN_MOVED=$(( _ORPHAN_MOVED + 1 ))
+      for _upg_sched_entry in "${_upg_sched_entries[@]+"${_upg_sched_entries[@]}"}"; do
+        warn "Scheduled orphan: ${_upg_sched_entry%:*} line ${_upg_sched_entry##*:} runs ${_upg_orphan_rel}, which was moved to retired/${_RETIRED_TS}/${_upg_orphan_rel}; that job now fails. Keep your own scripts outside the directories upgrade deposits into and point the entry there."
+      done
+      if [[ ${#_upg_sched_entries[@]} -gt 0 ]]; then
+        _ORPHAN_SCHEDULED=$(( _ORPHAN_SCHEDULED + 1 ))
+      fi
     else
       warn "Orphan (left in place): ${_upg_orphan_rel} -- retired/${_RETIRED_TS}/${_upg_orphan_rel} already exists or the move failed"
       _ORPHAN_KEPT+=("$_upg_orphan_rel")
@@ -2981,6 +3265,7 @@ elif [[ ${#_ORPHAN_KEPT[@]} -gt 0 ]]; then
   unset _upg_first_kept _upg_orphan_remedy
 fi
 unset _upg_sweep_roots _upg_sweep_root _upg_sweep_dir _upg_orphan_path _upg_orphan_rel
+unset _upg_sched_entries _upg_sched_entry _upg_sched_note _UPG_SCHED_STATE _UPG_SCHED_CRONTAB _UPG_SCHED_HITS
 unset _upg_prune_expr _upg_cache_name _UPG_GENERATED_FILES _UPG_OPERATOR_PLUGIN_ROOTS
 
 # ---------------------------------------------------------------------------
@@ -3041,12 +3326,28 @@ if [[ "$_RETIRED_COUNT" -gt 0 ]]; then
 else
   echo "  Retired:           none"
 fi
+if [[ ${#_UPG_OVERWRITTEN[@]} -eq 0 ]]; then
+  echo "  Overwritten:       none"
+else
+  if [[ -n "$BACKUP_PATH" && -f "$BACKUP_PATH" ]]; then
+    _upg_old_copies="old copies: $BACKUP_PATH"
+  else
+    _upg_old_copies="no pre-upgrade backup was made"
+  fi
+  echo "  Overwritten:       ${#_UPG_OVERWRITTEN[@]} file(s) whose installed copy differed (list: ${_UPG_OVERWRITTEN_LIST:-not written}; ${_upg_old_copies})"
+  unset _upg_old_copies
+fi
+# Orphans a scheduler entry still runs, moved aside by this run.
+_upg_sched_suffix=""
+if [[ "$_ORPHAN_SCHEDULED" -gt 0 ]]; then
+  _upg_sched_suffix=", ${_ORPHAN_SCHEDULED} still named by a scheduler entry (see the Scheduled orphan lines)"
+fi
 if [[ "$_ORPHAN_COUNT" -eq 0 ]]; then
   echo "  Orphans:           none"
 elif [[ ${#_ORPHAN_KEPT[@]} -eq 0 ]]; then
-  echo "  Orphans:           ${_ORPHAN_MOVED} file(s) moved aside -> retired/${_RETIRED_TS}/"
+  echo "  Orphans:           ${_ORPHAN_MOVED} file(s) moved aside -> retired/${_RETIRED_TS}/${_upg_sched_suffix}"
 elif [[ "$_ORPHAN_MOVED" -gt 0 ]]; then
-  echo "  Orphans:           ${_ORPHAN_COUNT} file(s); ${_ORPHAN_MOVED} moved aside -> retired/${_RETIRED_TS}/, ${#_ORPHAN_KEPT[@]} left in place"
+  echo "  Orphans:           ${_ORPHAN_COUNT} file(s); ${_ORPHAN_MOVED} moved aside -> retired/${_RETIRED_TS}/, ${#_ORPHAN_KEPT[@]} left in place${_upg_sched_suffix}"
 else
   echo "  Orphans:           ${_ORPHAN_COUNT} file(s) left in place (not in the deposited tree; --force moves them aside)"
 fi
@@ -3116,11 +3417,21 @@ else
   echo "  printf 'export PGAI_AGENT_KANBAN_ROOT_PATH=\"\${PGAI_AGENT_KANBAN_ROOT_PATH:-%s}\"\n' $(printf '%q' "$KANBAN_ROOT") >> $(printf '%q' "$KANBAN_ROOT/shell-env")"
 fi
 echo ""
+# HOW_TO.md is not installed: the line names the copy in the checkout this
+# upgrade read (the dev tree a version-targeted run cut its worktree from).
+_upg_howto="${_UPG_ORIGINAL_DEV_TREE:-$DEV_TREE}/HOW_TO.md"
+if [[ -f "$_upg_howto" ]]; then
+  echo "Settings: check yours against the note 'Settings are read more strictly' in $_upg_howto."
+else
+  echo "Settings: check yours against the note 'Settings are read more strictly' in HOW_TO.md of the pgai-agent-kanban source."
+fi
+unset _upg_howto
 echo "See $KANBAN_ROOT/docs/OPERATIONS.md for operating the upgraded install."
 echo ""
 
 unset _RETIRED_COUNT _RETIRED_DEST_LABEL _RETIRED_TS _WRAPPER_SUMMARY_LINES _wrapper_line
-unset _ORPHAN_COUNT _ORPHAN_MOVED _ORPHAN_KEPT
+unset _ORPHAN_COUNT _ORPHAN_MOVED _ORPHAN_KEPT _ORPHAN_SCHEDULED _upg_sched_suffix
+unset _UPG_OVERWRITTEN _UPG_OVERWRITTEN_LIST
 unset _SKILL_SUMMARY_LINES _skill_line _UPG_SHIPPED_SKILLS _UPG_SKILLS_REMOVED _UPG_SKILLS_KEPT
 unset _UPG_OPERATOR_SKILLS INSTALLED_SKILLS_STATE
 unset _UPG_DETECTED_TIER _UPG_PSEUDOCRON_TIER _UPG_CRON_PATH_REPAIRED

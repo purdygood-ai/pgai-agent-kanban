@@ -104,9 +104,34 @@ def projects_cfg(root: pathlib.Path, entries: list) -> None:
 
 
 def project(root: pathlib.Path, name: str) -> pathlib.Path:
+    """A project directory with a tasks folder and a project.cfg whose dev tree exists (:func:`project_cfg`)."""
     path = root / "projects" / name
     (path / "tasks").mkdir(parents=True, exist_ok=True)
+    project_cfg(path)
     return path
+
+
+def project_cfg(proj: pathlib.Path, text: str = "") -> pathlib.Path:
+    """Write *proj*'s project.cfg: ``[project] dev_tree_path`` naming the project directory itself, then *text*.
+
+    The wake skips a project whose project.cfg names no existing dev tree,
+    and the verdict holds it as HALTED; a board laid out for any other
+    verdict gives each project a dev tree that exists. *text* continues the
+    ``[project]`` section until it opens another.
+    """
+    return write(proj / "project.cfg", f"[project]\ndev_tree_path = {proj}\n{text}")
+
+
+def scheduler_stubs(root: pathlib.Path) -> pathlib.Path:
+    """A folder beside *root* holding a stand-in ``crontab`` that lists no job; returned.
+
+    No scheduler is then set up for any board, whatever the host's own
+    crontab holds, so a queued-work verdict reads the same on every host.
+    """
+    stubs = root.parent / f"{root.name}-bin"
+    stubs.mkdir(parents=True, exist_ok=True)
+    write(stubs / "crontab", "#!/bin/sh\nexit 0\n").chmod(0o755)
+    return stubs
 
 
 def task(proj: pathlib.Path, task_id: str, state: str, mtime: int | None = None, *, body: str | None = None) -> None:
@@ -288,7 +313,7 @@ def _build_details_deferred(root: pathlib.Path, tokens: Tokens) -> None:
     projects_cfg(root, [("alpha", 1, True), ("bystander", 2, True)])
     alpha = project(root, "alpha")
     project(root, "bystander")
-    write(alpha / "project.cfg", "[project]\nname = alpha\n\n[locks]\nstale_lock_reap_after_wake_periods = 200\n")
+    project_cfg(alpha, "name = alpha\n\n[locks]\nstale_lock_reap_after_wake_periods = 200\n")
     write(alpha / "DEFER-LOW-BUGS", "# armed by defer.sh\nuntil=v9.9.9\n")
     release_state(alpha, "v1.2.3")
     write(alpha / "HALT-AFTER", "rc:v1.2.3\n")
@@ -326,7 +351,7 @@ def _build_details_plain(root: pathlib.Path, tokens: Tokens) -> None:
     """Not deferred (project.cfg says so), Active RC none, HALTed with an event, nothing else."""
     projects_cfg(root, [("beta", 1, True)])
     beta = project(root, "beta")
-    write(beta / "project.cfg", "[release]\ndeferred_bugs = false\n")
+    project_cfg(beta, "\n[release]\ndeferred_bugs = false\n")
     release_state(beta, "none")
     write(beta / "HALT", "coder\n")
 
@@ -378,7 +403,7 @@ def _build_details_invalid_level(root: pathlib.Path, tokens: Tokens) -> None:
     """deferred_bug_level=critical in project.cfg: the posture refuses to resolve."""
     projects_cfg(root, [("zeta", 1, True)])
     zeta = project(root, "zeta")
-    write(zeta / "project.cfg", "[release]\ndeferred_bugs = true\ndeferred_bug_level = critical\n")
+    project_cfg(zeta, "\n[release]\ndeferred_bugs = true\ndeferred_bug_level = critical\n")
 
 
 def _build_empty_registry(root: pathlib.Path, tokens: Tokens) -> None:
@@ -500,13 +525,16 @@ SCENARIOS: dict[str, tuple[Callable[[pathlib.Path, Tokens], None], list]] = {
 
 
 def cli_env(home: pathlib.Path, root: pathlib.Path) -> dict:
-    """The minimal environment every CLI run gets."""
+    """The minimal environment every CLI run gets, with the stand-in crontab of :func:`scheduler_stubs`."""
+    stubs = scheduler_stubs(root)
     return build_scrubbed_env(
         home_dir=home,
+        extra_path_dirs=[stubs],
         extra_env={
             "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
             "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp"),
             "VERDICT_NOW_EPOCH": str(NOW),
+            "PGAI_CRONTAB_CMD": str(stubs / "crontab"),
         },
     )
 
@@ -533,12 +561,26 @@ _REST_CLEARED = ("PGAI_PROJECT_NAME", "MAX_RUNTIME_SECONDS", "MAX_TASK_SECONDS",
 
 @contextlib.contextmanager
 def rest_environment(root: pathlib.Path) -> Iterator[None]:
-    """Point this process at *root* (and pin VERDICT_NOW_EPOCH) for one request."""
-    names = ("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT", "VERDICT_NOW_EPOCH", *_REST_CLEARED)
+    """Point this process at *root* (and pin VERDICT_NOW_EPOCH) for one request.
+
+    PATH is the one a CLI run gets (:func:`cli_env`), so a verdict that looks
+    a tool up on it reads the same through both surfaces.
+    """
+    names = (
+        "PGAI_AGENT_KANBAN_ROOT_PATH",
+        "KANBAN_ROOT",
+        "VERDICT_NOW_EPOCH",
+        "PATH",
+        "PGAI_CRONTAB_CMD",
+        *_REST_CLEARED,
+    )
     saved = {name: os.environ.get(name) for name in names}
+    stubs = scheduler_stubs(root)
     os.environ["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(root)
     os.environ["KANBAN_ROOT"] = str(root)
     os.environ["VERDICT_NOW_EPOCH"] = str(NOW)
+    os.environ["PATH"] = build_scrubbed_env(home_dir=root, extra_path_dirs=[stubs])["PATH"]
+    os.environ["PGAI_CRONTAB_CMD"] = str(stubs / "crontab")
     for name in _REST_CLEARED:
         os.environ.pop(name, None)
     try:

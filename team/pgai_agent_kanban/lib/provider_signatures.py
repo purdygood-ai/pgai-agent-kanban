@@ -18,6 +18,19 @@ in the text, ``billing`` over ``refusal`` over ``transient``
 is matched case-insensitively, with ``^`` and ``$`` at line boundaries, the
 way ``grep -iE`` reads it one line at a time.
 
+The provider's own lines
+------------------------
+An agent log tail holds the provider's error lines and the agent's own text
+side by side. :func:`provider_lines` keeps only the former -- the same lines
+``agent_block_provider_lines`` (``scripts/lib/wake_agent_block_scan.sh``)
+selects in bash: a line that opens with ``API Error:`` or with
+``Not logged in`` (after optional leading whitespace; the Claude CLI's own
+report of a failed API call and of a missing login), or a one-line JSON
+object reporting an error (``"type": "error"``, ``"type": "turn.failed"`` or
+``"is_error": true``).
+Every consumer that classes a tail classes those lines only, so the agent's
+text never decides the class.
+
 Self-location
 -------------
 The table is found beside this module's own install: ``<root>/config/``
@@ -65,6 +78,7 @@ __all__ = [
     "load_table",
     "first_match",
     "classify",
+    "provider_lines",
     "class_pattern",
     "main",
 ]
@@ -198,6 +212,25 @@ def classify(text: str, table: tuple[Signature, ...] | None = None) -> str | Non
         if first_match(text, (klass,), rows) is not None:
             return klass
     return None
+
+
+#: The provider's own error lines, matched one line at a time; the same
+#: extended regex as ``agent_block_provider_lines`` in
+#: scripts/lib/wake_agent_block_scan.sh, which must select the same lines.
+_PROVIDER_LINE_RE = re.compile(
+    r"^[ \t\f\v\r]*(API Error:|Not logged in|"
+    r'\{.*"(type"[ \t]*:[ \t]*"(error|turn\.failed)"|is_error"[ \t]*:[ \t]*true).*\})',
+    re.IGNORECASE,
+)
+
+
+def provider_lines(text: str) -> str:
+    """The provider's own error lines in *text*, in order, joined by newlines.
+
+    ``""`` when there are none. Lines are split on ``\\n`` only, as ``grep``
+    splits them, so the selection matches the bash selector's line for line.
+    """
+    return "\n".join(line for line in text.split("\n") if _PROVIDER_LINE_RE.search(line))
 
 
 def class_pattern(klass: str, table: tuple[Signature, ...] | None = None) -> str:

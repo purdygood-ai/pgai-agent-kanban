@@ -18,7 +18,9 @@ Coverage:
   - Local-only vs push behavior: push_to_remote=false keeps the RC branch local
     (not pushed to origin); push_to_remote=true pushes to a local bare remote
   - Fidelity gate: post-squash diff between RC and main halts the release when
-    main received a commit mid-RC; passes cleanly when no divergence exists
+    main received a commit mid-RC; passes cleanly when no divergence exists;
+    either way out the stop's HALT file prints, run as printed, ships the
+    next release
   - Resuming an interrupted close: a release killed after its tag (the RC
     branch gone, the close marker left) is finished by the next run from the
     marker's saved state, matching an uninterrupted run; another version named
@@ -74,6 +76,7 @@ import pytest
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.overwatch import inbox as operator_inbox
 from tests.fixtures.binary_guard import require_binary
+from tests.fixtures.real_command import real_command
 from tests.fixtures.section_reader_modules import copy_section_reader_modules
 
 
@@ -810,6 +813,47 @@ class TestFullRCLifecycleLocalOnly:
             "Expected an error message referencing an active RC or existing branch.\n"
             f"stderr: {result_b.stderr}\nstdout: {result_b.stdout}"
         )
+
+
+    @pytest.mark.parametrize(
+        ("in_hooks_path", "status"),
+        [pytest.param(False, 1, id="git-hooks-folder"), pytest.param(True, 3, id="core-hooks-path")],
+    )
+    def test_open_then_release_tag_the_release_when_only_the_post_checkout_hook_fails(
+        self, tmp_path: pathlib.Path, in_hooks_path: bool, status: int
+    ) -> None:
+        """A repository whose post-checkout hook fails: the open and the release go on, and the hook still runs."""
+        version = "v0.1.0"
+        project_name = "hook-test"
+        repo_path = tmp_path / "dev_repo"
+        _init_git_repo_with_remote(repo_path, tmp_path / "bare_remote.git")
+        kanban_root = _build_kanban_root_for_rc(tmp_path, project_name, repo_path, push_to_remote="false")
+        log = tmp_path / "hook.log"
+        hooks = tmp_path / "hooks" if in_hooks_path else repo_path / ".git" / "hooks"
+        hooks.mkdir(parents=True, exist_ok=True)
+        (hooks / "post-checkout").write_text(f'#!/bin/sh\necho "$*" >> "{log}"\nexit {status}\n', encoding="utf-8")
+        (hooks / "post-checkout").chmod(0o755)
+        if in_hooks_path:
+            _git_local(repo_path, "config", "core.hooksPath", str(hooks))
+
+        opened = _run_cm_script(_OPEN_RC_SCRIPT, [version], kanban_root, project_name, repo_root=repo_path)
+        assert opened.returncode == 0, f"stdout: {opened.stdout}\nstderr: {opened.stderr}"
+        runs_after_open = len(log.read_text(encoding="utf-8").splitlines())
+        # The coder's own checkouts are not under test: they run with no hook.
+        no_hooks = f"core.hooksPath={tmp_path / 'no-hooks'}"
+        _git_local(repo_path, "-c", no_hooks, "checkout", f"rc/{version}")
+        (repo_path / "feature.txt").write_text("feature content\n", encoding="utf-8")
+        _git_local(repo_path, "add", "feature.txt")
+        _git_local(repo_path, "commit", "-m", "feat: add feature for release")
+        _git_local(repo_path, "-c", no_hooks, "checkout", "main")
+        released = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+
+        assert released.returncode == 0, f"stdout: {released.stdout}\nstderr: {released.stderr}"
+        assert _git_tag_exists(repo_path, version)
+        assert runs_after_open >= 3
+        assert len(log.read_text(encoding="utf-8").splitlines()) > runs_after_open
+        for result in (opened, released):
+            assert any("post-checkout" in line and "exited 1" in line for line in result.stderr.splitlines())
 
 
 class TestBranchPrefixIsolation:
@@ -1759,6 +1803,53 @@ class TestFidelityGate:
         assert "cm-release.trigger-11.fidelity-gate-divergence" in result.stderr, f"stderr: {result.stderr}"
 
 
+    @pytest.mark.parametrize("way_out", ["keep", "drop"])
+    def test_either_printed_way_out_of_the_fidelity_stop_ships_the_next_release(
+        self, tmp_path: pathlib.Path, way_out: str
+    ) -> None:
+        """The fidelity stop's remedy, read from the HALT file alone, gets the release out.
+
+        After the stop main is still at the commit that landed on it. Running
+        the keep command (merge main into the RC branch) or the drop command
+        (revert the commit on main) as printed, clearing the HALT and running
+        the release again tags a release with both changes or with only the
+        RC's work.
+        """
+        version = "v0.2.1"
+        project_name = "gate-way-out-test"
+        repo_path = tmp_path / "dev_repo"
+        _init_git_repo_with_remote(repo_path, tmp_path / "bare_remote.git")
+        kanban_root = _build_kanban_root_for_rc(tmp_path, project_name, repo_path, push_to_remote="false")
+        _run_cm_script(_OPEN_RC_SCRIPT, [version], kanban_root, project_name, repo_root=repo_path)
+        _simulate_coder_work(repo_path, f"rc/{version}", commit_message="feat: coder work")
+        _git_local(repo_path, "checkout", "main")
+        (repo_path / "hotfix.txt").write_text("hotfix content\n", encoding="utf-8")
+        _git_local(repo_path, "add", "hotfix.txt")
+        _git_local(repo_path, "commit", "-m", "hotfix: landed on main mid-RC")
+        hotfix = _git_local(repo_path, "rev-parse", "HEAD")
+
+        stopped = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+
+        assert stopped.returncode != 0, f"stdout: {stopped.stdout}\nstderr: {stopped.stderr}"
+        assert not _git_tag_exists(repo_path, version)
+        assert _git_local(repo_path, "rev-parse", "main") == hotfix
+        halt_file = kanban_root / "projects" / project_name / "HALT"
+        remedy = re.search(r"^# remedy:\s+(.*)$", halt_file.read_text(encoding="utf-8"), re.MULTILINE)
+        assert remedy, halt_file.read_text(encoding="utf-8")
+        word = " merge --no-edit " if way_out == "keep" else " revert --no-edit "
+        (command,) = [c for c in re.findall(r"`([^`]+)`", remedy.group(1)) if word in c]
+        done = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+        assert done.returncode == 0, f"{command}\n{done.stdout}\n{done.stderr}"
+        halt_file.unlink()
+
+        shipped = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+
+        assert shipped.returncode == 0, f"stdout: {shipped.stdout}\nstderr: {shipped.stderr}"
+        assert _git_tag_exists(repo_path, version)
+        files = _git_local(repo_path, "ls-tree", "-r", "--name-only", version).splitlines()
+        assert ("hotfix.txt" in files) == (way_out == "keep"), files
+
+
 # ---------------------------------------------------------------------------
 # Resuming an interrupted close
 # ---------------------------------------------------------------------------
@@ -1872,12 +1963,8 @@ class _ClosingLane:
         extra_env = dict(env or {})
         if kill_on is not None:
             command, needle, when = kill_on
-            if command == "git":
-                # git's own binary: a git wrapper earlier on PATH would look git up again and find this shim.
-                exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True)
-                real = str(pathlib.Path(exec_path.stdout.strip()) / "git")
-            else:
-                real = shutil.which(command)
+            # For git, git's own binary: a git wrapper earlier on PATH would look git up again and find this shim.
+            real = real_command(command)
             assert real and os.access(real, os.X_OK), command
             self.shims.mkdir(exist_ok=True)
             act = "kill -KILL 0" if when == "before" else f'"{real}" "$@"; kill -KILL 0'
@@ -1934,10 +2021,14 @@ class _ClosingLane:
         return {"files": files, "refs": refs, "head": _git_local(self.repo, "symbolic-ref", "-q", "HEAD")}
 
     def outcome(self) -> dict:
-        """What a finished close leaves, with run-specific timestamps and paths normalised."""
+        """What a finished close leaves, with run-specific timestamps, paths and
+        the squashed commit id normalised."""
 
         def norm(text: str) -> str:
             text = text.replace(str(self.kanban_root.parent), "<lane>")
+            # Each lane is its own repository with unpinned commit dates, so the
+            # commit the release squashed (a Push Lag Event's RC Tip) differs by construction.
+            text = re.sub(r"(RC Tip:[ \t]*)[0-9a-f]{7,64}", r"\1<commit>", text)
             return re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?", "<ts>", text)
 
         rc_json = json.loads((self.proj / "release-state" / f"{_RESUME_VERSION}.json").read_text(encoding="utf-8"))
@@ -2149,6 +2240,45 @@ class TestResumeInterruptedClose:
         assert stopped.stdout.endswith("[Step 2] Finding active RC branch...\n"), stopped.stdout
         assert lane.snapshot() == before
 
+    def test_a_release_task_of_the_version_resumes_the_close_first_then_ends_as_a_leftover_task(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """A CM release task for the killed release's version, Active RC none:
+        the run resumes the close and finishes it (exit 0). Run again for the
+        same task with nothing left to close, it is a leftover release task:
+        one Leftover line naming the version and its tag, exit 6, and no ref,
+        dev tree file or release-state.md line changed."""
+        lane = _ClosingLane(tmp_path, "resume-leftover-lane")
+        lane.interrupt(_KILL_AT_STEP_12)
+        lane.set_active_rc("none")
+        task = "CM-20990101-002-release-0-3-0"
+        folder = lane.proj / "tasks" / task
+        folder.mkdir(parents=True)
+        (folder / "README.md").write_text(f"# {task}\n\n## Release Version\n{_RESUME_VERSION}\n", encoding="utf-8")
+        (folder / "status.md").write_text(f"# Status\n\n## Task\n{task}\n\n## State\nWORKING\n", encoding="utf-8")
+        env = {"PGAI_TASK_ID": task, "PGAI_CM_SCRIPTED_RELEASE_TASK": ""}
+
+        resumed = lane.release(env=env)
+        output = resumed.stdout + resumed.stderr
+        assert resumed.returncode == 0, output
+        assert f"[cm-release] resuming the close of {_RESUME_VERSION}" in resumed.stdout, output
+        assert "Leftover release task:" not in output
+        assert not lane.marker.exists()
+
+        before = lane.snapshot()
+        state_before = (lane.proj / "release-state.md").read_text(encoding="utf-8")
+        again = lane.release(env=env)
+        output = again.stdout + again.stderr
+        assert again.returncode == 6, output
+        lines = [line for line in again.stdout.splitlines() if line.startswith("[cm-release] Leftover release task:")]
+        assert len(lines) == 1 and _RESUME_VERSION in lines[0] and _RESUME_TAG in lines[0], output
+        assert "cm-release.leftover-release-task" in again.stderr
+        after = lane.snapshot()
+        assert (after["refs"], after["head"]) == (before["refs"], before["head"])
+        repo_files = {path: digest for path, digest in after["files"].items() if path.startswith(str(lane.repo))}
+        assert repo_files == {path: digest for path, digest in before["files"].items() if path in repo_files}
+        assert (lane.proj / "release-state.md").read_text(encoding="utf-8") == state_before
+
     @pytest.mark.parametrize("active_rc", [_RESUME_VERSION, "none"])
     def test_a_marker_main_moved_past_is_reported_once_and_the_stop_follows(
         self, tmp_path: pathlib.Path, active_rc: str
@@ -2240,7 +2370,7 @@ def _step_done(step: str, when: str) -> tuple[str, str, str]:
 _KILL_MATRIX = {
     "after-squash-commit": ("git", f"commit -m Release {_RESUME_VERSION} ", "after"),
     "after-notes-commit": ("git", f"commit -m Add release notes for {_RESUME_VERSION} ", "after"),
-    "after-tag": ("git", f"tag {_RESUME_TAG} ", "after"),
+    "after-tag": ("git", f"tag --no-sign {_RESUME_TAG} ", "after"),
     **{f"after-step-{step}": _step_done(step, "after") for step in _CLOSE_STEPS if step != "summary"},
     "after-rc-branch-delete-command": ("git", f"branch -D {_RESUME_RC_BRANCH} ", "after"),
     "after-release-state-field-write": ("python3", "pgai_agent_kanban.cm.write_rc_state release-state", "after"),
@@ -2524,11 +2654,7 @@ class _OpeningLane:
         shell snippet *act* (where "$REAL" is the real command); others exec it.
         git's real binary is taken from git's own exec path: a git wrapper
         earlier on PATH would look git up on PATH again and find this shim."""
-        if command == "git":
-            exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True)
-            real = str(pathlib.Path(exec_path.stdout.strip()) / "git")
-        else:
-            real = shutil.which(command)
+        real = real_command(command)
         assert real and os.access(real, os.X_OK), command
         self.shims.mkdir(exist_ok=True)
         shim = self.shims / command

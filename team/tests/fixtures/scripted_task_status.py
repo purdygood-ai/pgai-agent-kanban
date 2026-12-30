@@ -130,7 +130,7 @@ def write_scripted_task(
     )
     if exit_code in (4, 5):
         ts.write_task_status(status, state=EXIT_STATES[exit_code])
-    task = scripted_run.load_task(kanban_root, project, task_id, operation)
+    task = scripted_run.load_task(kanban_root, project, task_id, operation, after_run=True)
     task.log_path.write_text(HALT_LOG if exit_code == 7 else f"[cm-{operation}] exit {exit_code}\n", encoding="utf-8")
     result = scripted_run.record_outcome(task, exit_code)
     assert result.state == EXIT_STATES[exit_code], result

@@ -39,8 +39,10 @@ and exits 1 unless noted)
    Every remote step, ref and narration line below names ``<remote>``.
 7. The push decision (see "Push decision and the remote boundary"). It
    never refuses.
-8. The repository is a git repository, its working tree is clean, and the
-   tag ``<prefix><version>`` does not exist.
+8. The repository is a git repository, its working tree is clean (a tracked
+   file whose time alone changed is clean), and the
+   tag ``<prefix><version>`` does not exist -- unless it is this RC's own
+   unfinished ship (see "An unfinished ship"), which is continued.
 9. The approval gate (:func:`pgai_agent_kanban.cm.approval_gate.release_check`,
    the rule ``cm/release.sh`` applies), narrated under ``[Pre-flight]``: an
    RC whose counted ``HUMAN-APPROVE-*`` gate is not DONE is refused before
@@ -55,16 +57,43 @@ and exits 1 unless noted)
 
 What a ship does
 ----------------
-Fetch the remote with tags; check out ``<prefix>main`` and fast-forward it
-from ``<remote>/<prefix>main``; run the pre-squash hook; ``git merge --squash`` the
+Fetch the remote's branches (``--no-tags``), then its tags, a failing tag fetch
+being one warning; check out ``<prefix>main`` and bring
+``<remote>/<prefix>main`` into it (:mod:`pgai_agent_kanban.cm.remote_main`: a
+fast-forward, or a ``Merge <remote>/<prefix>main into <prefix>main`` commit
+when local main holds commits of its own, after this release's unfinished
+commits come off main; a conflict or a rewritten remote main stops the
+ship with main unmoved; a remote with no ``<prefix>main`` yet is narrated in
+one line and nothing is merged); run the pre-squash hook with the RC branch
+checked out, as ``cm/release.sh`` does, so what it commits is part of the RC
+and of the squash (main is checked out again afterwards, at the commit
+Step 3 left, also when the hook fails; with no hook nothing is checked
+out); ``git merge --ff --squash`` the
 RC branch (a squash whose only conflicts are modify/delete ones is resolved
 by taking the RC's side, ``cm-release: auto-resolved modify/delete: ...``);
-commit ``Release <version>``; check the fidelity gate (the RC and main trees
-must be identical); run the pre-tag hook; tag ``<prefix><version>``; run the
+commit ``Release <version>`` (also when the squash changed nothing, as for an
+RC whose files equal main's); check the fidelity gate (the RC and main trees
+must be identical); run the pre-tag hook; tag ``<prefix><version>`` (``git tag --no-sign``: a
+lightweight tag whatever ``tag.gpgSign`` says); run the
 post-tag hook (a failure there is a warning); push main and the release tag
 by its explicit ``refs/tags/<prefix><version>`` ref (never every local tag,
-so another release lane's unpublished tags stay local); delete the RC branch
-on the remote, then locally. Finally ``release-state.md``'s Active RC,
+so another release lane's unpublished tags stay local); detach every linked
+worktree checked out on the RC branch (Step 7b, one line per worktree, its
+files left as they are; one that cannot be detached is a warning); delete
+the RC branch on the remote, then locally -- each only while the release
+holds its tip. On the remote (Step 8) the tip ``ls-remote`` reports must be
+the RC commit the squash took or an ancestor of it, and the delete is leased
+on that tip (``--force-with-lease=refs/heads/<rc>:<tip>``); locally (Step 9)
+the tip must be that commit and no worktree may hold the branch. A remote
+branch whose tip the release does not hold is kept; a local one is renamed
+to ``unshipped/<rc>-<short sha>``; either way one line and one operator
+inbox entry name the branch and its commit. On a continued run the local RC
+branch's tip stands for the squashed commit. Then
+``release-state/<version>.json`` is closed through
+:func:`pgai_agent_kanban.cm.write_rc_state.write_ship` (outcome ``shipped``,
+``closed_at`` now; a record that cannot be written is a warning), which also
+sets this release's pending auto-resolutions ledger entries to
+``SHIPPED attempt N``. Finally ``release-state.md``'s Active RC,
 RC Opened At and RC Opened By Task are reset to ``none`` and Last Released
 is raised to the shipped version through
 :mod:`pgai_agent_kanban.cm.write_rc_state` -- only the RC headings the file
@@ -76,8 +105,8 @@ rewritten, is a warning: the release has already shipped.
 
 The reset is an RC close, so a HALT-AFTER sentinel is then spent exactly as
 ``cm/release.sh`` does at the same point: the project's own
-``HALT-AFTER`` wins over the kanban root's, and the winning sentinel goes
-through :func:`pgai_agent_kanban.halt_after.rc_gate.evaluate` -- the
+``HALT-AFTER`` (one at the kanban root is ignored: HALT-AFTER is for one
+project) goes through :func:`pgai_agent_kanban.halt_after.rc_gate.evaluate` -- the
 evaluator the wake loop uses -- so a ``rc:<version>`` the ship satisfied
 becomes a HALT now rather than waiting for a wake that a follow-on RC could
 pre-empt. Its outcome is narrated; nothing it does or fails to do fails the
@@ -99,10 +128,32 @@ command that re-runs it. Task folders and queue files are never written.
 A failing git step prints git's own output, then ``ERROR: git operation
 failed at step: <step>`` and stops with exit 1; nothing after it runs.
 
+An unfinished ship
+------------------
+A ship that tagged but stopped before closing the release -- a push the
+remote refused, say -- is finished by running it again. The existing tag is
+this RC's own unfinished ship when release-state.md's Active RC is this
+version or none, the tag is on local main (main's head or an ancestor of
+it: a pre-tag hook may have committed after the squash, or a moved remote
+main been merged), and the RC is merged: while the RC branch exists
+locally, a commit between it and the tag is ``Release <version>`` with the
+RC branch's tree, and (for a project that pushes) the remote's RC branch,
+if it is still there, holds no commit the local one lacks; when the local
+branch is gone, Active RC is still this version (else the release was
+closed), the tag's history holds ``Release <version>``, and the remote RC
+branch is gone too. Then the
+run says it continues an unfinished ship, checks out main, skips Steps 1 to
+6b and goes on from Step 7; Steps 8 and 9 skip an RC branch that is already
+gone. When the post-tag hook phase had not ended -- a stop signal, SIGKILL
+or a lost host during it left ``release-state/<version>.post-tag-pending``
+in the project folder -- only Steps 1 to 6 are skipped: Step 6b runs again
+before Step 7. The tag is not moved and nothing is committed. Anything
+else -- or a remote that cannot be asked -- is refused as an existing tag.
+
 Rollback before the tag
 -----------------------
-main's commit is recorded just before the squash. Any stop from the squash
-until the tag exists -- a squash conflict, a failed commit or tag step, a
+main's commit is recorded after Step 3 updated it, before the pre-squash hook.
+Any stop from the squash until this ship's tag exists -- a squash conflict, a failed commit or tag step, a
 fidelity divergence, a failing pre-tag hook, an unexpected error, or a
 SIGINT, SIGTERM or SIGHUP -- aborts any merge in progress and resets local
 main to that commit (``git merge --abort``, ``git reset --hard``), as
@@ -113,7 +164,20 @@ that window exits with the shell's status for it (130, 143, 129) after the
 rollback; a running hook's process group is stopped first. Signals are
 routed only when ship_rc runs in the main thread (the CLI); in a server
 thread the rollback covers every failure but not a signal to the server.
-Once the tag exists nothing is rolled back.
+The rollback, and the checkout of main after the pre-squash hook, run to
+the end when their output can no longer be written (a closed terminal, a
+reader of a pipe that has gone): those lines are dropped, while any other
+line that cannot be written stops the ship, which then rolls main back.
+Once this ship's tag exists -- the tag on local main's head, past the
+pre-ship commit -- nothing is rolled back; a tag of that name anywhere else
+(one Step 2 fetched from the remote, say) is not this ship's, and main is
+rolled back all the same. A SIGINT, SIGTERM or SIGHUP
+once the tag exists -- during the post-tag hook (Step 6b) or before it
+starts -- keeps the tag, prints one line saying that running ship-rc.sh
+again runs the hook again and finishes the ship, and exits 130, 143 or
+129; one during the hook stops the hook's process group first. Step 6b's
+lines that cannot be written are dropped, so the hook runs whoever is left
+to read them, and the ship stops at Step 7's first line instead.
 
 Release hooks
 -------------
@@ -126,10 +190,15 @@ not used`` line per lower-tier copy the resolved hook hides, and enforces
 with ``PGAI_TARGET_VERSION``, ``PGAI_PROJECT_NAME``, ``PGAI_PROJECT_ROOT``,
 ``PGAI_DEV_TREE_PATH``, ``PGAI_RC_BRANCH`` and ``PGAI_KANBAN_ROOT`` set, its
 stdout and stderr merged and each line prefixed ``[hook <name>]``. The
+pre-squash hook is resolved with the RC branch (an in-repo or relative
+configured hook is read from that branch; the library's copy is removed
+after the hook ran) and runs with it checked out; the pre-tag and post-tag
+hooks are resolved from, and run on, main. The
 resolver and the hook each run in their own process group under kanban.cfg
-``[release] hook_timeout_seconds`` (default 900); a hook past the limit has
-its group stopped and fails with rc=124, taking its phase's failed-hook path
-below. A HALT
+``[release] hook_timeout_seconds`` (default 900). A hook is over when its own
+process exits; a process it left behind is neither waited for nor stopped.
+A hook still running past the limit has its group stopped and fails with
+rc=124, taking its phase's failed-hook path below. A HALT
 (a required hook that is absent, a pre-squash or pre-tag hook that is not
 executable, a failing pre-squash hook) prints the dual-channel block between
 ``[ship-rc] HALT`` and ``HALT: ship-rc.sh stopped.`` and records it in the
@@ -159,7 +228,7 @@ taken from any of them.
   exactly as for ``no-push``.
 
 A project that does not push skips every remote step: the remote branch
-check, the fetch, the fast-forward from the remote, the push of main and
+check, the fetch, taking the remote's main in, the push of main and
 tags and the remote branch delete. Each skipped step prints
 ``[push_to_remote=false] skipping <remote> <kind> for <project>: <command>``,
 so the output shows that nothing reached a remote.
@@ -184,7 +253,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import datetime
 import errno
+import functools
 import os
 import pathlib
 import re
@@ -194,13 +265,17 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, NoReturn
 
 from pgai_agent_kanban.cm import approval_gate as _approval_gate
+from pgai_agent_kanban.cm import bundle_family as _bundle_family
 from pgai_agent_kanban.cm import cancel as _cancel
 from pgai_agent_kanban.cm import fixed_in_writeback as _fixed_in_writeback
+from pgai_agent_kanban.cm import remote_main as _remote_main
 from pgai_agent_kanban.cm import unwind as _unwind
 from pgai_agent_kanban.cm import write_rc_state
+from pgai_agent_kanban.cm.ignored_files import kept_through_release
+from pgai_agent_kanban.cm.release_lock import held_release_lock
 from pgai_agent_kanban.halt_after import parse_token as _parse_halt_after_token
 from pgai_agent_kanban.halt_after import rc_gate as _halt_after_gate
 from pgai_agent_kanban.halt_after.token import describe_token as _describe_halt_after_token
@@ -211,12 +286,13 @@ from pgai_agent_kanban.lib import refusal_ledger
 from pgai_agent_kanban.lib.bounded_run import parse_timeout_seconds, run_in_process_group
 from pgai_agent_kanban.lib.branch_prefix import release_tag_name
 from pgai_agent_kanban.lib.hook_timeout import hook_timeout_default_seconds
-from pgai_agent_kanban.lib.error_contract import format_error_contract
+from pgai_agent_kanban.lib.error_contract import format_error_contract, record_refusal_text
 from pgai_agent_kanban.lib.stdio import write_stderr as _write_stderr
 from pgai_agent_kanban.lib.stdio import write_stdout as _write_stdout
 from pgai_agent_kanban.ops import resolve as ops_resolve
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.ops.errors import Ambiguous, CliRefusal, NotFound, OpsError
+from pgai_agent_kanban.overwatch import inbox as _inbox
 
 __all__ = [
     "CLI_VERBS",
@@ -243,20 +319,27 @@ _TREE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _HOOK_LIB_DIR = _TREE_ROOT / "scripts" / "lib"
 
 # Resolves one hook phase through the shared release-hook library and hands
-# the answer back on the file descriptor named by $2: "path\0<path>\0", or
+# the answer back on the file descriptor named by $2:
+# "path\0<path>\0<temp>\0<fix>\0" (<temp> is 1 when <path> is a copy the
+# library read from a branch, which the caller removes after the hook ran;
+# <fix> is the library's cm_hook_fix_text clause for a failure of the hook,
+# naming for a hook kept in the repository its path there and the branch
+# named by $3 to commit the fix on), or
 # "halt\0<error>\0<message>\0<remedy>\0" when the library halts the release.
 # Exit 72 means the library refused a resolved hook that is not executable
 # (its remedy block is already on stderr); exit 70 means it could not be
 # loaded.
 _HOOK_RESOLVER = (
-    'lib_dir="$1"; result_fd="$2"; shift 2\n'
+    'lib_dir="$1"; result_fd="$2"; fix_branch="$3"; shift 3\n'
     'source "$lib_dir/project_paths.sh" || exit 70\n'
     'source "$lib_dir/cm_release_hooks.sh" || exit 70\n'
     "set -uo pipefail\n"
     'cm_halt() { printf "halt\\0%s\\0%s\\0%s\\0" "$1" "$2" "$3" >&"$result_fd"; exit 71; }\n'
     'CM_RESOLVED_HOOK_PATH=""\n'
     'cm_resolve_and_enforce_hook "$@" || exit 72\n'
-    'printf "path\\0%s\\0" "$CM_RESOLVED_HOOK_PATH" >&"$result_fd"\n'
+    'cm_hook_fix_text "$CM_RESOLVED_HOOK_PATH" "$fix_branch"\n'
+    'printf "path\\0%s\\0%s\\0%s\\0" "$CM_RESOLVED_HOOK_PATH" "${CM_RESOLVED_HOOK_IS_TEMP:-0}" '
+    '"$CM_HOOK_FIX_STEPS" >&"$result_fd"\n'
 )
 _HOOK_LIB_UNAVAILABLE = 70
 _HOOK_LIB_HALTED = 71
@@ -389,6 +472,21 @@ def _field_as_written(path: pathlib.Path, heading: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _dropping_unwritable(writer: Writer) -> Writer:
+    """*writer*, made to drop text it cannot write instead of raising.
+
+    Text is dropped when the stream is closed or missing, the terminal has
+    gone or the reader of a pipe has gone (``OSError``, ``ValueError`` on a
+    closed file, ``AttributeError`` on a ``None`` stream).
+    """
+
+    def write(text: str) -> None:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            writer(text)
+
+    return write
+
+
 class _Git:
     """The git steps of a ship, with output passed through to *out* / *err*."""
 
@@ -396,6 +494,15 @@ class _Git:
         self.repo = repo
         self.out = out
         self.err = err
+
+    def dropping_unwritable(self) -> _Git:
+        """The same steps, with writers that drop text that cannot be written.
+
+        The steps that put main back after a stop, and Step 6b, use it, so
+        they run to the end when nobody can receive their messages any more:
+        after a closed terminal, or once the reader of a pipe has gone.
+        """
+        return _Git(self.repo, _dropping_unwritable(self.out), _dropping_unwritable(self.err))
 
     def quiet(self, *args: str) -> subprocess.CompletedProcess:
         """Run a probe whose output is discarded."""
@@ -422,16 +529,40 @@ class _Git:
     def step(self, description: str, *args: str) -> None:
         """Run a step whose output is shown; a failure stops the ship."""
         if self.shown(*args) != 0:
-            # BLOCK-WORTHY (docs/blocking-site-census.md): every named git
-            # step stops the release at the first failure rather than run the
-            # next step on an unknown repository state.
-            # CENSUS-ANCHOR: ship-rc-git-step-failure-01
-            raise ShipRcError(
-                "ship_rc.git_failed",
-                f"\nERROR: git operation failed at step: {description}\n"
-                "Halting before any further git operations.\n"
-                "Recover manually by inspecting git state and re-running, or revert as needed.\n",
-            )
+            self.failed(description)
+
+    def read(self, description: str, *args: str) -> str:
+        """Run a step whose stdout is returned rather than shown; a failure shows stderr and stops the ship."""
+        done = _cancel._run_git(self.repo, list(args))
+        if done.returncode != 0:
+            if done.stderr:
+                self.err(done.stderr)
+            self.failed(description)
+        return done.stdout
+
+    def failed(self, description: str) -> NoReturn:
+        """Stop the ship at the git step *description*."""
+        # BLOCK-WORTHY (docs/blocking-site-census.md): every named git
+        # step stops the release at the first failure rather than run the
+        # next step on an unknown repository state.
+        # CENSUS-ANCHOR: ship-rc-git-step-failure-01
+        raise ShipRcError(
+            "ship_rc.git_failed",
+            f"\nERROR: git operation failed at step: {description}\n"
+            "Halting before any further git operations.\n"
+            "Recover manually by inspecting git state and re-running, or revert as needed.\n",
+        )
+
+
+def _status_records(git: _Git) -> list[str]:
+    """``git status`` as one ``XY <path>`` record per path, the path never quoted.
+
+    ``-z`` keeps git from quoting a name with a space, a quote or a non-ASCII
+    letter; ``--no-renames`` keeps a rename from adding a second record that
+    holds only the old name.
+    """
+    status = _cancel._run_git(git.repo, ["status", "--porcelain", "-z", "--no-renames"])
+    return [record for record in status.stdout.split("\0") if record]
 
 
 def _resolve_modify_delete_conflicts(git: _Git, say: Callable[..., None], squash_label: str, rc_branch: str) -> int:
@@ -447,13 +578,9 @@ def _resolve_modify_delete_conflicts(git: _Git, say: Callable[..., None], squash
         found, 2 when git showed no unmerged path or one was left over.
     """
     say("[ship-rc] Squash produced conflicts; inspecting git status...")
-    status = _cancel._run_git(git.repo, ["status", "--porcelain"])
-    porcelain = (status.stdout + status.stderr).rstrip("\n")
     has_content = False
     resolutions: list[tuple[str, str]] = []
-    for line in porcelain.split("\n"):
-        if not line:
-            continue
+    for line in _status_records(git):
         code, path = line[:2], line[3:]
         if code == "UU":
             has_content = True
@@ -484,11 +611,7 @@ def _resolve_modify_delete_conflicts(git: _Git, say: Callable[..., None], squash
             git.shown("add", "--", path)
             say(f"cm-release: auto-resolved modify/delete: {path} (took {rc_branch}'s version)")
 
-    remaining = [
-        line
-        for line in _cancel._run_git(git.repo, ["status", "--porcelain"]).stdout.splitlines()
-        if _UNMERGED_RE.match(line)
-    ]
+    remaining = [line for line in _status_records(git) if _UNMERGED_RE.match(line)]
     if remaining:
         git.err("[ship-rc] ERROR: U entries remain after auto-resolve attempt:\n")
         git.err("\n".join(remaining) + "\n")
@@ -514,6 +637,11 @@ def _stop_on_signal(signum: int, _frame: Any) -> None:
     raise SystemExit(128 + signum)
 
 
+def _is_stop(exc: SystemExit) -> bool:
+    """Whether *exc* is the exit :func:`_stop_on_signal` raised for a stop signal (130, 143 or 129)."""
+    return exc.code in tuple(128 + sig for sig in _STOP_SIGNALS)
+
+
 def _route_stop_signals() -> dict[int, Any]:
     """Route each stop signal to :func:`_stop_on_signal`; return the handlers replaced.
 
@@ -532,8 +660,22 @@ def _route_stop_signals() -> dict[int, Any]:
     return replaced
 
 
+def _tagged_by_this_ship(git: _Git, main_branch: str, main_sha: str, release_tag: str) -> bool:
+    """Whether this ship cut *release_tag*: its commit is local *main_branch*'s head, and that head is not *main_sha*.
+
+    A tag of that name anywhere else -- one a fetch brought in from the
+    remote or another clone made -- is not this ship's.
+    """
+    tagged = git.quiet("rev-parse", "--verify", "--quiet", f"refs/tags/{release_tag}^{{commit}}").stdout.strip()
+    head = git.quiet("rev-parse", "--verify", "--quiet", f"refs/heads/{main_branch}").stdout.strip()
+    return bool(tagged) and tagged == head and head != main_sha
+
+
 def _restore_untagged_main(git: _Git, main_branch: str, main_sha: str, release_tag: str) -> None:
-    """Return local *main_branch* to *main_sha* unless *release_tag* already exists.
+    """Return local *main_branch* to *main_sha* unless this ship already cut *release_tag*.
+
+    Whether it did is :func:`_tagged_by_this_ship`'s answer: a tag of that
+    name it did not cut leaves main rolled back all the same.
 
     Matches ``cm/release.sh``'s exit rollback: abort any merge in progress,
     then ``git reset --hard`` to the commit main held before the squash, so
@@ -541,7 +683,7 @@ def _restore_untagged_main(git: _Git, main_branch: str, main_sha: str, release_t
     behind. The RC branch and release-state.md are not touched before the
     tag, so nothing else needs restoring. Every line goes to *git.err*.
     """
-    if git.quiet("rev-parse", "--verify", "--quiet", f"refs/tags/{release_tag}").returncode == 0:
+    if _tagged_by_this_ship(git, main_branch, main_sha, release_tag):
         return
     if not main_sha:
         git.err(
@@ -577,7 +719,8 @@ def _main_restored_unless_tagged(git: _Git, main_branch: str, main_sha: str, rel
     SIGINT, SIGTERM or SIGHUP (routed to an exit for the block's duration).
     A further stop signal during the rollback is ignored so it finishes;
     the handlers in place before the block are restored after it, and the
-    stop is re-raised unchanged.
+    stop is re-raised unchanged. The rollback's lines that cannot be
+    written are dropped, so it runs to the end whoever is left to read them.
     """
     replaced = _route_stop_signals()
     try:
@@ -585,11 +728,166 @@ def _main_restored_unless_tagged(git: _Git, main_branch: str, main_sha: str, rel
     except BaseException:
         for sig in replaced:
             signal.signal(sig, signal.SIG_IGN)
-        _restore_untagged_main(git, main_branch, main_sha, release_tag)
+        _restore_untagged_main(git.dropping_unwritable(), main_branch, main_sha, release_tag)
         raise
     finally:
         for sig, handler in replaced.items():
             signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
+def _back_on_main(git: _Git, main_branch: str, main_sha: str) -> None:
+    """Check out *main_branch* again and make sure it is at *main_sha*, where Step 3 left it.
+
+    A checkout the pre-squash hook's uncommitted changes block is repeated
+    with ``--force`` (those changes are discarded; what the hook committed
+    stays on the RC branch). A main the hook moved is reset to *main_sha*.
+    Each correction is a warning on *git.err*.
+
+    Raises:
+        ShipRcError: main could not be checked out even with ``--force``.
+    """
+    git.out(f"[Step 3b] Checking out {main_branch} again...\n")
+    if git.shown("checkout", main_branch) != 0:
+        git.err(
+            f"[ship-rc] WARNING: git checkout {main_branch} failed after the pre-squash hook; checking it out "
+            "with --force, which discards the changes the hook left uncommitted.\n"
+        )
+        git.step(f"git checkout --force {main_branch}", "checkout", "--force", main_branch)
+    head = git.quiet("rev-parse", "--verify", "HEAD").stdout.strip()
+    if main_sha and head != main_sha:
+        git.err(
+            f"[ship-rc] WARNING: {main_branch} moved while the pre-squash hook ran; resetting it to "
+            f"{main_sha[:7]}, the commit Step 3 left it at.\n"
+        )
+        git.step(f"git reset --hard {main_sha}", "reset", "--hard", main_sha)
+
+
+@contextlib.contextmanager
+def _on_rc_branch(git: _Git, rc_branch: str, main_branch: str, main_sha: str) -> Iterator[None]:
+    """Run the block with *rc_branch* checked out, then check out *main_branch* again at *main_sha*.
+
+    ``cm/release.sh`` runs its pre-squash hook with the RC branch checked
+    out, so what the hook commits is part of the RC and of the squash; this
+    does the same for ship-rc. A linked worktree on *rc_branch* is detached
+    first (:func:`_free_rc_branch`), so git does not refuse the checkout.
+    Main is checked out again whatever the block does -- a failing hook, an
+    error or a SIGINT, SIGTERM or SIGHUP (routed to an exit for the block's
+    duration, as the squash-to-tag window routes them) -- before the stop
+    goes on. The checkout's lines that cannot be
+    written are dropped, so main is checked out whoever is left to read them.
+    """
+    replaced = _route_stop_signals()
+    try:
+        say = lambda line: git.out(line + "\n")  # noqa: E731 -- local one-liner
+        _free_rc_branch(git, rc_branch, say, git.err, step="3b", stuck=f"git checkout {rc_branch} stops on it")
+        git.out(f"[Step 3b] Checking out {rc_branch} to run the pre-squash hook on it...\n")
+        git.step(f"git checkout {rc_branch}", "checkout", rc_branch)
+        yield
+    except BaseException:
+        for sig in replaced:
+            signal.signal(sig, signal.SIG_IGN)
+        with contextlib.suppress(ShipRcError):
+            _back_on_main(git.dropping_unwritable(), main_branch, main_sha)
+        raise
+    else:
+        _back_on_main(git.dropping_unwritable(), main_branch, main_sha)
+    finally:
+        for sig, handler in replaced.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
+# ---------------------------------------------------------------------------
+# An unfinished ship: tagged, not closed
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _UnfinishedShip:
+    """A ship of this version that tagged main but stopped before closing the release.
+
+    Attributes:
+        local_rc:  The RC branch still exists locally (Step 9 deletes it).
+        remote_rc: The RC branch still exists on the remote (Step 8 deletes it).
+    """
+
+    local_rc: bool
+    remote_rc: bool
+
+
+def _unfinished_ship(
+    ctx: OpsContext,
+    project: str,
+    version: str,
+    git: _Git,
+    *,
+    main_branch: str,
+    rc_branch: str,
+    release_tag: str,
+    remote: str,
+    push: bool,
+) -> _UnfinishedShip | None:
+    """Whether the existing *release_tag* is this RC's own ship, stopped after the tag; None when it is not.
+
+    It is when all of these hold:
+
+    1. release-state.md's Active RC is *version*, ``none`` or absent (the
+       values a ship may start with);
+    2. the tag is on local *main_branch*: its commit is main's head or an
+       ancestor of it (a pre-tag hook may have committed after the squash,
+       and a main that moved on the remote may since have been merged);
+    3. the squash is found: while *rc_branch* exists locally, a commit among
+       ``<rc_branch>..<tag>`` whose subject is ``Release <version>`` and
+       whose tree equals the RC branch's (so an RC that gained a commit after
+       the squash does not match); once the local branch is gone, the
+       release was closed unless Active RC is still *version*, and the tag's
+       first-parent history must hold a ``Release <version>`` commit;
+    4. (for a project that pushes) the remote's *rc_branch*, if it is still
+       there, holds no commit the local one lacks; when the local branch is
+       gone, the remote one is gone too.
+
+    A remote that cannot be asked answers None. Only read-only git commands run.
+    """
+    release_state = ctx.release_state_path(project)
+    try:
+        active = _field_as_written(release_state, "Active RC") if release_state.is_file() else ""
+    except (OSError, ValueError):
+        return None
+    if active not in ("", "none", version):
+        return None
+    tagged = git.quiet("rev-parse", "--verify", "--quiet", f"refs/tags/{release_tag}^{{commit}}").stdout.strip()
+    head = git.quiet("rev-parse", "--verify", "--quiet", f"refs/heads/{main_branch}").stdout.strip()
+    if not tagged or not head or git.quiet("merge-base", "--is-ancestor", tagged, head).returncode != 0:
+        return None
+    subject = f"Release {version}"
+    rc_ref = f"refs/heads/{rc_branch}"
+    local_rc = git.quiet("rev-parse", "--verify", "--quiet", rc_ref).returncode == 0
+    if local_rc:
+        listed = git.quiet("log", "--format=%H%x09%s", f"{rc_ref}..{tagged}", "--")
+        candidates = [line.partition("\t") for line in listed.stdout.splitlines()]
+        if listed.returncode != 0 or not any(
+            title == subject and git.quiet("diff", "--quiet", rc_ref, sha, "--").returncode == 0
+            for sha, _tab, title in candidates
+        ):
+            return None
+    else:
+        if active != version:
+            return None
+        listed = git.quiet("log", "--first-parent", "--format=%s", "-F", f"--grep={subject}", tagged, "--")
+        if subject not in listed.stdout.splitlines():
+            return None
+    remote_rc = False
+    if push:
+        listed = git.quiet("ls-remote", "--exit-code", "--heads", remote, rc_ref)
+        if listed.returncode == 0:
+            remote_rc = True
+            words = listed.stdout.split()
+            if not local_rc or not words:
+                return None
+            if git.quiet("merge-base", "--is-ancestor", words[0], rc_ref).returncode != 0:
+                return None
+        elif listed.returncode != 2:
+            return None
+    return _UnfinishedShip(local_rc, remote_rc)
 
 
 # ---------------------------------------------------------------------------
@@ -609,6 +907,8 @@ class _Release:
     project_root: pathlib.Path
     # None: read kanban.cfg [release] hook_timeout_seconds at each hook call.
     hook_timeout_seconds: int | None = None
+    # Hook copies the library read from the RC branch: removed once they ran.
+    materialized_hooks: set[str] = dataclasses.field(default_factory=set)
 
 
 def resolve_hook_timeout_seconds(kanban_root: str | os.PathLike[str], warn_raw: Writer) -> int:
@@ -772,16 +1072,30 @@ def _halt(release: _Release, error: str, message: str, remedy: str) -> ShipRcErr
     )
 
 
-def _resolve_hook(release: _Release, phase: str, say_raw: Writer, warn_raw: Writer) -> tuple[str | None, bool]:
+def _resolve_hook(release: _Release, phase: str, say_raw: Writer, warn_raw: Writer) -> tuple[str | None, bool, str]:
     """Resolve *phase*'s hook through the shared release-hook library.
+
+    The pre-squash hook is resolved with the RC branch, as ``cm/release.sh``
+    resolves it, so an in-repo hook or a relative configured hook is read
+    from that branch; the copy the library makes of it is recorded in
+    *release*'s ``materialized_hooks`` for :func:`_hook_phase` to remove. The
+    pre-tag and post-tag hooks are resolved from the checkout.
+
+    A hook kept in the repository is fixed by a commit on the RC branch
+    whichever phase it is: the pre-squash hook is read from that branch, and
+    the pre-tag hook from main after the squash, which a failed pre-tag hook
+    rolls back. The fix clause the library builds names its repository path,
+    the RC branch and the commit step; for any other hook it names the
+    hook's own path.
 
     The library's resolution line, and any ``also found, not used`` lines
     after it, go to *say_raw* unchanged, and any remedy block to *warn_raw*.
 
     Returns:
-        ``(path, executable_ok)``: the resolved hook path (None when none is
-        configured) and False when the library refused a resolved hook that
-        is not executable.
+        ``(path, executable_ok, fix)``: the resolved hook path (None when
+        none is configured), False when the library refused a resolved hook
+        that is not executable, and the clause a failure's remedy uses to
+        say which file to fix and where the fix lands (``""`` with no path).
 
     Raises:
         ShipRcError: the library halted the release (a required hook is
@@ -802,10 +1116,12 @@ def _resolve_hook(release: _Release, phase: str, say_raw: Writer, warn_raw: Writ
                     "cm-release-hook-resolver",
                     str(_HOOK_LIB_DIR),
                     str(write_fd),
+                    release.rc_branch,
                     release.project,
                     phase,
                     str(release.project_root / "hooks"),
                     release.repo,
+                    release.rc_branch if phase == "pre-squash" else "",
                 ],
                 timeout_seconds=seconds,
                 capture_output=True,
@@ -834,7 +1150,7 @@ def _resolve_hook(release: _Release, phase: str, say_raw: Writer, warn_raw: Writ
     if done.returncode == _HOOK_LIB_HALTED and fields[0] == "halt" and len(fields) >= 4:
         raise _halt(release, fields[1], fields[2], fields[3])
     if done.returncode == _HOOK_NOT_EXECUTABLE:
-        return None, False
+        return None, False, ""
     if done.returncode != 0 or fields[0] != "path":
         how = (
             f"within {seconds}s (kanban.cfg [release] {HOOK_TIMEOUT_KEY}; its process group was stopped)"
@@ -855,7 +1171,11 @@ def _resolve_hook(release: _Release, phase: str, say_raw: Writer, warn_raw: Writ
             )
             + "\n",
         )
-    return (fields[1] or None), True
+    path = fields[1] or None
+    if path and len(fields) > 2 and fields[2] == "1":
+        release.materialized_hooks.add(path)
+    fix = fields[3] if path and len(fields) > 3 else ""
+    return path, True, fix
 
 
 def _run_hook(release: _Release, name: str, path: str, say_raw: Writer, warn_raw: Writer) -> int:
@@ -866,9 +1186,11 @@ def _run_hook(release: _Release, name: str, path: str, say_raw: Writer, warn_raw
     merged and each line prefixed ``[hook <name>] ``.
 
     The hook runs in its own process group under kanban.cfg ``[release]
-    hook_timeout_seconds``. Past the limit the whole group -- a daemon the
-    hook forked included -- is stopped, a warning names the limit, and the
-    hook reports HOOK_TIMEOUT_EXIT, so the phase takes its failed-hook path.
+    hook_timeout_seconds``. It is over when its own process exits: a process
+    it left behind is neither waited for nor stopped. Past the limit, while
+    the hook itself still runs, the whole group -- a daemon the hook forked
+    included -- is stopped, a warning names the limit, and the hook reports
+    HOOK_TIMEOUT_EXIT, so the phase takes its failed-hook path.
     """
     say = lambda line: say_raw(line + "\n")  # noqa: E731 -- local one-liner
     if not os.path.isfile(path):
@@ -925,11 +1247,46 @@ def _run_hook(release: _Release, name: str, path: str, say_raw: Writer, warn_raw
     return code
 
 
+def _checked_out_branch(repo: str) -> str:
+    """The branch checked out in *repo*, or ``""`` when a detached commit is."""
+    return _cancel._run_git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"]).stdout.strip()
+
+
+def _check_out_again(repo: str, name: str, branch: str, warn_raw: Writer) -> bool:
+    """Check *branch* out again in *repo* when hook *name* left something else checked out.
+
+    A plain checkout, and ``--force`` only when git refuses it (ship-rc
+    refuses a tree with uncommitted changes, so what ``--force`` drops can
+    only be what the hook left), as :func:`_back_on_main` does. One warning
+    names the hook and what it left. Nothing is done when *branch* is empty
+    (a detached commit was checked out before the hook) or still checked
+    out. Returns False, after a second warning, when *branch* cannot be
+    checked out again.
+    """
+    left = _checked_out_branch(repo)
+    if not branch or left == branch:
+        return True
+    if not left:
+        head = _cancel._run_git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        left = f"a detached commit ({head})"
+    back = _cancel._run_git(repo, ["checkout", "--quiet", branch]).returncode == 0
+    back = back or _cancel._run_git(repo, ["checkout", "--quiet", "--force", branch]).returncode == 0
+    warn_raw(f"[ship-rc] WARNING: hook {name} left {left} checked out; checking out {branch} again.\n")
+    if not back:
+        warn_raw(
+            f"[ship-rc] WARNING: {branch} could not be checked out again after hook {name}; "
+            "the hook counts as failed.\n"
+        )
+    return back
+
+
 def _hook_phase(
     release: _Release,
     phase: str,
     say_raw: Writer,
     warn_raw: Writer,
+    *,
+    around_run: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
 ) -> None:
     """Resolve and run *phase*'s hook with the stop rules of that phase.
 
@@ -937,9 +1294,17 @@ def _hook_phase(
     pre-tag:    a hook that is not executable is a HALT; one that fails
                 stops the ship.
     post-tag:   a hook that is not executable, or fails, is a warning.
+
+    *around_run*, when given, is entered just before a resolved, runnable
+    hook runs and left just after, before its outcome is acted on (the
+    pre-squash hook runs with the RC branch checked out). Inside it, the
+    branch checked out before the hook is checked out again after it, even
+    when a stop signal ends the run (:func:`_check_out_again`); a hook after
+    which it cannot be counts as failed. A copy of the hook the library read
+    from a branch is removed once the hook has run.
     """
     name = f"cm-release-{phase}"
-    path, executable = _resolve_hook(release, phase, say_raw, warn_raw)
+    path, executable, fix = _resolve_hook(release, phase, say_raw, warn_raw)
     if not executable:
         if phase == "post-tag":
             warn_raw(
@@ -957,9 +1322,23 @@ def _hook_phase(
         )
     if not path:
         return
-    code = _run_hook(release, name, path, say_raw, warn_raw)
+    runnable = os.path.isfile(path) and os.access(path, os.X_OK)
+    try:
+        with around_run() if around_run is not None and runnable else contextlib.nullcontext():
+            branch = _checked_out_branch(release.repo) if runnable else ""
+            code = 1
+            try:
+                code = _run_hook(release, name, path, say_raw, warn_raw)
+            finally:
+                if not _check_out_again(release.repo, name, branch, _dropping_unwritable(warn_raw)):
+                    code = code or 1
+    finally:
+        if path in release.materialized_hooks:
+            release.materialized_hooks.discard(path)
+            with contextlib.suppress(OSError):
+                os.unlink(path)
     if code == 0:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
+        if runnable:
             say_raw(f"[ship-rc] hook {name}: completed successfully\n")
         return
     if phase == "post-tag":
@@ -969,19 +1348,349 @@ def _hook_phase(
         f"[ship-rc] ERROR: hook {name} failed (rc={code}), blocking release\n"
         f"[ship-rc] ERROR: see [hook {name}] lines above for the hook's output\n"
     )
+    remedy = (
+        f"Inspect the [hook {name}]-prefixed lines printed above for the hook's own diagnostic output, "
+        f"{fix or f'fix the underlying cause inside {path}'}, then re-run ship-rc.sh."
+    )
     if phase == "pre-squash":
         raise _halt(
             release,
             "ship-rc.pre-squash-hook-failed",
-            f"The {name} hook exited non-zero (rc=1) for {release.version} — the squash cannot proceed safely.",
-            f"Inspect the [hook {name}]-prefixed lines printed above for the hook's own diagnostic output, "
-            "fix the hook, then re-run ship-rc.sh.",
+            f"The {name} hook exited non-zero (rc={code}) for {release.version} — the squash cannot proceed safely.",
+            remedy,
         )
     # BLOCK-WORTHY (docs/blocking-site-census.md): a blocking release hook
     # failing mid-ship is a real stop -- the hook's name varies per phase,
     # so this site is named by its anchor token.
     # CENSUS-ANCHOR: ship-rc-hook-failure-01
-    raise ShipRcError("ship_rc.hook_failed", "")
+    raise ShipRcError("ship_rc.hook_failed", f"[ship-rc] remedy: {remedy}\n")
+
+
+#: The suffix of the file that says a release's post-tag hook phase has not ended.
+POST_TAG_PENDING_SUFFIX = ".post-tag-pending"
+
+
+def _post_tag_pending(release: _Release) -> pathlib.Path:
+    """``<project root>/release-state/<version>.post-tag-pending``: present while Step 6b has not ended."""
+    return release.project_root / "release-state" / f"{release.version}{POST_TAG_PENDING_SUFFIX}"
+
+
+def _mark_post_tag_pending(release: _Release, warn_raw: Writer) -> None:
+    """Write :func:`_post_tag_pending`; a file that cannot be written is a warning."""
+    pending = _post_tag_pending(release)
+    try:
+        pending.parent.mkdir(parents=True, exist_ok=True)
+        pending.write_text(f"{release.version}\n", encoding="utf-8")
+    except OSError as exc:
+        warn_raw(
+            f"[ship-rc] WARNING: could not write {pending} ({exc.strerror or exc}); a stop during the post-tag "
+            "hook will not be repeated by the next run.\n"
+        )
+
+
+def _clear_post_tag_pending(release: _Release, warn_raw: Writer) -> None:
+    """Remove :func:`_post_tag_pending`; a file that cannot be removed is a warning."""
+    pending = _post_tag_pending(release)
+    try:
+        pending.unlink(missing_ok=True)
+    except OSError as exc:
+        warn_raw(
+            f"[ship-rc] WARNING: could not remove {pending} ({exc.strerror or exc}); the next run of this "
+            f"ship would run the post-tag hook again. Remove it with: rm -f {shlex.quote(str(pending))}\n"
+        )
+
+
+@contextlib.contextmanager
+def _post_tag_stops_reported(
+    release: _Release, git: _Git, release_tag: str, tagged: Callable[[], bool]
+) -> Iterator[None]:
+    """Route stop signals for the block; a stop once *release_tag* exists ends it with one line saying so.
+
+    The block holds the tag step and Step 6b together, so no span opens
+    between them in which a stop signal meets the handlers in place before
+    the ship. A SIGINT, SIGTERM or SIGHUP in the block is an exit with the
+    shell's status for it (130, 143, 129); a signal the caller ignores stays
+    ignored, and a block outside the main thread routes nothing. When
+    *tagged* says the tag exists, further stop signals are ignored and one
+    line says the tag exists, nothing was rolled back, and running
+    ship-rc.sh again runs the post-tag hook again and finishes the ship --
+    the pending file (:func:`_post_tag_pending`, written just before the
+    tag) is left for that run. A stop before the tag is reported by the
+    rollback (:func:`_main_restored_unless_tagged`) alone. The line goes
+    through a writer that drops text that cannot be written. The handlers
+    in place before the block are put back after it.
+    """
+    warn_raw = git.dropping_unwritable().err
+    replaced = _route_stop_signals()
+    try:
+        yield
+    except SystemExit as exc:
+        if _is_stop(exc):
+            for sig in replaced:
+                signal.signal(sig, signal.SIG_IGN)
+            if tagged():
+                script = shlex.quote(str(pathlib.Path(release.ctx.kanban_root) / "scripts" / _SCRIPT_NAME))
+                warn_raw(
+                    f"\n[ship-rc] Stopped during the post-tag hook: {release_tag} exists and nothing was rolled "
+                    f"back; run {script} --project {shlex.quote(release.project)} --key "
+                    f"{shlex.quote(release.version)} again to run the post-tag hook again and finish the ship.\n"
+                )
+        raise
+    finally:
+        for sig, handler in replaced.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
+def _post_tag_phase(release: _Release, git: _Git) -> None:
+    """Step 6b: run the post-tag hook so that a stop during it is repeated by the next run.
+
+    Callers run it inside :func:`_post_tag_stops_reported`, which routes
+    SIGINT, SIGTERM and SIGHUP to an exit and reports the stop. A stop
+    signal stops the hook's process group and keeps the pending file
+    (:func:`_post_tag_pending`), so the next run continues the ship from
+    Step 6b. Any other end of the phase -- the hook succeeded, failed or
+    passed its limit, was skipped or not configured, or a required hook is
+    missing -- removes the file. Every line goes through writers that drop
+    text that cannot be written, so a reader that has gone does not end the
+    phase before the hook has run.
+    """
+    git = git.dropping_unwritable()
+    say_raw, warn_raw = git.out, git.err
+    stopped = False
+    try:
+        say_raw("[Step 6b] Running post-tag hook (if present)...\n")
+        _hook_phase(release, "post-tag", say_raw, warn_raw)
+    except SystemExit as exc:
+        stopped = _is_stop(exc)
+        raise
+    finally:
+        if not stopped:
+            _clear_post_tag_pending(release, warn_raw)
+
+
+# ---------------------------------------------------------------------------
+# Closing the RC branch: Steps 7b to 9
+# ---------------------------------------------------------------------------
+
+#: Where Step 9 keeps a local RC branch it may not delete: ``unshipped/<rc branch>-<short sha>``,
+#: outside ``<prefix>rc/*``, so the next release's pre-flight finds one RC branch.
+UNSHIPPED_BRANCH_PREFIX = "unshipped/"
+
+
+def _rc_tip(git: _Git, rc_branch: str) -> str:
+    """The commit local *rc_branch* points at, or ``""`` when there is no such branch."""
+    return git.quiet("rev-parse", "--verify", "--quiet", f"refs/heads/{rc_branch}^{{commit}}").stdout.strip()
+
+
+def _remote_rc_tip(git: _Git, remote: str, rc_branch: str) -> str:
+    """The commit *rc_branch* points at on *remote* (``git ls-remote``), or ``""`` when it is not there.
+
+    Raises:
+        ShipRcError: the remote could not be asked.
+    """
+    ref = f"refs/heads/{rc_branch}"
+    listed = git.read(f"git ls-remote --heads {remote} {ref}", "ls-remote", "--heads", remote, ref)
+    for line in listed.splitlines():
+        sha, _sep, name = line.strip().partition("\t")
+        if name.strip() == ref:
+            return sha.strip()
+    return ""
+
+
+def _shipped_by(git: _Git, tip: str, rc_sha: str) -> bool:
+    """Whether commit *tip* is the squashed RC commit *rc_sha* or an ancestor of it.
+
+    A tip this repository does not have (another clone pushed it) is not.
+    """
+    if not tip or not rc_sha:
+        return False
+    return tip == rc_sha or git.quiet("merge-base", "--is-ancestor", tip, rc_sha).returncode == 0
+
+
+def _free_rc_branch(
+    git: _Git, rc_branch: str, say: Callable[..., None], warn_raw: Writer, *, step: str = "7b", stuck: str = ""
+) -> bool:
+    """Step 7b: detach every linked worktree checked out on *rc_branch*, so Step 9 can delete it.
+
+    ``git checkout --detach`` keeps each worktree's files, uncommitted ones
+    included; a locked worktree is detached like any other. One line names
+    each path. A worktree that cannot be detached -- its folder was deleted
+    by hand, or a merge is in progress in it -- is one warning naming it,
+    and the release closes all the same. Nothing is printed when no worktree
+    holds the branch. Step 3b frees the branch the same way before it checks
+    it out: *step* labels the lines, and *stuck* says in the warning what
+    happens next (by default, that Step 9 keeps the branch under another name).
+
+    Returns:
+        False when a worktree still holds the branch (Step 9 then renames it).
+    """
+    stuck = stuck or f"the release closes all the same, and Step 9 keeps {rc_branch} under another name"
+    freed = True
+    for path in _cancel.pinned_worktrees(git.repo, rc_branch):
+        done = _cancel._run_git(path, ["checkout", "--quiet", "--detach"])
+        if done.returncode == 0:
+            say(f"[Step {step}] Detached the worktree at {path} from {rc_branch}; its files are left as they are.")
+            continue
+        freed = False
+        said = "; ".join(line.strip() for line in f"{done.stdout}{done.stderr}".splitlines() if line.strip())
+        warn_raw(
+            f"[Step {step}] WARNING: the worktree at {path} is checked out on {rc_branch} and could not be detached "
+            f"({said or f'git exited {done.returncode}'}); {stuck}.\n"
+        )
+    return freed
+
+
+def _close_remote_rc_branch(git: _Git, remote: str, rc_branch: str, rc_sha: str, say: Callable[..., None]) -> str:
+    """Step 8: delete *rc_branch* on *remote* when the release holds its tip; return a kept tip, else ``""``.
+
+    The tip is read with ``git ls-remote``. When it is the squashed commit
+    *rc_sha* or an ancestor of it (task merges are local, so a remote branch
+    behind the local one is normal), the branch is deleted with a lease on
+    that tip, so a commit pushed meanwhile is never deleted with it. Any
+    other tip -- a commit another clone pushed, or a rewritten branch -- is
+    kept, with one line naming it.
+
+    Raises:
+        ShipRcError: the remote could not be asked, or refused the delete
+            while the branch still pointed at the tip that was read.
+    """
+    tip = _remote_rc_tip(git, remote, rc_branch)
+    if not tip:
+        say(f"  {rc_branch} is already gone from {remote}.")
+        return ""
+    if _shipped_by(git, tip, rc_sha):
+        lease = f"--force-with-lease=refs/heads/{rc_branch}:{tip}"
+        command = f"git push {lease} {remote} --delete {rc_branch}"
+        if git.shown("push", lease, remote, "--delete", rc_branch) == 0:
+            return ""
+        now = _remote_rc_tip(git, remote, rc_branch)
+        if now == tip:
+            git.failed(command)
+        if not now:
+            say(f"  {rc_branch} is already gone from {remote}.")
+            return ""
+        tip = now
+    say(
+        f"  {rc_branch} kept on {remote}: its tip {tip} is a commit this release does not hold "
+        f"(it squashed {rc_sha or 'an unknown commit'})."
+    )
+    return tip
+
+
+def _close_local_rc_branch(
+    git: _Git, rc_branch: str, rc_sha: str, freed: bool, say: Callable[..., None]
+) -> tuple[str, str]:
+    """Step 9: delete local *rc_branch* while its tip is the squashed commit *rc_sha*; else rename it.
+
+    A tip that is not *rc_sha* (a commit that reached the branch after the
+    squash), or a branch a worktree still holds (*freed* is False), is
+    renamed to ``unshipped/<rc branch>-<short sha>`` with one line naming
+    it: the commit is kept, and the next release's pre-flight finds one RC
+    branch.
+
+    Returns:
+        ``(kept_as, unshipped_tip)``: the name the branch was kept under
+        (``""`` when deleted or gone) and its tip when the release does not
+        hold it (``""`` otherwise).
+    """
+    tip = _rc_tip(git, rc_branch)
+    if not tip:
+        say(f"  {rc_branch} is already gone locally.")
+        return "", ""
+    if tip == rc_sha and freed:
+        git.step(f"git branch -D {rc_branch}", "branch", "-D", rc_branch)
+        return "", ""
+    short = git.quiet("rev-parse", "--short", tip).stdout.strip() or tip[:7]
+    kept_as = f"{UNSHIPPED_BRANCH_PREFIX}{rc_branch}-{short}"
+    git.step(f"git branch -m {rc_branch} {kept_as}", "branch", "-m", rc_branch, kept_as)
+    if tip == rc_sha:
+        say(f"  {rc_branch} is still held by a worktree, so it was renamed to {kept_as} rather than deleted.")
+        return kept_as, ""
+    say(
+        f"  {rc_branch} kept locally as {kept_as}: its tip {tip} is a commit this release does not hold "
+        f"(it squashed {rc_sha or 'an unknown commit'})."
+    )
+    return kept_as, tip
+
+
+def _report_kept_commits(
+    ctx: OpsContext,
+    project: str,
+    version: str,
+    repo: str,
+    rc_branch: str,
+    rc_sha: str,
+    remote: str,
+    kept_remote: str,
+    kept_local: tuple[str, str],
+    say: Callable[..., None],
+    warn_raw: Writer,
+) -> None:
+    """Write one operator inbox entry naming each RC branch kept with a commit the release does not hold.
+
+    The entry is written once (``write_entry --once``); one line names it, or
+    one warning says why it could not be written.
+    """
+    kept = []
+    looks = []
+    if kept_remote:
+        kept.append(f"{remote}/{rc_branch} at {kept_remote}")
+        looks.append(
+            f"git -C {shlex.quote(repo)} fetch {shlex.quote(remote)} {shlex.quote(f'refs/heads/{rc_branch}')} "
+            f"&& git -C {shlex.quote(repo)} log --oneline {rc_sha or version}..FETCH_HEAD"
+        )
+    kept_as, local_tip = kept_local
+    if local_tip:
+        kept.append(f"local branch {kept_as} at {local_tip}")
+        looks.append(f"git -C {shlex.quote(repo)} log --oneline {rc_sha or version}..{shlex.quote(kept_as)}")
+    question = (
+        f"{version} shipped without {' and '.join(kept)}: the commit reached {rc_branch} after the release "
+        f"squashed {rc_sha or 'it'}, so the branch was kept rather than deleted. Ship that work in the next "
+        "release, or discard it?"
+    )
+    meanwhile = (
+        f"{version} was tagged, pushed and closed as usual. The kept branch is left exactly as it was found; "
+        "nothing reads or deletes it."
+    )
+    how_to_answer = f"See the commit: {'; '.join(looks)}. Merge it into the next release, or delete the branch."
+    try:
+        entry = _inbox.write_entry(
+            ctx,
+            project,
+            source=f"rc:{version}",
+            question=question,
+            meanwhile=meanwhile,
+            how_to_answer=how_to_answer,
+            once=True,
+        )
+    except (_inbox.InboxError, OSError) as exc:
+        warn_raw(f"  WARNING: the operator inbox entry naming the kept branch was not written: {exc}\n")
+        return
+    say(f"  Operator inbox {entry.entry_id} names the kept branch and its commit.")
+
+
+def _close_release_record(
+    project_root: pathlib.Path, version: str, say: Callable[..., None], warn_raw: Writer
+) -> None:
+    """Close the release's own record, ``release-state/<version>.json``, as ``cm/release.sh`` does.
+
+    :func:`pgai_agent_kanban.cm.write_rc_state.write_ship` sets ``outcome``
+    to ``shipped`` and ``closed_at`` to now (UTC), keeps every other key, and
+    writes a record with ``rc``, ``closed_at`` and ``outcome`` when there is
+    none; ``release-state/`` is made when it is missing. A record that
+    cannot be written is a warning: the release has already shipped.
+    """
+    record = pathlib.Path(project_root) / "release-state" / f"{version}.json"
+    closed_at = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        write_rc_state.write_ship(str(record), version, closed_at, say=say, warn=lambda line: warn_raw(line + "\n"))
+    except OSError as exc:
+        warn_raw(
+            f"  WARNING: the release record {record} was not closed ({exc.strerror or exc}); "
+            f"the release has shipped. Close it with: python3 -m pgai_agent_kanban.cm.write_rc_state ship "
+            f"{shlex.quote(str(record))} {version} {closed_at}\n"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1021,10 +1730,54 @@ def ship_rc(
             halted or failed, or a git step failed. Nothing after the stopping point was changed; a stop
             before the tag rolled local main back to its pre-ship commit.
         SystemExit: a stop signal arrived between the squash and the tag
-            (128+N, after the rollback).
+            (128+N, after the rollback), or once the tag existed, up to the
+            end of the post-tag hook (128+N, the tag kept; the next run runs
+            that hook again).
+
+    Everything but a dry run holds the project's release lock
+    (:mod:`pgai_agent_kanban.cm.release_lock`) from before its first read
+    of release-state.md or git to its end; another command still holding it
+    after the wait refuses the ship (``ship_rc.release_lock_busy``) with
+    nothing changed.
     """
     say_raw = out or _write_stdout
     warn_raw = err or _write_stderr
+    if dry_run or not _VERSION_RE.match(version):
+        return _ship_rc(
+            ctx, project, version, dry_run=dry_run, repo_root=repo_root, say_raw=say_raw, warn_raw=warn_raw
+        )
+    name = _resolve_project(ctx, project)
+    with held_release_lock(
+        ctx,
+        name,
+        command="ship-rc",
+        verb="ship_rc",
+        rerun=f"{shlex.quote(str(pathlib.Path(ctx.kanban_root) / 'scripts' / _SCRIPT_NAME))} --project "
+        f"{shlex.quote(name)} --key {shlex.quote(version)}",
+        refusal=ShipRcError,
+        say=lambda line: say_raw(line + "\n"),
+    ), contextlib.ExitStack() as guard:
+        return _ship_rc(
+            ctx, name, version, dry_run=False, guard=guard, repo_root=repo_root, say_raw=say_raw, warn_raw=warn_raw
+        )
+
+
+def _ship_rc(
+    ctx: OpsContext,
+    project: str,
+    version: str,
+    *,
+    dry_run: bool,
+    guard: contextlib.ExitStack | None = None,
+    repo_root: str | None,
+    say_raw: Writer,
+    warn_raw: Writer,
+) -> ShipOutcome:
+    """The ship itself (see :func:`ship_rc`); the caller holds the release lock unless *dry_run*.
+
+    With *guard*, the ignored-file guard is entered on it once the checks that read only files have
+    passed, just before the first git command, and is settled when the caller closes *guard*.
+    """
 
     def say(line: str = "") -> None:
         say_raw(line + "\n")
@@ -1063,6 +1816,9 @@ def ship_rc(
     remote = _git_remote_name(ctx, name)
     decision = _cancel.push_decision(ctx, name)
     push = decision.may_push
+    if guard is not None:
+        # Entered only now, so every refusal above starts no process and copies nothing.
+        guard.enter_context(kept_through_release(lambda: (repo, prefix), version, say_raw, warn_raw))
     release = _Release(
         ctx,
         name,
@@ -1092,6 +1848,9 @@ def ship_rc(
         # need a real git repository to ship from.
         # CENSUS-ANCHOR: ship-rc-not-a-repo-01
         raise ShipRcError("ship_rc.refused", f"ERROR: not in a git repository at {repo}\n")
+    # diff-index compares the file times the index holds; refreshed first, a file
+    # whose time alone changed is not counted as changed. Its exit status is not read.
+    git.quiet("update-index", "-q", "--refresh")
     if git.quiet("diff-index", "--quiet", "HEAD", "--").returncode != 0:
         warn_raw("ERROR: working tree is dirty. Commit or stash changes first.\n")
         git.to_err("status", "--short")
@@ -1100,15 +1859,161 @@ def ship_rc(
         # release.
         # CENSUS-ANCHOR: ship-rc-dirty-worktree-01
         raise ShipRcError("ship_rc.refused", "")
-    if git.quiet("rev-parse", "--verify", f"refs/tags/{release_tag}").returncode == 0:
+    unfinished = None
+    tag_exists = git.quiet("rev-parse", "--verify", f"refs/tags/{release_tag}").returncode == 0
+    if tag_exists:
+        unfinished = _unfinished_ship(
+            ctx,
+            name,
+            version,
+            git,
+            main_branch=main_branch,
+            rc_branch=rc_branch,
+            release_tag=release_tag,
+            remote=remote,
+            push=push,
+        )
+    if tag_exists and unfinished is None:
         # BLOCK-WORTHY (docs/blocking-site-census.md): re-creating an
         # existing tag would fail or silently move it -- refused rather than
-        # risk re-tagging a shipped version.
+        # risk re-tagging a shipped version. This RC's own ship, stopped
+        # after the tag with the RC merged, is continued instead.
         # CENSUS-ANCHOR: ship-rc-tag-exists-01
         raise ShipRcError("ship_rc.refused", f"ERROR: tag '{release_tag}' already exists locally\n")
 
     _approval_gate_step(ctx, name, version, rc_branch, main_branch, say, warn_raw)
 
+    if unfinished is None:
+        rc_sha = _squash_and_tag(
+            release,
+            git,
+            main_branch=main_branch,
+            release_tag=release_tag,
+            remote=remote,
+            push=push,
+            say=say,
+            skip_remote=skip_remote,
+        )
+        local_rc = remote_rc = True
+    else:
+        hook_pending = _post_tag_pending(release).is_file()
+        say(
+            f"[ship-rc] Continuing an unfinished ship of {version}: {release_tag} is on {main_branch} "
+            f"(Release {version}) and {rc_branch} is merged; Steps 1 to {'6' if hook_pending else '6b'} are skipped."
+        )
+        git.step(f"git checkout {main_branch}", "checkout", main_branch)
+        if hook_pending:
+            with _post_tag_stops_reported(release, git, release_tag, lambda: True):
+                _post_tag_phase(release, git)
+        local_rc, remote_rc = unfinished.local_rc, unfinished.remote_rc
+        # The squash found holds the local RC branch's tree, so its tip
+        # stands for the commit that was squashed.
+        rc_sha = _rc_tip(git, rc_branch) if local_rc else ""
+
+    # The release tag goes by its own explicit ref, never every local tag:
+    # in a repository shared with another release lane, that lane's
+    # unpublished tags stay local.
+    tag_ref = f"refs/tags/{release_tag}"
+    push_command = f"git push {remote} {main_branch} {tag_ref}"
+    say(f"[Step 7] Pushing {main_branch} and {tag_ref} to {remote}...")
+    if push:
+        git.step(push_command, "push", remote, main_branch, tag_ref)
+    else:
+        skip_remote("push", push_command)
+
+    freed = _free_rc_branch(git, rc_branch, say, warn_raw) if local_rc else True
+
+    say(f"[Step 8] Deleting {rc_branch} on {remote}...")
+    kept_remote = ""
+    if not push:
+        skip_remote("push", f"git push {remote} --delete {rc_branch}")
+    elif remote_rc:
+        kept_remote = _close_remote_rc_branch(git, remote, rc_branch, rc_sha, say)
+    else:
+        say(f"  {rc_branch} is already gone from {remote}.")
+
+    say(f"[Step 9] Deleting local branch {rc_branch}...")
+    kept_local = ("", "")
+    if local_rc:
+        kept_local = _close_local_rc_branch(git, rc_branch, rc_sha, freed, say)
+    else:
+        say(f"  {rc_branch} is already gone locally.")
+    if kept_remote or kept_local[1]:
+        _report_kept_commits(
+            ctx, name, version, repo, rc_branch, rc_sha, remote, kept_remote, kept_local, say, warn_raw
+        )
+
+    say("[Post-ship] Reconciling release-state.md...")
+    release_state = ctx.release_state_path(name)
+    _close_release_record(ctx.project_root(name), version, say, warn_raw)
+    _reset_release_state(release_state, version, say, warn_raw)
+    _spend_halt_after(ctx.project_root(name), release_state.parent, say, warn_raw)
+    _promote_release_bundle(ctx.project_root(name), version, say_raw, warn_raw)
+    say("  NOTE: The CM release task (if one exists) is not auto-closed by this script.")
+    say(f"  If a CM task for {version} remains open, mark it DONE manually.")
+    say()
+
+    remote_part = f"kept on {remote} at {kept_remote[:12]}" if kept_remote else ""
+    local_part = f"kept locally as {kept_local[0]}" if kept_local[0] else ""
+    say()
+    say("Release complete.")
+    say(f"  Version:    {version}")
+    say(f"  Tagged as:  {release_tag}  (on {main_branch})")
+    if remote_part or local_part:
+        where = "; ".join(filter(None, (remote_part, local_part)))
+        say(f"  RC branch:  {rc_branch} {where}; every other copy deleted")
+    elif push:
+        say(f"  RC deleted: {rc_branch} (local + {remote})")
+    else:
+        say(f"  RC deleted: {rc_branch} (local; {remote} not touched)")
+    say()
+    say("Summary of what shipped:")
+    say(f"  - {rc_branch} squashed directly to {main_branch} (single-lane squash commit)")
+    say(f"  - Post-squash fidelity gate passed: {rc_branch} and {main_branch} trees are identical")
+    if push:
+        say(f"  - Tag {release_tag} created and pushed")
+    else:
+        say(f"  - Tag {release_tag} created locally (push_to_remote=false: not pushed)")
+    if remote_part or local_part:
+        remote_done = remote_part or (f"deleted from {remote}" if push else f"{remote} not touched")
+        local_done = local_part or "deleted locally"
+        say(f"  - {rc_branch} {remote_done}; {local_done}")
+    elif push:
+        say(f"  - {rc_branch} deleted from {remote} and locally")
+    else:
+        say(f"  - {rc_branch} deleted locally")
+    return ShipOutcome(name, version, rc_branch, main_branch, release_tag, "shipped", push)
+
+
+def _squash_and_tag(
+    release: _Release,
+    git: _Git,
+    *,
+    main_branch: str,
+    release_tag: str,
+    remote: str,
+    push: bool,
+    say: Callable[..., None],
+    skip_remote: Callable[[str, str], None],
+) -> str:
+    """Steps 1 to 6b of a ship: verify, fetch, take the remote's main in, run the pre-squash hook, squash, tag.
+
+    The pre-squash hook runs with the RC branch checked out (:func:`_on_rc_branch`),
+    and main is checked out again at the commit Step 3 left before
+    the squash. Any stop from the squash until the tag exists rolls main back
+    to that commit (:func:`_main_restored_unless_tagged`); a stop signal
+    once the tag exists, up to the end of Step 6b, keeps it and says so in
+    one line (:func:`_post_tag_stops_reported`).
+
+    Returns:
+        The RC branch's commit the squash took (after the pre-squash hook),
+        which Steps 8 and 9 compare the branch's tips with.
+
+    Raises:
+        ShipRcError: a check refused, a hook halted or failed, or a git step failed.
+    """
+    say_raw, warn_raw = git.out, git.err
+    version, rc_branch = release.version, release.rc_branch
     if push:
         say(f"[Step 1] Verifying {rc_branch} exists locally and on {remote}...")
     else:
@@ -1132,115 +2037,112 @@ def ship_rc(
 
     say(f"[Step 2] Fetching {remote} and tags...")
     if push:
-        git.step(f"git fetch {remote} --tags", "fetch", remote, "--tags")
+        # The branches must arrive; the tags come in a second fetch whose
+        # failure -- a tag the remote holds at another commit than the local
+        # one, which git will not overwrite -- is a warning: no later step
+        # needs the remote's other tags, and Step 6 still refuses a release
+        # tag of this name that the fetch brought in.
+        git.step(f"git fetch {remote} --no-tags", "fetch", remote, "--no-tags")
+        tags = git.quiet("fetch", remote, "--tags")
+        if tags.returncode != 0:
+            said = "; ".join(line.strip() for line in f"{tags.stdout}{tags.stderr}".splitlines() if line.strip())
+            warn_raw(
+                f"[Step 2] WARNING: git fetch {remote} --tags failed (exit {tags.returncode}); no local tag was "
+                f"moved and the ship goes on: {said}\n"
+            )
     else:
         skip_remote("fetch", f"git fetch {remote} --tags")
 
     say(f"[Step 3] Checking out {main_branch} and pulling...")
     git.step(f"git checkout {main_branch}", "checkout", main_branch)
-    if push:
-        git.step(f"git pull --ff-only {main_branch}", "merge", "--ff-only", f"{remote}/{main_branch}")
+    if push and git.quiet("rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{main_branch}").returncode != 0:
+        # Step 2 fetched the remote's branches: a remote with no main yet has nothing to
+        # take in, and the push after the tag creates its main.
+        say(f"[Step 3] {remote} has no {main_branch} yet — skipping the merge of {remote}/{main_branch}.")
+    elif push:
+        try:
+            _remote_main.take_in_remote_main(
+                git.repo,
+                remote,
+                main_branch,
+                out=say_raw,
+                err=warn_raw,
+                release=_remote_main.ReleaseToSquash(version, rc_branch, release_tag),
+            )
+        except _remote_main.RemoteMainError as exc:
+            # BLOCK-WORTHY (docs/blocking-site-census.md): the refusal is
+            # remote_main's own (remote-main-*-01); the ship stops before
+            # the squash with main and the working tree as they were.
+            raise ShipRcError(exc.error, exc.text) from exc
     else:
         skip_remote("pull", f"git merge --ff-only {remote}/{main_branch}")
 
+    # main's commit after Step 3: the pre-squash hook leaves main
+    # there, and any stop from the squash until the tag exists rolls local
+    # main back to it.
+    main_sha = git.quiet("rev-parse", "--verify", "HEAD").stdout.strip()
+
     say("[Step 3b] Running pre-squash hook (if present)...")
-    _hook_phase(release, "pre-squash", say_raw, warn_raw)
+    on_rc_branch = functools.partial(_on_rc_branch, git, rc_branch, main_branch, main_sha)
+    _hook_phase(release, "pre-squash", say_raw, warn_raw, around_run=on_rc_branch)
 
     say(f"[Step 4] Squash-merging {rc_branch} into {main_branch}...")
-    # main's commit before the squash: any stop from here until the tag
-    # exists rolls local main back to it.
-    main_sha = git.quiet("rev-parse", "--verify", "HEAD").stdout.strip()
-    with _main_restored_unless_tagged(git, main_branch, main_sha, release_tag):
-        if git.shown("merge", "--squash", rc_branch) != 0:
-            if _resolve_modify_delete_conflicts(git, say, f"{rc_branch} into {main_branch}", rc_branch) != 0:
-                # BLOCK-WORTHY (docs/blocking-site-census.md): a squash conflict
-                # the modify/delete resolver could not clear is stopped rather
-                # than resolved further.
-                # CENSUS-ANCHOR: ship-rc-squash-conflict-01
+    rc_sha = _rc_tip(git, rc_branch)
+    # One routing span from before the squash to the end of Step 6b: a stop
+    # signal once the tag exists -- in the tag step, as its block exits, or
+    # before the hook starts -- is reported as a post-tag stop.
+    tagged = functools.partial(_tagged_by_this_ship, git, main_branch, main_sha, release_tag)
+    with _post_tag_stops_reported(release, git, release_tag, tagged):
+        with _main_restored_unless_tagged(git, main_branch, main_sha, release_tag):
+            if git.shown("merge", "--ff", "--squash", rc_branch) != 0:
+                if _resolve_modify_delete_conflicts(git, say, f"{rc_branch} into {main_branch}", rc_branch) != 0:
+                    # BLOCK-WORTHY (docs/blocking-site-census.md): a squash conflict
+                    # the modify/delete resolver could not clear is stopped rather
+                    # than resolved further.
+                    # CENSUS-ANCHOR: ship-rc-squash-conflict-01
+                    raise ShipRcError(
+                        "ship_rc.squash_conflict",
+                        f"\nERROR: git operation failed at step: git merge --squash {rc_branch}\n"
+                        "Halting before any further git operations.\n"
+                        f"Local {main_branch} was rolled back (above); resolve the conflict on {rc_branch}, "
+                        "then re-run.\n",
+                    )
+
+            say(f"[Step 5] Committing squash on {main_branch}...")
+            # An RC whose files equal main's squashes to nothing; the release commit is
+            # still made, since the continuation and the rollback look for it.
+            git.step(f"git commit ({main_branch} squash)", "commit", "--allow-empty", "-m", f"Release {version}")
+
+            say(f"[Step 5a] Fidelity gate: verifying {rc_branch} tree matches {main_branch} after squash...")
+            if git.quiet("diff", "--quiet", rc_branch, main_branch, "--").returncode == 0:
+                say(f"[Step 5a] Fidelity gate: OK — {rc_branch} and {main_branch} are identical.")
+            else:
+                warn_raw(f"\n[Step 5a] Fidelity gate: DIVERGENCE DETECTED — {rc_branch} and {main_branch} differ:\n")
+                git.to_err("diff", "--stat", rc_branch, main_branch, "--")
+                # BLOCK-WORTHY (docs/blocking-site-census.md): shipping while main
+                # and the RC branch diverge would publish a release that silently
+                # drops or reorders the mid-RC main commits.
+                # CENSUS-ANCHOR: ship-rc-fidelity-gate-divergence-01
                 raise ShipRcError(
-                    "ship_rc.squash_conflict",
-                    f"\nERROR: git operation failed at step: git merge --squash {rc_branch}\n"
-                    "Halting before any further git operations.\n"
-                    f"Local {main_branch} was rolled back (above); resolve the conflict on {rc_branch}, then re-run.\n",
+                    "ship_rc.fidelity_divergence",
+                    f"\nERROR: Post-squash fidelity gate failed for {version}: {main_branch} contains commits\n"
+                    f"not present in {rc_branch}. A commit landed on main mid-RC.\n"
+                    "Operator must inspect the divergent paths shown above and resolve before re-running.\n",
                 )
 
-        say(f"[Step 5] Committing squash on {main_branch}...")
-        git.step(f"git commit ({main_branch} squash)", "commit", "-m", f"Release {version}")
+            say("[Step 5b] Running pre-tag hook (if present)...")
+            _hook_phase(release, "pre-tag", say_raw, warn_raw)
 
-        say(f"[Step 5a] Fidelity gate: verifying {rc_branch} tree matches {main_branch} after squash...")
-        if git.quiet("diff", "--quiet", rc_branch, main_branch).returncode == 0:
-            say(f"[Step 5a] Fidelity gate: OK — {rc_branch} and {main_branch} are identical.")
-        else:
-            warn_raw(f"\n[Step 5a] Fidelity gate: DIVERGENCE DETECTED — {rc_branch} and {main_branch} differ:\n")
-            git.to_err("diff", "--stat", rc_branch, main_branch)
-            # BLOCK-WORTHY (docs/blocking-site-census.md): shipping while main
-            # and the RC branch diverge would publish a release that silently
-            # drops or reorders the mid-RC main commits.
-            # CENSUS-ANCHOR: ship-rc-fidelity-gate-divergence-01
-            raise ShipRcError(
-                "ship_rc.fidelity_divergence",
-                f"\nERROR: Post-squash fidelity gate failed for {version}: {main_branch} contains commits\n"
-                f"not present in {rc_branch}. A commit landed on main mid-RC.\n"
-                "Operator must inspect the divergent paths shown above and resolve before re-running.\n",
-            )
+            say(f"[Step 6] Tagging {release_tag} on {main_branch}...")
+            _mark_post_tag_pending(release, warn_raw)
+            try:
+                git.step(f"git tag {release_tag}", "tag", "--no-sign", release_tag)
+            except ShipRcError:
+                _clear_post_tag_pending(release, git.dropping_unwritable().err)
+                raise
 
-        say("[Step 5b] Running pre-tag hook (if present)...")
-        _hook_phase(release, "pre-tag", say_raw, warn_raw)
-
-        say(f"[Step 6] Tagging {release_tag} on {main_branch}...")
-        git.step(f"git tag {release_tag}", "tag", release_tag)
-
-    say("[Step 6b] Running post-tag hook (if present)...")
-    _hook_phase(release, "post-tag", say_raw, warn_raw)
-
-    # The release tag goes by its own explicit ref, never every local tag:
-    # in a repository shared with another release lane, that lane's
-    # unpublished tags stay local.
-    tag_ref = f"refs/tags/{release_tag}"
-    push_command = f"git push {remote} {main_branch} {tag_ref}"
-    say(f"[Step 7] Pushing {main_branch} and {tag_ref} to {remote}...")
-    if push:
-        git.step(push_command, "push", remote, main_branch, tag_ref)
-    else:
-        skip_remote("push", push_command)
-
-    say(f"[Step 8] Deleting {rc_branch} on {remote}...")
-    if push:
-        git.step(f"git push {remote} --delete {rc_branch}", "push", remote, "--delete", rc_branch)
-    else:
-        skip_remote("push", f"git push {remote} --delete {rc_branch}")
-
-    say(f"[Step 9] Deleting local branch {rc_branch}...")
-    git.step(f"git branch -D {rc_branch}", "branch", "-D", rc_branch)
-
-    say("[Post-ship] Reconciling release-state.md...")
-    release_state = ctx.release_state_path(name)
-    _reset_release_state(release_state, version, say, warn_raw)
-    _spend_halt_after(ctx.project_root(name), ctx.kanban_root, release_state.parent, say, warn_raw)
-    _promote_release_bundle(ctx.project_root(name), version, say_raw, warn_raw)
-    say("  NOTE: The CM release task (if one exists) is not auto-closed by this script.")
-    say(f"  If a CM task for {version} remains open, mark it DONE manually.")
-    say()
-
-    say()
-    say("Release complete.")
-    say(f"  Version:    {version}")
-    say(f"  Tagged as:  {release_tag}  (on {main_branch})")
-    if push:
-        say(f"  RC deleted: {rc_branch} (local + {remote})")
-    else:
-        say(f"  RC deleted: {rc_branch} (local; {remote} not touched)")
-    say()
-    say("Summary of what shipped:")
-    say(f"  - {rc_branch} squashed directly to {main_branch} (single-lane squash commit)")
-    say(f"  - Post-squash fidelity gate passed: {rc_branch} and {main_branch} trees are identical")
-    if push:
-        say(f"  - Tag {release_tag} created and pushed")
-        say(f"  - {rc_branch} deleted from {remote} and locally")
-    else:
-        say(f"  - Tag {release_tag} created locally (push_to_remote=false: not pushed)")
-        say(f"  - {rc_branch} deleted locally")
-    return ShipOutcome(name, version, rc_branch, main_branch, release_tag, "shipped", push)
+        _post_tag_phase(release, git)
+    return rc_sha
 
 
 def _last_released_after_ship(current: str, version: str) -> str:
@@ -1298,27 +2200,24 @@ def _reset_release_state(release_state: pathlib.Path, version: str, say: Callabl
 
 def _spend_halt_after(
     project_root: pathlib.Path,
-    kanban_root: pathlib.Path,
     release_state_root: pathlib.Path,
     say: Callable[..., None],
     warn_raw: Writer,
 ) -> None:
     """Spend a HALT-AFTER sentinel the RC close just satisfied.
 
-    The project's own ``HALT-AFTER`` wins over the kanban root's (the scope
-    rule the wake loop applies). The winning sentinel is evaluated by
+    Only the project's own ``HALT-AFTER`` is spent: HALT-AFTER is for one
+    project, so a file at the kanban root is ignored, as the wake loop
+    ignores it. The sentinel is evaluated by
     :func:`pgai_agent_kanban.halt_after.rc_gate.evaluate` against
-    *release_state_root*'s release-state.md (a root sentinel on every enabled
-    project's); a satisfied drain promotes it to HALT there. Every outcome is
-    narrated and none of them fails the ship: the tag is already cut.
+    *release_state_root*'s release-state.md; a satisfied drain promotes it to
+    HALT there. Every outcome is narrated and none of them fails the ship:
+    the tag is already cut.
     """
     say("[Post-ship] Checking for a HALT-AFTER sentinel to spend at RC close...")
-    scope_root = next(
-        (root for root in (pathlib.Path(project_root), pathlib.Path(kanban_root)) if (root / "HALT-AFTER").is_file()),
-        None,
-    )
-    if scope_root is None:
-        say("  no HALT-AFTER sentinel present at either scope; nothing to spend.")
+    scope_root = pathlib.Path(project_root)
+    if not (scope_root / "HALT-AFTER").is_file():
+        say("  no HALT-AFTER sentinel present in the project; nothing to spend.")
         return
     try:
         raw = (scope_root / "HALT-AFTER").read_text(encoding="utf-8")
@@ -1352,16 +2251,15 @@ def _spend_halt_after(
 
 
 def _release_bundle_file(requirements_dir: pathlib.Path, version: str) -> pathlib.Path | None:
-    """The requirements file that produced RC *version*: the first ``<version>-*.md`` by name.
+    """The requirements file that produced RC *version*: the first live ``<version>-*.md`` by name.
 
     The file ``cm/release.sh`` Step 13c promotes (bundle files and
-    operator-authored requirements files share the naming), or ``None`` when
-    *requirements_dir* holds none.
+    operator-authored requirements files share the naming), found by
+    :func:`pgai_agent_kanban.cm.bundle_family.find_bundle_file`, which leaves
+    out a file an unwind withdrew; ``None`` when *requirements_dir* holds none.
     """
-    if not requirements_dir.is_dir():
-        return None
-    found = sorted(path for path in requirements_dir.glob(f"{version}-*.md") if path.is_file())
-    return found[0] if found else None
+    found = _bundle_family.find_bundle_file(str(requirements_dir), version)
+    return pathlib.Path(found) if found else None
 
 
 def _run_close_helper(argv: list[str], cwd: pathlib.Path, say_raw: Writer, warn_raw: Writer) -> int:
@@ -1480,7 +2378,10 @@ def _cli_main(argv: list[str] | None = None) -> int:
     """Run ``ship_rc`` from the command line (see the module docstring).
 
     Prints the narration to stdout; a refusal's remaining text goes to
-    stderr and the exit code is :func:`ship_exit_code`'s.
+    stderr and the exit code is :func:`ship_exit_code`'s. A refusal whose
+    text carries a dual-channel block is also recorded in the refusal
+    ledger of the ``--project`` it names (a dry run records nothing, as it
+    changes nothing); the printed text is not altered.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] not in CLI_VERBS:
@@ -1491,6 +2392,14 @@ def _cli_main(argv: list[str] | None = None) -> int:
     try:
         ship_rc(ctx, opts.project, opts.key, dry_run=opts.dry_run, repo_root=opts.repo_root or None)
     except ShipRcError as exc:
+        if not opts.dry_run:
+            try:
+                project = ops_resolve.resolve_project_name(ctx, opts.project)
+            except OpsError:
+                project = opts.project
+            # The library's own records use this surface, so re-recording one
+            # of them writes nothing.
+            record_refusal_text(exc.text, project=project, kanban_root=ctx.kanban_root, surface="ship.py:ship_rc")
         if exc.text:
             _write_stderr(exc.text)
         return ship_exit_code(exc)

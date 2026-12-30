@@ -9,7 +9,9 @@
 # Each project tag is rendered in its display_color (truecolor ANSI when the
 # terminal supports it; "[abbr]" fallback in NO_COLOR / TERM=dumb mode). The
 # status keywords are rendered in their mapped status colors so the operator can
-# read the convention directly from the legend without needing external reference.
+# read the convention directly from the legend without needing external reference;
+# running, done and blocked take the board's configured colours (kanban.cfg
+# [dashboard] color_working / color_done / color_blocked).
 # "carried" is shown as the marker carried rows carry ("↻" in colour,
 # "[carried]" in NO_COLOR / TERM=dumb mode).
 #
@@ -25,6 +27,9 @@
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root override
 #   NO_COLOR                            — set non-empty to disable ANSI colors
 #   TERM=dumb                           — also disables ANSI colors
+#   PGAI_DASHBOARD_COLOR_WORKING / _DONE / _BLOCKED
+#                                       — override the running, done and
+#                                         blocked colours
 #   TMUX_PANE                           — set by tmux in a pane; names the
 #                                         window whose board notice is shown
 #
@@ -158,4 +163,5 @@ pp_run_ops pgai_agent_kanban.dashboard.legend \
     --template="${DASHBOARD_LEGEND_TEMPLATE}" \
     --status-keywords="${DASHBOARD_LEGEND_STATUS_KEYWORDS[*]}" \
     --names="$(printf '%s\n' "${PROJ_NAMES[@]+"${PROJ_NAMES[@]}"}")" \
-    --colors="$(printf '%s\n' "${PROJ_COLORS[@]+"${PROJ_COLORS[@]}"}")"
+    --colors="$(printf '%s\n' "${PROJ_COLORS[@]+"${PROJ_COLORS[@]}"}")" \
+    --kanban-root="$KANBAN_ROOT"

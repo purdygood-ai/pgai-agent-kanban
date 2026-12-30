@@ -7,6 +7,8 @@
 #
 # --project <name>   explicit project name (overrides PGAI_PROJECT_NAME env var)
 # --detailed-exit    the cm-open-rc.active-rc-exists refusal exits 8 instead of 1
+# --kanban-root DIR  kanban root to act on, anywhere on the command line;
+#                    consumed by lib/env_bootstrap.sh before the argument loop
 # --help, -h         print full usage and exit 0
 # <version>          must be in format vX.Y.Z (e.g. v0.4.0)
 # [task-id]          optional: the CM agent task ID that invoked this script.
@@ -59,12 +61,21 @@
 #   4a. On a project that does not push, refuses (cm-open-rc.main-branch-missing,
 #       exit 1, nothing changed) when <prefix>main exists neither locally nor
 #       as <remote>/<prefix>main; the remedy is the `git branch` command that
-#       creates it at the tip of the branch the dev tree has checked out
+#       creates it at the tip of the branch the dev tree has checked out.
+#       A pushing project makes the same test after step 5's fetch, under the
+#       same key; its remedy is init-project-git-repo.sh --project <name>
 #   5. git fetch <remote>                    (skipped when push_to_remote=false, and
 #                                              skipped with a narrated line when
 #                                              PGAI_AGENT_ROLE names a role other than
 #                                              cm -- only CM touches the remote)
-#   6. git checkout main && git pull --ff-only    (pull skipped when push_to_remote=false)
+#   6. git checkout main, then bring <remote>/main in (skipped when
+#      push_to_remote=false; pgai_agent_kanban.cm.remote_main): a fast-forward,
+#      or a "Merge <remote>/main into main" commit when local main holds
+#      commits of its own. A conflicting merge is aborted, main and the
+#      working tree are as before, and one operator inbox entry names the
+#      files and the command to run again (a second try adds none); a remote
+#      main that no longer holds commits local main took from it is not
+#      merged. Either stops the open (exit 1, rolled back below)
 #   7. Updates project-scoped release-state.md fields in place (appended blocks kept)
 #      Writes the three RC-tracking fields (Active RC, RC Opened At, RC Opened
 #      By Task) plus the pre-existing Last Released field, read from the file
@@ -94,6 +105,21 @@
 #       below no longer applies once the RC is open.
 #  11. Prints success message and exits 0
 #
+# The operator's ignored files outlast the checkouts and merges: just before
+# Step 6 each ignored file of the dev tree that main, <remote>/main or the RC
+# branch tracks a file in the place of is copied under the dev tree's git
+# folder, and on every exit, after any rollback, a file that is gone is put
+# back with one line and the copy of a file a branch replaced is kept and
+# named in one line (pgai_agent_kanban.cm.ignored_files). Neither changes the
+# exit status, and with no such file neither prints a line.
+#
+# A checkout of Steps 6, 8 and 10, and the rollback's, that git made counts
+# as made when only the repository's post-checkout hook failed: the hook
+# runs as before, one stderr line names it and git's exit status, and the
+# open goes on (lib/git_checkout.sh). A checkout git refused -- a changed
+# file the branch would overwrite, a locked index, unmerged paths -- still
+# stops the open as before.
+#
 # Re-entry (lib/cm/open_rc_resume.sh): an open stopped part way -- killed
 # after its release-state.md write, the branch cut, the measured-pace
 # commit, the per-RC record or the push -- is resumed by re-running it with
@@ -119,7 +145,8 @@
 #
 # On any failure mid-sequence (before Step 10a), the rollback_on_exit trap
 # attempts rollback:
-#   - Deletes rc/<version> from the remote if it was pushed
+#   - Deletes rc/<version> from the remote if this run pushed it, a push a
+#     signal stopped included
 #   - Removes the per-RC record release-state/<version>.json if this run
 #     wrote it, an empty or partial file left by a failed write included; a
 #     record the run never reached is left as it was, and a cancelled record
@@ -128,7 +155,8 @@
 #     refuses the open (cm-open-rc.cancelled-record-not-archived, Needs
 #     Human: yes) before the new record is written, so it stays in its slot
 #     byte for byte and the rollback below never touches it
-#   - Deletes local rc/<version> branch if it was created
+#   - Deletes local rc/<version> branch if this run cut it, a cut a signal
+#     stopped included
 #   - Puts the project-scoped release-state.md fields back as they were at
 #     run start: the field region above the first appended block is taken
 #     from the run-start copy, byte for byte, and every block appended
@@ -167,6 +195,15 @@
 #                       the refusal names the wake's run log, the task's
 #                       logs/open-rc.log (lib/cm/detailed_exit.sh)
 
+# The shared start-up runs before the argument loop so it can consume
+# --kanban-root DIR wherever it sits on the command line and export the root;
+# the loop never sees the option.
+# shellcheck source=../lib/env_bootstrap.sh
+# BLOCK-WORTHY: the prelude refused and printed its own dual-channel block;
+# without the root it names no RC can be opened against the intended install.
+# CENSUS-ANCHOR: open-rc-env-bootstrap-01
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
+
 # --- Argument parsing ---
 # Done before strict mode so error messages are clean.
 PROJECT_ARG=""
@@ -182,6 +219,7 @@ _cm_open_rc_usage() {
   echo "  <version>         RC version to open (required; format: vX.Y.Z)" >&2
   echo "  [task-id]         CM agent task ID logged in release-state.md (optional)" >&2
   echo "  --detailed-exit   the active-RC refusal exits 8 instead of 1" >&2
+  env_bootstrap_kanban_root_help >&2 || true
   echo "  --help, -h        print full usage and exit 0" >&2
 }
 
@@ -203,7 +241,11 @@ Main branch: a project that does not push cuts the RC from its local
 <branch_prefix>main (ai_main with the default prefix). When that branch
 exists neither locally nor as <remote>/<branch_prefix>main, the open refuses
 (cm-open-rc.main-branch-missing) before any checkout and names the
-git branch command that creates it.
+git branch command that creates it. A pushing project whose main branch is
+found neither locally nor among the branches fetched from its remote gets
+the same refusal after the fetch; its remedy is
+init-project-git-repo.sh --project <name>, which creates the branch and
+pushes it.
 
 Measured-pace blocks: right after the rc branch is cut, the README.md and
 HOW_TO.md measured-pace blocks are regenerated from the project's shipped
@@ -244,6 +286,7 @@ Arguments:
   --detailed-exit   the active-RC refusal (another RC is open) exits 8
                     instead of 1; every other status keeps its meaning. For
                     a scripted caller; agents do not pass it.
+$(env_bootstrap_kanban_root_help)
   --help, -h        print this message and exit 0
 
 Project context resolution (highest to lowest precedence):
@@ -321,9 +364,6 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 
-# shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
-
 # A diagnosis session (PGAI_CM_DIAGNOSIS=1) looks into an open the wake
 # already ran, so this run is refused before any project or repository state
 # is read (lib/cm/detailed_exit.sh); --help has already run above.
@@ -384,6 +424,12 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/codegraph_preb
 # shellcheck source=../lib/cm/open_rc_resume.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/open_rc_resume.sh"
 
+# --- Source the checkout that reads where git ended (lib/git_checkout.sh) ---
+# A checkout git made counts as made when only the repository's
+# post-checkout hook failed; one stderr line names the hook.
+# shellcheck source=../lib/git_checkout.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/git_checkout.sh"
+
 # --- Source the repo-lock serialisation (lib/cm/open_rc_lock.sh) ---
 # shellcheck source=../lib/cm/open_rc_lock.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/open_rc_lock.sh"
@@ -403,8 +449,8 @@ PROJECT_NAME="$(pp_require_project_context "${PROJECT_ARG:-}")" || {
   echo "ERROR: project context is required." >&2
   echo "  Set PGAI_PROJECT_NAME=<name> in the environment, or pass --project <name>." >&2
   pgai_emit_error_contract "cm-open-rc.project-required" \
-    "open-rc.sh was given no project (no --project flag and no PGAI_PROJECT_NAME), so $VERSION was not opened and nothing was changed. Name the project to open it for; pgai-agent-kanban in the remedy is an example." \
-    "'$KANBAN_ROOT/scripts/cm/open-rc.sh' --project pgai-agent-kanban '$VERSION'"
+    "open-rc.sh was given no project (no --project flag and no PGAI_PROJECT_NAME), so $VERSION was not opened and nothing was changed. Name the project to open it for.$(pp_registered_projects_note)" \
+    "$(pp_remedy_project writes "" "$(_pp_shell_quote "$KANBAN_ROOT/scripts/cm/open-rc.sh")" --project '{project}' "$(_pp_shell_quote "$VERSION")")"
   # BLOCK-WORTHY: with no project there is no release-state.md to read and
   # no dev tree to cut the RC from; nothing has been read or written.
   # CENSUS-ANCHOR: open-rc-project-required-01
@@ -468,9 +514,9 @@ fi
 # --- Rollback state tracking ---
 # These flags are set as the atomic sequence progresses so that
 # rollback_on_exit knows how far we got and what to undo.
-RC_BRANCH_CREATED=0     # set to 1 after local rc branch created
-RC_BRANCH_PUSHED=0      # set to 1 after rc branch pushed to the remote
-RELEASE_STATE_WRITTEN=0 # set to 1 after project-scoped release-state.md is written
+RC_BRANCH_CREATED=0     # set to 1 just before the local rc branch is cut
+RC_BRANCH_PUSHED=0      # set to 1 just before the rc branch is pushed to the remote
+RELEASE_STATE_WRITTEN=0 # set to 1 just before project-scoped release-state.md is written
 RELEASE_STATE_ORIGINAL="" # populated with original content before we overwrite
 RC_STATE_WRITTEN=0      # set to 1 just before the per-RC record write creates or overwrites the slot
 RC_OPENED=0             # set to 1 once the RC is fully open; nothing after it rolls back
@@ -509,8 +555,16 @@ rollback_on_exit() {
     echo "" >&2
     echo "--- scripts/cm/open-rc.sh FAILED (exit ${exit_code}${step_note}) — attempting rollback ---" >&2
 
-    # Rollback: delete rc branch from the remote if it was pushed
+    # Rollback: delete rc branch from the remote if it was pushed. The flag
+    # is set before the push, so the branch is deleted only when the remote
+    # holds it: ls-remote exits 2 when the remote answered without it (a
+    # refused push), and a remote that does not answer is still tried.
+    local remote_has_branch=0
     if [[ $RC_BRANCH_PUSHED -eq 1 ]]; then
+      git -C "$REPO_ROOT" ls-remote --exit-code --heads "$GIT_REMOTE" "refs/heads/$RC_BRANCH" >/dev/null 2>&1 \
+        || remote_has_branch=$?
+    fi
+    if [[ $RC_BRANCH_PUSHED -eq 1 && $remote_has_branch -ne 2 ]]; then
       echo "  Rolling back: deleting $RC_BRANCH from ${GIT_REMOTE}..." >&2
       if git -C "$REPO_ROOT" push "$GIT_REMOTE" --delete "$RC_BRANCH" >/dev/null 2>&1; then
         echo "  Rolled back: $RC_BRANCH deleted from ${GIT_REMOTE}." >&2
@@ -533,12 +587,14 @@ rollback_on_exit() {
       fi
     fi
 
-    # Rollback: delete local rc branch if it was created. git's own output is
-    # discarded: git fails a command whose stdout it cannot flush (a hung-up
-    # terminal), which would report a deletion that happened as a failure.
-    if [[ $RC_BRANCH_CREATED -eq 1 ]]; then
+    # Rollback: delete local rc branch if it was created. The flag is set
+    # before the cut, so the branch is deleted only when it exists. git's own
+    # output is discarded: git fails a command whose stdout it cannot flush (a
+    # hung-up terminal), which would report a deletion that happened as a failure.
+    if [[ $RC_BRANCH_CREATED -eq 1 ]] && \
+       git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$RC_BRANCH"; then
       echo "  Rolling back: deleting local branch $RC_BRANCH..." >&2
-      if git -C "$REPO_ROOT" checkout "$MAIN_BRANCH" >/dev/null 2>&1 && \
+      if git_checkout --silent "$REPO_ROOT" "$MAIN_BRANCH" && \
          git -C "$REPO_ROOT" branch -D "$RC_BRANCH" >/dev/null 2>&1; then
         echo "  Rolled back: local branch $RC_BRANCH deleted." >&2
       else
@@ -572,6 +628,7 @@ rollback_on_exit() {
 
   jobs -p 2>/dev/null | xargs -r kill 2>/dev/null || true
   wait 2>/dev/null || true
+  [[ -n "${REPO_ROOT:-}" ]] && pp_run_ops pgai_agent_kanban.cm.ignored_files put-back --repo "$REPO_ROOT" --label "[cm-open-rc]"
   # The repo lock this run took (none when it ran under its chain's hold).
   cm_open_rc_release_repo_lock
   exit $exit_code
@@ -797,10 +854,22 @@ fi
 # tree has checked out. A remote-tracking <remote>/<prefix>main is enough:
 # the checkout below creates the local branch from it. A dev tree that is not
 # a git repository is left to the checkout, which names the path itself.
-if [[ "$_CM_PUSH_TO_REMOTE" != "true" ]] && \
-   git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1 && \
-   ! git -C "$REPO_ROOT" rev-parse --verify -q "refs/heads/$MAIN_BRANCH" >/dev/null 2>&1 && \
-   ! git -C "$REPO_ROOT" rev-parse --verify -q "refs/remotes/$GIT_REMOTE/$MAIN_BRANCH" >/dev/null 2>&1; then
+# A pushing project makes the same test after its fetch, below.
+_cm_open_rc_main_branch_missing() {
+  git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1 && \
+    ! git -C "$REPO_ROOT" rev-parse --verify -q "refs/heads/$MAIN_BRANCH" >/dev/null 2>&1 && \
+    ! git -C "$REPO_ROOT" rev-parse --verify -q "refs/remotes/$GIT_REMOTE/$MAIN_BRANCH" >/dev/null 2>&1
+}
+# Refuses with MESSAGE and REMEDY under the one key both kinds of project share.
+_cm_open_rc_refuse_main_branch_missing() {
+  echo "ERROR: branch '$MAIN_BRANCH' does not exist in $REPO_ROOT" >&2
+  pgai_emit_error_contract "cm-open-rc.main-branch-missing" "$1" "$2" "$PROJECT_NAME"
+  # BLOCK-WORTHY: no base branch means there is nothing to cut the RC
+  # branch from; the checkout below would fail after nothing was written.
+  # CENSUS-ANCHOR: open-rc-main-branch-missing-01
+  exit 1
+}
+if [[ "$_CM_PUSH_TO_REMOTE" != "true" ]] && _cm_open_rc_main_branch_missing; then
   if git -C "$REPO_ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1; then
     _main_base="$(git -C "$REPO_ROOT" symbolic-ref -q --short HEAD 2>/dev/null || git -C "$REPO_ROOT" rev-parse --short HEAD)"
     _main_remedy="git -C '$REPO_ROOT' branch '$MAIN_BRANCH' '$_main_base'"
@@ -811,15 +880,9 @@ if [[ "$_CM_PUSH_TO_REMOTE" != "true" ]] && \
     _main_remedy="git -C '$REPO_ROOT' commit --allow-empty -m 'initial empty commit' && git -C '$REPO_ROOT' branch '$MAIN_BRANCH'"
     _main_where="after an empty first commit, since the repository has no commit yet"
   fi
-  echo "ERROR: branch '$MAIN_BRANCH' does not exist in $REPO_ROOT" >&2
-  pgai_emit_error_contract "cm-open-rc.main-branch-missing" \
+  _cm_open_rc_refuse_main_branch_missing \
     "branch '$MAIN_BRANCH' does not exist in $REPO_ROOT, so $VERSION was not opened and nothing was changed. Project '$PROJECT_NAME' does not push, so every RC is cut from its local '$MAIN_BRANCH' and nothing creates that branch for it; the remedy creates it $_main_where. Then re-run open-rc.sh." \
-    "$_main_remedy" \
-    "$PROJECT_NAME"
-  # BLOCK-WORTHY: no base branch means there is nothing to cut the RC
-  # branch from; the checkout below would fail after nothing was written.
-  # CENSUS-ANCHOR: open-rc-main-branch-missing-01
-  exit 1
+    "$_main_remedy"
 fi
 
 # --- git fetch (gated by push_to_remote: no remote traffic in local-only mode) ---
@@ -837,14 +900,37 @@ else
   git -C "$REPO_ROOT" fetch "$GIT_REMOTE"
 fi
 
+# --- Check the main branch exists on a pushing project ---
+# A main branch only on the remote is enough: the fetch above made
+# <remote>/<prefix>main and the checkout below creates the local branch from
+# it. Found in neither place, the checkout would end with git's pathspec
+# error; init-project-git-repo.sh creates the branch from HEAD and pushes it.
+if [[ "$_CM_PUSH_TO_REMOTE" == "true" ]] && _cm_open_rc_main_branch_missing; then
+  if pp_agent_role_is_non_cm; then
+    _main_where="does not exist in $REPO_ROOT, and the remote '$GIT_REMOTE' was not asked: PGAI_AGENT_ROLE=$PGAI_AGENT_ROLE skips the fetch, since only the cm role touches the remote"
+  else
+    _main_where="was found neither in $REPO_ROOT nor among the branches fetched from the remote '$GIT_REMOTE'"
+  fi
+  _cm_open_rc_refuse_main_branch_missing \
+    "branch '$MAIN_BRANCH' $_main_where, so $VERSION was not opened and nothing was changed. Project '$PROJECT_NAME' pushes, so every RC is cut from '$MAIN_BRANCH' as the remote holds it; the remedy creates the branch from HEAD and pushes it to '$GIT_REMOTE'. Then re-run open-rc.sh." \
+    "$(printf '%q' "$KANBAN_ROOT/scripts/init-project-git-repo.sh") --project $PROJECT_NAME"
+fi
+
 # --- Checkout main and pull ---
-# Gated by push_to_remote flag: the ff-only pull from the remote is skipped
+# Gated by push_to_remote flag: taking the remote's main in is skipped
 # when push_to_remote=false ($GIT_REMOTE/$MAIN_BRANCH need not exist).  The checkout
 # still runs — the rc branch is cut from MAIN_BRANCH as current HEAD.
+# pgai_agent_kanban.cm.remote_main fast-forwards main, or merges the remote's
+# main in when local main holds unpushed commits of its own; a conflict
+# (aborted, one inbox entry) or a rewritten remote main exits 1 with main
+# unmoved, and the rollback below runs.
 echo "Checking out $MAIN_BRANCH and pulling..."
-git -C "$REPO_ROOT" checkout "$MAIN_BRANCH"
+pp_run_ops pgai_agent_kanban.cm.ignored_files set-aside --repo "$REPO_ROOT" --label "[cm-open-rc]" \
+  "$MAIN_BRANCH" "$GIT_REMOTE/$MAIN_BRANCH" "$RC_BRANCH" || true
+git_checkout "$REPO_ROOT" "$MAIN_BRANCH"
 if [[ "$_CM_PUSH_TO_REMOTE" == "true" ]]; then
-  git -C "$REPO_ROOT" merge --ff-only "${GIT_REMOTE}/$MAIN_BRANCH"
+  pp_run_ops pgai_agent_kanban.cm.remote_main --repo "$REPO_ROOT" --remote "$GIT_REMOTE" \
+    --main-branch "$MAIN_BRANCH" --kanban-root "$KANBAN_ROOT" --project "$PROJECT_NAME" --version "$VERSION"
 else
   echo "push_to_remote=false — skipping ff-only pull from ${GIT_REMOTE}/$MAIN_BRANCH (local-only install)."
 fi
@@ -864,15 +950,17 @@ OPENED_AT="$(date -Iseconds)"
 cm_open_rc_resume_keep_opened_at
 
 echo "Updating project-scoped release-state.md fields in place..."
+# Set before the write: a signal while it runs still restores the fields.
+RELEASE_STATE_WRITTEN=1
 pp_run_ops pgai_agent_kanban.cm.write_rc_state release-state "$RELEASE_STATE" \
   --active-rc "$VERSION" \
   --rc-opened-at "$OPENED_AT" \
   --rc-opened-by-task "$TASK_ID" \
   --last-released "$RELEASE_STATE_LAST_RELEASED"
-RELEASE_STATE_WRITTEN=1
 
 # --- Atomic sequence: create rc branch and push ---
-# Rollback flags are set as we progress so rollback_on_exit can undo partial work.
+# Each rollback flag is set just before the step it records, so a signal
+# while the step runs still has rollback_on_exit undo what the step made.
 # Any failure in this block halts the script (set -e) and triggers rollback.
 # release-state.md is written to the project-scoped live install path only;
 # no git commit of release-state.md is made in the dev tree.
@@ -881,11 +969,11 @@ RELEASE_STATE_WRITTEN=1
 # open checks out the branch it already cut; RC_BRANCH_CREATED stays 0, so
 # the rollback keeps it.
 if cm_open_rc_resume_kept_branch; then
-  git -C "$REPO_ROOT" checkout "$RC_BRANCH"
+  git_checkout "$REPO_ROOT" "$RC_BRANCH"
 else
   echo "Creating branch $RC_BRANCH from $MAIN_BRANCH..."
-  git -C "$REPO_ROOT" checkout -b "$RC_BRANCH"
   RC_BRANCH_CREATED=1
+  git_checkout "$REPO_ROOT" -b "$RC_BRANCH"
 fi
 
 # --- Step 8a: regenerate the measured-pace blocks on the new RC branch ---
@@ -961,9 +1049,11 @@ if ! cm_open_rc_resume_kept_record "$RC_STATE_JSON" "$VERSION"; then
   # requirements/) and derives a family key from its sorted cargo set (bundled
   # item basenames). Family identity survives cancel -> rebundle: the same
   # cargo set coming back under a new patch number is attempt N+1, not a fresh
-  # attempt 1. A bundle with no ## Bundled Items (or no bundle at all, e.g. an
-  # operator-authored requirements doc) has no family to track and always
-  # starts at attempt 1 — the "happy path never exceeds 1" case.
+  # attempt 1. An operator-authored requirements doc (no ## Bundled Items, or
+  # one listing only its ride-along bugs) keys its family on its own file name,
+  # so its retries count too; only a version
+  # with no requirements file at all has no family and always starts at
+  # attempt 1.
   REQUIREMENTS_DIR="$(pp_requirements_dir "$PROJECT_NAME")"
   BUNDLE_FAMILY_JSON="$(pp_run_ops pgai_agent_kanban.cm.bundle_family compute \
     "$REQUIREMENTS_DIR" "$VERSION" "$RC_STATE_DIR")"
@@ -986,15 +1076,15 @@ if [[ "$_CM_PUSH_TO_REMOTE" == "true" ]] && cm_open_rc_resume_remote_current "$R
   :
 elif [[ "$_CM_PUSH_TO_REMOTE" == "true" ]]; then
   echo "Pushing $RC_BRANCH to ${GIT_REMOTE}..."
-  git -C "$REPO_ROOT" push -u "$GIT_REMOTE" "$RC_BRANCH"
   cm_open_rc_resume_mark_pushed  # RC_BRANCH_PUSHED=1, unless the remote branch predates this run
+  git -C "$REPO_ROOT" push -u "$GIT_REMOTE" "$RC_BRANCH"
 else
   echo "[push_to_remote=false] skipping ${GIT_REMOTE} push for ${PROJECT_NAME}: git push -u ${GIT_REMOTE} $RC_BRANCH"
 fi
 
 # Switch back to main
 echo "Switching back to $MAIN_BRANCH..."
-git -C "$REPO_ROOT" checkout "$MAIN_BRANCH"
+git_checkout "$REPO_ROOT" "$MAIN_BRANCH"
 RC_OPENED=1
 
 # --- Step 10a: prebuild the dev tree's code graph at the RC base commit ---

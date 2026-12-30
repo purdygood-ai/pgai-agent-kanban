@@ -7,11 +7,14 @@ scripts/cm/open-rc.sh: under a non-CM ``PGAI_AGENT_ROLE`` both are skipped
 with a narrated line instead of being attempted, refused by the boundary
 guard, and recorded as evidence of a crossing nobody meant to make; under
 ``cm`` -- and under no role at all, an operator's own shell -- both are
-reached exactly as before.
+attempted exactly as before.
 
-Each script runs for real, through the real shim (scripts/wake/git-guard/git,
-first on PATH, pinned to a network-intercepting stub git behind it) against a
-throwaway kanban root whose project has ``push_to_remote = true`` -- the only
+A non-CM run goes through the real shim (scripts/wake/git-guard/git, first
+on PATH, pinned to a network-intercepting stub git behind it), as a non-CM
+dispatch does. A CM dispatch and an operator's shell have no shim on PATH,
+so the cm and no-role runs put the stub first instead; run behind the shim,
+the guard refuses their fetch, which the last test shows. Each script runs
+for real against a throwaway kanban root whose project has ``push_to_remote = true`` -- the only
 setting under which the fetch is attempted at all -- and a dev tree that is a
 real repository whose remote is an scp-style URL the guard can never exempt.
 The stub (tests/fixtures/git_network_stub.py) logs any fetch/pull/push/
@@ -30,7 +33,10 @@ cannot succeed); their exit status is not the subject. What is asserted:
   - cm role: the "Fetching origin..." line is printed and the fetch and the
     ls-remote reach the stub, with no evidence record;
   - no role at all: both are reached too -- an operator running the script
-    by hand is not a non-CM agent, and their behaviour is unchanged.
+    by hand is not a non-CM agent, and their behaviour is unchanged;
+  - cm or no role behind the shim: the script still attempts the fetch,
+    the guard refuses it, nothing reaches the stub, and the refusal is
+    recorded under ``cm`` or ``unknown``.
 """
 
 from __future__ import annotations
@@ -156,10 +162,13 @@ def _run_script(
     args: list[str],
     *,
     role: str | None,
+    shim: bool = True,
 ) -> tuple[subprocess.CompletedProcess, pathlib.Path, pathlib.Path]:
     """Run *script* against a fresh board with the real shim first on PATH
-    (pinned to the network stub behind it), the guard's evidence file under
-    tmp_path, and PGAI_AGENT_ROLE set to *role* (or absent when None).
+    (pinned to the network stub behind it) -- or, with *shim* False, the
+    stub first and no shim ahead of it, as a CM dispatch or an operator's
+    shell runs -- the guard's evidence file under tmp_path, and
+    PGAI_AGENT_ROLE set to *role* (or absent when None).
 
     Returns (completed process, evidence file path, stub network log path).
     """
@@ -176,7 +185,7 @@ def _run_script(
     evidence.parent.mkdir(parents=True)
 
     env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_NAMES}
-    env["PATH"] = f"{_SHIM_DIR}{os.pathsep}{stub_env['PATH']}"
+    env["PATH"] = f"{_SHIM_DIR}{os.pathsep}{stub_env['PATH']}" if shim else stub_env["PATH"]
     env["GIT_GUARD_REAL_GIT"] = str(stub_dir / "git")
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(root)
     env["KANBAN_ROOT"] = str(root)
@@ -251,7 +260,7 @@ def test_non_cm_role_skips_the_fetch_narrates_it_and_records_nothing(
 
 @pytest.mark.parametrize("script, args", _SCRIPTS)
 def test_cm_role_still_reaches_the_fetch(tmp_path: pathlib.Path, script: pathlib.Path, args: list[str]) -> None:
-    result, evidence, net_log = _run_script(tmp_path, script, args, role="cm")
+    result, evidence, net_log = _run_script(tmp_path, script, args, role="cm", shim=False)
     combined = result.stdout + result.stderr
     assert (
         _FETCH_MARKER in result.stdout
@@ -267,7 +276,7 @@ def test_cm_role_still_reaches_the_fetch(tmp_path: pathlib.Path, script: pathlib
     )
     assert _LS_REMOTE_SKIP_MARKER not in result.stdout, combined
     assert _records(evidence) == [], (
-        "a CM invocation is passed through by the guard and records nothing; got:\n"
+        "a CM invocation runs without the guard and records nothing; got:\n"
         f"{evidence.read_text(encoding='utf-8') if evidence.exists() else ''}"
     )
 
@@ -276,7 +285,7 @@ def test_cm_role_still_reaches_the_fetch(tmp_path: pathlib.Path, script: pathlib
 def test_no_role_at_all_keeps_the_fetch(tmp_path: pathlib.Path, script: pathlib.Path, args: list[str]) -> None:
     """An operator's own shell carries no PGAI_AGENT_ROLE and is not a
     non-CM agent: the fetch is attempted exactly as before."""
-    result, _evidence, net_log = _run_script(tmp_path, script, args, role=None)
+    result, _evidence, net_log = _run_script(tmp_path, script, args, role=None, shim=False)
     combined = result.stdout + result.stderr
     assert (
         _FETCH_MARKER in result.stdout
@@ -289,3 +298,21 @@ def test_no_role_at_all_keeps_the_fetch(tmp_path: pathlib.Path, script: pathlib.
         net_log
     ), f"the ls-remote must reach the binary behind PATH; the stub logged:\n{_network_calls(net_log)!r}"
     assert _LS_REMOTE_SKIP_MARKER not in result.stdout, combined
+
+
+@pytest.mark.parametrize("script, args", _SCRIPTS)
+@pytest.mark.parametrize(("role", "recorded_role"), [("cm", "cm"), (None, "unknown")], ids=["cm", "no-role"])
+def test_cm_or_no_role_behind_the_shim_has_the_fetch_refused_and_recorded(
+    tmp_path: pathlib.Path, script: pathlib.Path, args: list[str], role: str | None, recorded_role: str
+) -> None:
+    """The shim is on PATH only for a non-CM dispatch, so a cm or a missing
+    role that reaches it is refused: the script attempts the fetch, nothing
+    reaches the stub, and the refusal names the role it saw."""
+    result, evidence, net_log = _run_script(tmp_path, script, args, role=role)
+    combined = result.stdout + result.stderr
+    assert _FETCH_MARKER in result.stdout, combined
+    assert "git-boundary-guard.non-cm-remote-verb" in result.stderr, combined
+    assert _network_calls(net_log) == "", f"nothing may reach the stub behind the shim; it logged:\n{_network_calls(net_log)}"
+    records = _records(evidence)
+    assert any("fetch" in record["argv"] for record in records), combined
+    assert {record["role"] for record in records} == {recorded_role}, records

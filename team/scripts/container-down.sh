@@ -56,8 +56,10 @@
 #   0  the container was stopped and removed (after the wait, after the
 #      timeout, or at once with --now); it did not exist; or the run was
 #      SKIPPED (inside an agent wake)
-#   1  the kanban root is missing; the engine is not on PATH or one of its
-#      commands failed (the container is left as it was at that point)
+#   1  the kanban root is missing; the container of that name was started
+#      for another kanban root (it is left as it is); the engine is not on
+#      PATH or one of its commands failed (the container is left as it was
+#      at that point)
 #   2  usage error (unknown option, missing or malformed value) or a
 #      kanban.cfg [docker] container_stop_timeout_seconds that is not whole
 #      seconds
@@ -136,8 +138,9 @@ when configured). Operator-only: run it from your own shell; inside an
 agent wake it prints one SKIPPED line and exits 0.
 
 Exit codes: 0 stopped and removed, absent, or skipped; 1 refused (kanban
-root missing, engine missing or an engine command failed); 2 usage error
-or a malformed container_stop_timeout_seconds.
+root missing, a container of another kanban root's, engine missing or an
+engine command failed); 2 usage error or a malformed
+container_stop_timeout_seconds.
 EOF
 )"
 
@@ -165,6 +168,18 @@ _refuse_engine() {
     # BLOCK-WORTHY: the container cannot be stopped safely; the engine's own error is named.
     pgai_emit_error_contract "container_down.engine_failed" "${message}" "${3}"
     # CENSUS-ANCHOR: container-down-engine-failed-01
+    exit 1
+}
+
+# _refuse_other_root OTHER_ROOT
+# Container ${NAME} was started for another kanban root that exists on
+# this host (lib/container_common.sh calls this): it is that install's
+# container, so this one leaves it as it is.
+_refuse_other_root() {
+    # BLOCK-WORTHY: invariant by design -- stopping another install's container would end that install's running work unseen.
+    pgai_emit_error_contract "container_down.container_of_another_root" \
+        "$(container_other_root_message "$1")" "$(container_other_root_remedy)"
+    # CENSUS-ANCHOR: container-down-other-root-01
     exit 1
 }
 
@@ -255,6 +270,17 @@ if [[ ! "${STOP_TIMEOUT}" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 STOP_TIMEOUT=$((10#${STOP_TIMEOUT}))
+
+# --- The python3 check, on its own ahead of the session lookup: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never an engine error of this script's own around it. ---
+if ! pp_python_check "${_MODULE}"; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the session lookup runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and nothing was stopped.
+    # CENSUS-ANCHOR: container-down-python-too-old-01
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Resolve the engine (kanban.cfg [docker] docker_exe, default docker).

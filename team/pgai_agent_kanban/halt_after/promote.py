@@ -32,9 +32,8 @@ The first line is what the HALT readers display; the ``halt-writer`` /
 (pgai_agent_kanban.overwatch.halt_provenance), which marks the HALT as the
 chain's rather than an operator's. The resume line names the installed
 script under the kanban root, so it runs as printed:
-``<kanban root>/scripts/unhalt.sh --project <name>`` for a project, and
-``<kanban root>/scripts/unhalt-global.sh`` for a promotion at the kanban
-root.
+``<kanban root>/scripts/unhalt.sh --project <name>``. HALT-AFTER is for one
+project, so a promotion is always at project scope.
 
 Audit-entry format:
 
@@ -75,7 +74,6 @@ from pgai_agent_kanban.overwatch.halt_provenance import (
     WRITER_HALT_AFTER_PROMOTION,
     provenance_lines,
     unhalt_command,
-    unhalt_global_command,
 )
 
 from .token import describe_token
@@ -138,17 +136,13 @@ def _build_halt_body(project_root: pathlib.Path, kanban_root: pathlib.Path, even
     """Build the HALT file body: a display header, the provenance block, and how to resume.
 
     Args:
-        project_root: The scope the HALT is created in.
-        kanban_root:  That scope's kanban root (equal to *project_root* for a
-                      root-scope promotion).
+        project_root: The project the HALT is created in.
+        kanban_root:  That project's kanban root.
         event:        The canonical event token that drained.
         timestamp:    ISO-8601 UTC timestamp string.
     """
     note = _event_drained_note(event)
-    if project_root == kanban_root:
-        resume = unhalt_global_command(kanban_root)
-    else:
-        resume = unhalt_command(kanban_root, project_root.name)
+    resume = unhalt_command(kanban_root, project_root.name)
     lines = [
         f"# HALT created by HALT-AFTER promotion at {timestamp}: {note}",
         *provenance_lines(WRITER_HALT_AFTER_PROMOTION, f"HALT-AFTER {event} auto-promotion: {note}"),

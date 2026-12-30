@@ -10,6 +10,9 @@ second, ``__main__`` copy beside the importable one.
 Supported verbs:
     cancel_rc   --kanban-root=ROOT --project=NAME --key=vX.Y.Z
                 [--yes] [--force] [--repo-root=PATH]     (cm/cancel.py)
+    take_unfinished_release_off_main --repo=PATH --version=vX.Y.Z
+                --main-branch=NAME --rc-branch=NAME
+                --tag=NAME --remote=NAME                 (cm/cancel.py)
     unwind_rc   --kanban-root=ROOT --project=NAME --key=vX.Y.Z
                 [--dry-run] [--confirm] [--force]
                 [--repo-root=PATH] [--temp-root=PATH]    (cm/unwind.py)

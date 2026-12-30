@@ -7,8 +7,9 @@ The kanban runs either on the host (cron fires the wake scripts) or in one
 named container (pseudocron fires them inside it), never both. This module
 answers the questions those scripts ask, from text the scripts hand it:
 
-* **Container state** — absent / stopped / running, the image it runs and
-  its uptime, parsed from ``<engine> container inspect NAME`` output.
+* **Container state** — absent / stopped / running, the image it runs, its
+  uptime and the kanban root it was started for, parsed from
+  ``<engine> container inspect NAME`` output.
 * **Scheduler** — whether the in-container pseudocron is running, parsed
   from the container's process table (``<engine> exec NAME ps -eo
   pid=,args=``).
@@ -17,6 +18,9 @@ answers the questions those scripts ask, from text the scripts hand it:
 * **Host-crontab wake lines** — the non-comment crontab lines that invoke
   a kanban wake script of this kanban root (``crontab -l`` output), and the
   ``grep -E`` pattern that removes the root's wake, sweep and cleanup jobs.
+* **Scheduler entries naming a path** — the lines of the root's
+  ``pseudocron.cfg`` and of a crontab that run a given root-relative path,
+  which upgrade.sh reports for an orphan it moves aside.
 * **Temp root** — the kanban's temp root (resolved by
   :func:`pgai_agent_kanban.lib.temp_root.resolve_temp_root`) and whether
   the container mounts it, read from the inspect output's ``Mounts`` list.
@@ -86,7 +90,8 @@ one JSON object. Exit codes are shared by every verb:
 
 Verbs:
 
-  container-state   container state from ``container inspect`` output;
+  container-state   container state from ``container inspect`` output, with
+                    the kanban root the container was started for;
                     ``--exit-code`` / ``--stderr-file`` carry the engine's
                     status so a "no such container" failure reads as absent
                     and any other failure exits 1.  0 running, 3 otherwise.
@@ -100,10 +105,20 @@ Verbs:
   crontab-wake-lines  prints each kanban wake line of a crontab; with a
                     kanban root (``--kanban-root`` or the environment) only
                     that root's.  0 when there is at least one, 3 when none.
+  crontab-job-lines  prints ``<line number><TAB><line>`` for each kanban
+                    job line of a crontab (wake, OVERWATCH sweep, cleanup;
+                    :func:`crontab_job_lines`); with a kanban root
+                    (``--kanban-root`` or the environment) only that root's.
+                    0 when there is at least one, 3 when none.
   crontab-removal-pattern  prints the ``grep -E`` pattern matching every
                     wake, OVERWATCH-sweep and cleanup job line of the kanban
                     root (``--kanban-root`` or the environment), for
                     ``grep -Ev`` to remove.  0.
+  scheduler-entries  prints ``<source>:<line number>`` for each line of
+                    ``<root>/pseudocron.cfg`` and of a crontab
+                    (``--crontab-file``) that runs the root-relative
+                    ``--path`` (needs ``--kanban-root``).  0 when there is
+                    at least one, 3 when none.
   sessions          running agent sessions, wake drivers and OVERWATCH
                     sweeps (needs ``--kanban-root`` and the ``ps`` table):
                     one ``role= task= pid= provider=`` line per session,
@@ -171,9 +186,12 @@ __all__ = [
     "classify_query_failure",
     "CRONTAB_JOB_SCRIPTS",
     "CRONTAB_WAKE_SCRIPTS",
+    "crontab_job_line_numbers",
     "crontab_job_lines",
     "crontab_removal_pattern",
     "crontab_wake_lines",
+    "SchedulerEntry",
+    "scheduler_entries_naming",
     "heartbeat_log_path",
     "list_agent_sessions",
     "main",
@@ -249,6 +267,9 @@ class ContainerState:
     (``running``, ``exited``, ``created`` ...), empty when absent.
     ``mounts`` is the container's ``Mounts`` list (empty when absent); it is
     reported through :class:`TempRoot`, not by :meth:`to_dict`.
+    ``kanban_root`` is the kanban root the container was started for, its
+    ``PGAI_AGENT_KANBAN_ROOT_PATH`` (both launchers set it), ``None`` when
+    its environment names none.
     """
 
     name: str
@@ -258,6 +279,7 @@ class ContainerState:
     uptime_seconds: int | None = None
     engine_status: str = ""
     mounts: tuple[Mount, ...] = ()
+    kanban_root: str | None = None
 
     @property
     def running(self) -> bool:
@@ -268,7 +290,8 @@ class ContainerState:
         """Return the container state as a JSON-ready dict.
 
         Keys: ``name``, ``state``, ``image``, ``started_at`` (ISO-8601 or None),
-        ``uptime_seconds``, ``uptime`` (human-readable age) and ``engine_status``.
+        ``uptime_seconds``, ``uptime`` (human-readable age), ``engine_status``
+        and ``kanban_root`` (the root it was started for, or None).
         """
         return {
             "name": self.name,
@@ -278,6 +301,7 @@ class ContainerState:
             "uptime_seconds": self.uptime_seconds,
             "uptime": _format_age(self.uptime_seconds),
             "engine_status": self.engine_status,
+            "kanban_root": self.kanban_root,
         }
 
 
@@ -521,7 +545,8 @@ def parse_container_state(
     ``State.Status`` is missing. The image is ``Config.Image`` (the name the
     container was run with), else podman's ``ImageName``, else ``Image``.
     The mounts are the ``Mounts`` list's entries that name a
-    ``Destination``; any other entry is skipped.
+    ``Destination``; any other entry is skipped. The kanban root is the
+    value of ``PGAI_AGENT_KANBAN_ROOT_PATH`` in ``Config.Env``.
 
     Raises :class:`ContainerQueryError` when the output is not inspect JSON.
     """
@@ -568,7 +593,20 @@ def parse_container_state(
         uptime_seconds=uptime,
         engine_status=status,
         mounts=_parse_mounts(obj.get("Mounts")),
+        kanban_root=_env_value(config.get("Env"), "PGAI_AGENT_KANBAN_ROOT_PATH"),
     )
+
+
+def _env_value(env: object, name: str) -> str | None:
+    """The value of *name* in an inspect ``Config.Env`` list of
+    ``NAME=value`` strings; ``None`` when it is absent or empty."""
+    if not isinstance(env, list):
+        return None
+    prefix = f"{name}="
+    for entry in env:
+        if isinstance(entry, str) and entry.startswith(prefix):
+            return entry[len(prefix) :] or None
+    return None
 
 
 def _parse_mounts(value: object) -> tuple[Mount, ...]:
@@ -714,6 +752,27 @@ def _anchored_script(args: str, scripts: Iterable[str], runner, kanban_root: os.
     return ""
 
 
+# Path steps that name no folder of their own: "//" and "/./".
+_REPEATED_SLASH_RE = re.compile(r"/{2,}")
+_DOT_STEP_RE = re.compile(r"/\.(?=/)")
+# "/<name>/..", <name> holding no space (the text may be two arguments
+# there) and not itself "." or "..".
+_PARENT_STEP_RE = re.compile(r"/(?!\.\.?/)[^/\s]+/\.\.(?=/|\s|$)")
+
+
+def _reduce_path_steps(args: str) -> str:
+    """*args* with the ``//``, ``/./`` and ``/<name>/..`` steps of its paths
+    reduced, so ``<root>/scripts/wake/../overwatch-sweep.sh`` reads as the
+    ``<root>/scripts/overwatch-sweep.sh`` it runs. It works on the text, not
+    on whitespace-split words, so a root holding a space is kept whole."""
+    text = _DOT_STEP_RE.sub("", _REPEATED_SLASH_RE.sub("/", args))
+    while True:
+        reduced = _PARENT_STEP_RE.sub("", text, count=1)
+        if reduced == text:
+            return text
+        text = reduced
+
+
 def _script_run(
     args: str,
     scripts: Iterable[str],
@@ -728,8 +787,12 @@ def _script_run(
     absolute path counts only under ``<kanban_root>/scripts/`` -- matched
     against the whole line, so a root holding a space is recognised and
     another root's copy is not -- and a relative path counts as before.
+    The line's paths are read with their ``//``, ``/./`` and ``/<name>/..``
+    steps reduced first (:func:`_reduce_path_steps`), so a script started as
+    ``<root>/scripts/wake/../overwatch-sweep.sh`` is the root's sweep.
     """
     scripts = frozenset(scripts)
+    args = _reduce_path_steps(args)
     if kanban_root is not None:
         anchored = _anchored_script(args, scripts, runner, kanban_root)
         if anchored:
@@ -904,21 +967,124 @@ def _cron_command(line: str) -> str | None:
     return fields[-1]
 
 
-def _cron_job_commands(crontab_text: str) -> list[tuple[str, str]]:
-    """Each job line of crontab text, stripped, with its command part.
+@dataclasses.dataclass(frozen=True)
+class _CronJob:
+    """One crontab job line: the line stripped, its command part, its
+    1-based line number, and the crontab's assignments in force at it."""
+
+    line: str
+    command: str
+    number: int
+    names: dict[str, str]
+
+    def names_root(self, spelling: str, kanban_root: os.PathLike | str) -> bool:
+        """Whether the directory *spelling* names *kanban_root* once the
+        names in it are replaced as cron and its shell would replace them."""
+        return _names_root(_expand_cron_spelling(spelling, self.names), kanban_root)
+
+
+def _assignment_value(line: str) -> tuple[str, str]:
+    """The name and value of a crontab assignment line. One pair of matching
+    quotes around the value is removed; nothing inside it is expanded, as
+    cron expands nothing in an assignment."""
+    name, _, value = line.partition("=")
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    return name.strip(), value
+
+
+def _cron_job_commands(crontab_text: str) -> list[_CronJob]:
+    """Each job line of crontab text, in file order.
 
     Blank lines, comments (a commented-out job included) and environment
-    assignments are not job lines.
+    assignments are not job lines. Each job carries the assignments above
+    it, ``HOME`` defaulting to the user's home folder as cron sets it.
     """
+    names = {"HOME": os.path.expanduser("~")}
     jobs = []
-    for raw in (crontab_text or "").splitlines():
+    for number, raw in enumerate((crontab_text or "").splitlines(), start=1):
         line = raw.strip()
-        if not line or line.startswith("#") or _ENV_ASSIGNMENT_RE.match(line):
+        if not line or line.startswith("#"):
+            continue
+        if _ENV_ASSIGNMENT_RE.match(line):
+            name, value = _assignment_value(line)
+            names[name] = value
             continue
         command = _cron_command(line)
         if command is not None:
-            jobs.append((line, command))
+            jobs.append(_CronJob(line, command, number, dict(names)))
     return jobs
+
+
+# A shell parameter in a crontab command: $NAME or ${NAME}.
+_CRON_NAME_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _without_quotes(spelling: str) -> str | None:
+    """*spelling* with its shell quotes removed, as the shell reads
+    ``"/srv/kanban"`` or ``'/srv/kanban'`` as ``/srv/kanban``; ``None`` when
+    a ``$`` stands inside single quotes, where the shell keeps it as text.
+    A quote still open at the end is one the path goes on inside."""
+    out = []
+    quote = ""
+    for char in spelling:
+        if quote:
+            if char == quote:
+                quote = ""
+                continue
+            if quote == "'" and char == "$":
+                return None
+            out.append(char)
+        elif char in "\"'":
+            quote = char
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _quote_open_at(command: str, at: int) -> str:
+    """The quote character open at offset *at* of *command*, or ``""``."""
+    quote = ""
+    for char in command[:at]:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+    return quote
+
+
+def _expand_cron_spelling(spelling: str, names: dict[str, str]) -> str | None:
+    """*spelling* with its quotes removed and ``$NAME``, ``${NAME}`` and a
+    leading ``~`` replaced from *names*, the crontab's assignments in force
+    at its line (``HOME`` always among them); ``None`` when it uses a name
+    *names* does not hold or another shell expansion. A spelling with
+    neither ``$`` nor a leading, unquoted ``~`` is returned with only its
+    quotes removed."""
+    text = _without_quotes(spelling)
+    if text is None:
+        return None
+    if "$" not in text and not spelling.startswith("~"):
+        return text
+    if spelling.startswith("~"):
+        if len(text) > 1 and text[1] != "/":
+            return None  # ~user: another user's home
+        text = "${HOME}" + text[1:]
+    missing = False
+
+    def replace(match: re.Match) -> str:
+        nonlocal missing
+        name = match.group(1) or match.group(2)
+        if name not in names:
+            missing = True
+            return ""
+        return names[name]
+
+    expanded = _CRON_NAME_RE.sub(replace, text)
+    if missing or "$" in _CRON_NAME_RE.sub("", text):
+        return None
+    return expanded
 
 
 def _relative_script_re(scripts: Iterable[str]) -> re.Pattern:
@@ -928,35 +1094,96 @@ def _relative_script_re(scripts: Iterable[str]) -> re.Pattern:
 
 
 def _script_root_spellings(command: str, scripts: Iterable[str]) -> list[str]:
-    """The absolute directory spellings ``D`` for which *command* names
+    """The directory spellings ``D``, as written, for which *command* names
     ``D/scripts/S``, S one of *scripts*.
 
     The script path ends at a character that is not a path character
     (``"/srv/kanban/scripts/wake-batch.sh" --agent=pm`` names
     ``/srv/kanban``). Its start is not known from the text alone -- a quoted
-    root may hold a space -- so every ``/`` before it that starts a path, at
-    the start of the command or after a non-path character, gives one
-    candidate; the caller keeps those that name its root. A relative
-    ``scripts/S`` gives none.
+    root may hold a space -- so every ``/``, ``$`` or ``~`` before it that
+    starts a path, at the start of the command or after a non-path
+    character, gives one candidate: an absolute path, or one that starts
+    with a shell parameter (``$ROOT``, ``${ROOT}``, ``"$ROOT"``) or the
+    home folder (``~/kanban``). The caller keeps those that name its root
+    once expanded (:meth:`_CronJob.names_root`). A relative ``scripts/S``
+    gives none, since cron runs a job from the user's home, unless a
+    ``cd D &&`` or ``cd D ;`` stands before it (:func:`_cd_folder_spellings`).
     """
+    return _cron_path_root_spellings(command, scripts) + _cd_folder_spellings(command, scripts)
+
+
+def _cron_path_root_spellings(command: str, scripts: Iterable[str]) -> list[str]:
+    """The root spellings written directly before ``/scripts/S`` in
+    *command* (:func:`_quoted_spellings_before`), without the ``cd`` folders."""
+    return _quoted_spellings_before(command, [f"scripts/{script}" for script in sorted(scripts)])
+
+
+def _quoted_spellings_before(command: str, rel_paths: Iterable[str]) -> list[str]:
+    """The spellings of :func:`_spellings_before`, each led by the quote
+    open where it starts in *command*, so it reads as the shell reads it:
+    ``"/srv/kanban"/scripts/S`` gives ``"/srv/kanban"``, not
+    ``/srv/kanban"``, and the root of ``"/srv/it's/scripts/S"`` keeps its
+    ``'`` as text."""
+    return [
+        _quote_open_at(command, command.find(f"{spelling}/")) + spelling
+        for spelling in _spellings_before(command, rel_paths)
+    ]
+
+
+# A `cd` word at the start of a command, and `cd <folder> &&` / `cd <folder> ;`
+# there with the folder as written, its quotes kept.
+_CD_WORD_RE = re.compile(r"(?:^|(?<=[\s;&|(]))cd(?=[\s;&|]|$)")
+_CD_FOLDER_RE = re.compile(r"cd\s+((?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])+)\s*(?:&&|;)")
+
+
+def _cd_folder_spellings(command: str, scripts: Iterable[str]) -> list[str]:
+    """The folder spellings ``D``, as written, of each ``cd D &&`` or
+    ``cd D ;`` in *command* that stands before a relative ``scripts/S`` or
+    ``./scripts/S``, S one of *scripts*, with no other ``cd`` between them:
+    the folder the relative path is read against. A ``cd`` in another form
+    as the last before the path gives none."""
     found = []
-    for script in sorted(scripts):
-        needle = f"/scripts/{script}"
+    for rel in (f"scripts/{script}" for script in sorted(scripts)):
+        at = command.find(rel)
+        while at >= 0:
+            end = at + len(rel)
+            start = at - 2 if command[max(at - 2, 0) : at] == "./" else at
+            whole = (end == len(command) or not _is_path_char(command[end])) and (
+                start == 0 or not _is_path_char(command[start - 1])
+            )
+            words = list(_CD_WORD_RE.finditer(command, 0, start)) if whole else []
+            if words:
+                folder = _CD_FOLDER_RE.match(command, words[-1].start())
+                if folder and folder.end() <= start:
+                    found.append(folder.group(1))
+            at = command.find(rel, at + 1)
+    return found
+
+
+def _spellings_before(command: str, rel_paths: Iterable[str]) -> list[str]:
+    """The directory spellings ``D``, as written, for which *command* names
+    ``D/<rel>`` as a whole path, rel one of *rel_paths* (see
+    :func:`_script_root_spellings`)."""
+    found = []
+    for rel in rel_paths:
+        needle = f"/{rel}"
         at = command.find(needle)
         while at >= 0:
             end = at + len(needle)
             if end == len(command) or not _is_path_char(command[end]):
                 for i in range(at):
-                    if command[i] == "/" and (i == 0 or not _is_path_char(command[i - 1])):
+                    if command[i] in "/$~" and (i == 0 or not _is_path_char(command[i - 1])):
                         found.append(command[i:at])
             at = command.find(needle, at + 1)
     return found
 
 
-def _names_root(spelling: str, kanban_root: os.PathLike | str) -> bool:
+def _names_root(spelling: str | None, kanban_root: os.PathLike | str) -> bool:
     """Whether the directory *spelling* is *kanban_root*: the same path as
-    written, or the same directory once symlinks are resolved."""
-    if not spelling:
+    written, or the same directory once symlinks are resolved. Only an
+    absolute path can name it; a relative one would be read against the
+    current folder."""
+    if not spelling or not os.path.isabs(spelling):
         return False
     if os.path.normpath(spelling) in _root_forms(kanban_root):
         return True
@@ -979,21 +1206,47 @@ def crontab_job_lines(
 
     With *kanban_root*, a line counts only when the script's path lies under
     that root: ``<root>/scripts/<script>`` with the root as written or
-    resolved through symlinks, a root holding a space included. Another
-    root's lines do not count, and neither does a relative
-    ``scripts/<script>`` path, since cron runs a job from the user's home
-    and the line alone does not say which root it reaches. Without a root,
-    any ``scripts/<script>`` path counts.
+    resolved through symlinks, a root holding a space included, or written
+    through ``$NAME`` / ``${NAME}`` (the crontab's own assignment of NAME
+    above the line), ``$HOME`` or a leading ``~`` (the user's home, or the
+    crontab's ``HOME=`` line) that cron's shell expands to it. A name not
+    assigned above the line does not count. Another root's lines do not
+    count, and neither does a relative ``scripts/<script>`` path, since cron
+    runs a job from the user's home, unless the line changes into the root
+    first: ``cd <root> && bash scripts/<script>`` or ``cd <root>;
+    ./scripts/<script>``, the root spelled any way above. Quotes around the
+    root alone (``"<root>"/scripts/<script>``) are read as the shell reads
+    them. Without a root, any ``scripts/<script>`` path counts.
     """
+    return [job.line for job in _kanban_jobs(crontab_text, kanban_root, scripts)]
+
+
+def crontab_job_line_numbers(
+    crontab_text: str,
+    kanban_root: os.PathLike | str | None = None,
+    *,
+    scripts: Iterable[str] = CRONTAB_JOB_SCRIPTS,
+) -> list[int]:
+    """The 1-based line numbers of the lines :func:`crontab_job_lines`
+    reports for the same arguments, in file order: one rule says which
+    crontab lines are a root's kanban jobs, and a reader that needs to know
+    where such a line sits (the ``PATH=`` line in force above it, say) asks
+    this rather than matching the text itself."""
+    return [job.number for job in _kanban_jobs(crontab_text, kanban_root, scripts)]
+
+
+def _kanban_jobs(crontab_text: str, kanban_root: os.PathLike | str | None, scripts: Iterable[str]) -> list[_CronJob]:
+    """The job lines of *crontab_text* that run one of *scripts* by the rule
+    :func:`crontab_job_lines` states, in file order."""
     scripts = frozenset(scripts)
     relative = _relative_script_re(scripts) if kanban_root is None else None
     found = []
-    for line, command in _cron_job_commands(crontab_text):
+    for job in _cron_job_commands(crontab_text):
         if relative is not None:
-            if relative.search(command):
-                found.append(line)
-        elif any(_names_root(s, kanban_root) for s in _script_root_spellings(command, scripts)):
-            found.append(line)
+            if relative.search(job.command):
+                found.append(job)
+        elif any(job.names_root(s, kanban_root) for s in _script_root_spellings(job.command, scripts)):
+            found.append(job)
     return found
 
 
@@ -1022,22 +1275,117 @@ def crontab_removal_pattern(crontab_text: str, kanban_root: os.PathLike | str) -
     or ``@``), so comments and environment assignments are kept -- whose
     command names ``<root>/scripts/<script>`` for each script of
     :data:`CRONTAB_JOB_SCRIPTS`, the path set off by a non-path character
-    on both sides. The root spellings are the root as given and resolved,
-    plus every spelling *crontab_text*'s job lines use for it (a symlink to
-    the root, say), so the pattern removes exactly the lines
-    :func:`crontab_job_lines` reports for the root and keeps another root's.
-    The pattern is plain ERE (POSIX classes, no back-references), for GNU
-    and BSD grep alike.
+    on both sides, or runs ``cd <root> &&`` (or ``;``) and then a relative
+    ``scripts/<script>`` or ``./scripts/<script>``. The root spellings are
+    the root as given and resolved, plus every spelling *crontab_text*'s
+    job lines use for it as written (a symlink to the root,
+    ``$PGAI_AGENT_KANBAN_ROOT_PATH``, ``~/kanban``, ``"<root>"``), so
+    the pattern removes the lines :func:`crontab_job_lines` reports for the
+    root and keeps another root's. A spelling whose meaning depends on the
+    line -- a variable another root's lines assign too -- goes in only when
+    every job line using it names this root, since ``grep`` cannot tell the
+    lines apart; the lines it leaves are deleted by hand with
+    ``crontab -e``. The pattern is plain ERE (POSIX classes, no
+    back-references), for GNU and BSD grep alike.
     """
-    spellings = {s for s in _root_forms(kanban_root) if s}
-    for _line, command in _cron_job_commands(crontab_text):
-        for spelling in _script_root_spellings(command, CRONTAB_JOB_SCRIPTS):
-            if _names_root(spelling, kanban_root):
-                spellings.add(spelling)
-    roots = "|".join(_ere_escape(s) for s in sorted(spellings, key=lambda s: (-len(s), s)))
+    given = {s for s in _root_forms(kanban_root) if s}
+    alternatives = []
+    for read in (_cron_path_root_spellings, _cd_folder_spellings):
+        naming: set[str] = set()
+        elsewhere: set[str] = set()
+        for job in _cron_job_commands(crontab_text):
+            for spelling in read(job.command, CRONTAB_JOB_SCRIPTS):
+                (naming if job.names_root(spelling, kanban_root) else elsewhere).add(spelling)
+        spellings = given | (naming - elsewhere)
+        alternatives.append("|".join(_ere_escape(s) for s in sorted(spellings, key=lambda s: (-len(s), s))))
+    roots, cd_roots = alternatives
     names = "|".join(_ere_escape(s) for s in sorted(CRONTAB_JOB_SCRIPTS))
     edge = "[^/[:alnum:]._-]"
-    return f"^[[:space:]]*[@*[:digit:]].*{edge}({roots})/scripts/({names})({edge}|$)"
+    path_form = f"{edge}({roots})/scripts/({names})({edge}|$)"
+    cd_form = f"{edge}cd[[:space:]]+({cd_roots})[[:space:]]*(&&|;)(.*{edge})?(\\./)?scripts/({names})({edge}|$)"
+    return f"^[[:space:]]*[@*[:digit:]].*({path_form}|{cd_form})"
+
+
+#: The ``source`` of a :class:`SchedulerEntry` for each file it is read from.
+PSEUDOCRON_SOURCE = "pseudocron.cfg"
+CRONTAB_SOURCE = "crontab"
+
+
+@dataclasses.dataclass(frozen=True)
+class SchedulerEntry:
+    """One scheduler line that runs a path: which file (``pseudocron.cfg``
+    or ``crontab``), its 1-based line number there, and the line stripped."""
+
+    source: str
+    line_number: int
+    line: str
+
+    def to_dict(self) -> dict:
+        """Return the scheduler entry as a dict with keys ``source``, ``line_number`` and ``line``."""
+        return dataclasses.asdict(self)
+
+
+def _names_path_token(text: str, path: str) -> bool:
+    """Whether *path* occurs in *text* as a whole path: the character before
+    it and the one after it, where there is one, are not path characters.
+    ``scripts/job.sh`` is named by ``7 scripts/job.sh >> log`` and by
+    ``"scripts/job.sh"``, not by ``scripts/job.sh.bak`` or
+    ``other/scripts/job.sh``."""
+    if not path:
+        return False
+    at = text.find(path)
+    while at >= 0:
+        end = at + len(path)
+        before_ok = at == 0 or not _is_path_char(text[at - 1])
+        after_ok = end == len(text) or not _is_path_char(text[end])
+        if before_ok and after_ok:
+            return True
+        at = text.find(path, at + 1)
+    return False
+
+
+def scheduler_entries_naming(
+    kanban_root: os.PathLike | str,
+    rel_path: str,
+    *,
+    pseudocron_text: str = "",
+    crontab_text: str = "",
+) -> list[SchedulerEntry]:
+    """The scheduler lines that run *rel_path*, a path relative to
+    *kanban_root* (``scripts/my-own-job.sh``): pseudocron.cfg lines first,
+    then crontab lines, each in file order.
+
+    * A ``pseudocron.cfg`` line counts when it is not blank or a comment and
+      names the path root-relative (``scripts/x.sh`` or ``./scripts/x.sh``,
+      as pseudocron runs commands from the root) or absolute
+      (``<root>/scripts/x.sh``, the root as given or resolved).
+    * A crontab line counts when it is a job line (not a comment, a
+      commented-out job or an environment assignment) whose command names
+      the absolute path, the root written out or through a name the
+      crontab assigns above the line, ``$HOME`` or ``~``; cron runs a job
+      from the user's home, so a relative path there does not reach the
+      root.
+
+    A path counts only as a whole path (:func:`_names_path_token`), so
+    ``scripts/x.sh.bak`` never matches ``scripts/x.sh``. Nothing is written.
+    """
+    rel = rel_path.strip().lstrip("/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel:
+        return []
+    absolute = [f"{root}/{rel}" for root in _root_forms(kanban_root)]
+    found: list[SchedulerEntry] = []
+    for number, raw in enumerate((pseudocron_text or "").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if any(_names_path_token(line, p) for p in (rel, f"./{rel}", *absolute)):
+            found.append(SchedulerEntry(PSEUDOCRON_SOURCE, number, line))
+    for job in _cron_job_commands(crontab_text):
+        if any(job.names_root(d, kanban_root) for d in _quoted_spellings_before(job.command, [rel])):
+            found.append(SchedulerEntry(CRONTAB_SOURCE, job.number, job.line))
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -1344,7 +1692,7 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "container-state",
         help="container state from 'container inspect' output",
-        description="Print state, image, started_at and uptime from '<engine> container inspect NAME' output. Exit 0 running, 3 absent or stopped, 1 failed query.",
+        description="Print state, image, started_at, uptime and the kanban root it was started for from '<engine> container inspect NAME' output. Exit 0 running, 3 absent or stopped, 1 failed query.",
     )
     _add_common(p, input_help="file holding the inspect output")
     _add_state_query(p)
@@ -1403,6 +1751,28 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     p = sub.add_parser(
+        "crontab-job-lines",
+        help="kanban job lines in crontab text, with their line numbers",
+        description=(
+            "Print '<line number><TAB><line>' for each kanban job line of a crontab ('crontab -l' output): a "
+            "line that runs a wake, overwatch-sweep or cleanup script; with a kanban root, only the lines "
+            "whose script lies under that root, the root written out, quoted, through $HOME, ~ or a variable "
+            "the crontab sets, or changed into with 'cd <root> &&' before a relative scripts/<script>. "
+            "Exit 0 when there is at least one, 3 when none."
+        ),
+    )
+    _add_common(p, input_help="file holding the crontab text")
+    p.add_argument(
+        "--kanban-root",
+        metavar="PATH",
+        default=None,
+        help=(
+            "kanban root whose job lines count, a path with spaces included; another root's do not "
+            "(default: $PGAI_AGENT_KANBAN_ROOT_PATH; with neither, any root's count)"
+        ),
+    )
+
+    p = sub.add_parser(
         "crontab-removal-pattern",
         help="grep -E pattern matching a kanban root's job lines in crontab text",
         description=(
@@ -1418,6 +1788,35 @@ def _parser() -> argparse.ArgumentParser:
         metavar="PATH",
         default=None,
         help="kanban root whose job lines the pattern matches (default: $PGAI_AGENT_KANBAN_ROOT_PATH)",
+    )
+
+    p = sub.add_parser(
+        "scheduler-entries",
+        help="pseudocron.cfg and crontab lines that run a root-relative path",
+        description=(
+            "Print '<source>:<line number>' (source pseudocron.cfg or crontab) for each line of "
+            "<root>/pseudocron.cfg naming --path root-relative or absolute, then each crontab job line "
+            "naming its absolute path; comments and paths that only share a prefix do not count. "
+            "Reads only. Exit 0 when there is at least one, 3 when none."
+        ),
+    )
+    p.add_argument(
+        "--path", required=True, metavar="REL", help="path relative to the kanban root, e.g. scripts/cleanup/cleanup.sh"
+    )
+    p.add_argument(
+        "--crontab-file",
+        metavar="FILE",
+        default=None,
+        help="file holding 'crontab -l' output ('-' for stdin; omit for none)",
+    )
+    p.add_argument(
+        "--kanban-root",
+        metavar="PATH",
+        default=None,
+        help="kanban root whose pseudocron.cfg is read (default: $PGAI_AGENT_KANBAN_ROOT_PATH)",
+    )
+    p.add_argument(
+        "--format", choices=("text", "json"), default="text", help="output form (default: text '<source>:<line>' lines)"
     )
 
     p = sub.add_parser(
@@ -1517,6 +1916,13 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         _emit(args.format, {"wake_lines": lines}, lines)
         return EXIT_YES if lines else EXIT_NO
 
+    if args.command == "crontab-job-lines":
+        text = _read_input(args.input)
+        root = _kanban_root_arg(args.kanban_root)
+        jobs = [{"line_number": job.number, "line": job.line} for job in _kanban_jobs(text, root, CRONTAB_JOB_SCRIPTS)]
+        _emit(args.format, {"job_lines": jobs}, [f"{job['line_number']}\t{job['line']}" for job in jobs])
+        return EXIT_YES if jobs else EXIT_NO
+
     if args.command == "crontab-removal-pattern":
         root = _kanban_root_arg(args.kanban_root)
         if root is None:
@@ -1524,6 +1930,21 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         pattern = crontab_removal_pattern(_read_input(args.input), root)
         _emit(args.format, {"pattern": pattern}, [pattern])
         return EXIT_YES
+
+    if args.command == "scheduler-entries":
+        root = _kanban_root_arg(args.kanban_root)
+        if root is None:
+            parser.error("scheduler-entries needs --kanban-root (or PGAI_AGENT_KANBAN_ROOT_PATH set)")
+        cfg = pathlib.Path(root) / PSEUDOCRON_SOURCE
+        pseudocron_text = cfg.read_text(encoding="utf-8", errors="replace") if cfg.is_file() else ""
+        crontab_text = _read_input(args.crontab_file) if args.crontab_file else ""
+        entries = scheduler_entries_naming(root, args.path, pseudocron_text=pseudocron_text, crontab_text=crontab_text)
+        _emit(
+            args.format,
+            {"entries": [e.to_dict() for e in entries]},
+            [f"{e.source}:{e.line_number}" for e in entries],
+        )
+        return EXIT_YES if entries else EXIT_NO
 
     if args.command == "sessions":
         root = _kanban_root_arg(args.kanban_root)

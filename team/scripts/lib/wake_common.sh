@@ -114,10 +114,13 @@
 # firing still deferred on repo-lock contention to the lock-starvation
 # guard (wlw_starvation_note_deferral, lib/wake_lock_wait.sh -- sourced by
 # wake_driver.sh, which every wake script sources before calling
-# wake_common_run).
+# wake_common_run). Its last step, every chain lock given back, retries a
+# temp sweep a scheduled cleanup skipped for a held lock while the skip
+# streak's record exists (temp_purge_retry_after_wake, lib/temp_purge.sh).
 #
 # Exported functions (public API for wake scripts):
-#   wake_common_preflight — script-level preflight checks.
+#   wake_common_preflight — script-level preflight checks (python3, and a
+#                           temp root this user can write).
 #   wake_common_run       — main entry point; sets up env, runs
 #                           multi-project loop.
 #   wake_stop_file_present — true while the operator's stop file exists
@@ -214,7 +217,9 @@ source "${SCRIPT_DIR}/../lib/wake_idle_stamp.sh"
 # ---------------------------------------------------------------------------
 # wake_common_preflight
 # Script-level preflight checks. Called by the wake script after sourcing
-# this file and the provider lib, before wake_common_run.
+# this file and the provider lib, before wake_common_run: python3 on PATH,
+# then the temp root (_wake_temp_root_preflight). Either failing exits 1
+# before any project is entered.
 # ---------------------------------------------------------------------------
 wake_common_preflight() {
   # Provider CLI is checked by the provider lib (it knows which binary to check).
@@ -224,6 +229,57 @@ wake_common_preflight() {
   # of that substrate runs, rather than failing opaquely partway through it.
   # CENSUS-ANCHOR: wake-common-01
   command -v python3 >/dev/null 2>&1 || { log "python3 not found in PATH"; exit 1; }
+  _wake_temp_root_preflight
+}
+
+# ---------------------------------------------------------------------------
+# _wake_temp_root_preflight
+# Refuse the firing when the temp root load_config resolved
+# (PGAI_AGENT_KANBAN_TEMP_DIR) is empty -- pgai_temp_dir refused it, and
+# load_config kept the refused folder in PGAI_TEMP_ROOT_REFUSED -- or fails
+# pgai_temp_dir_writable. Every scratch write of the dispatch that would
+# follow (the status backup, the prompt, the token capture) goes there, so
+# a provider call made now could not be recorded. On refusal: one
+# dual-channel error contract in the batch log (wake.temp_root_unwritable),
+# one operator-inbox entry (source wake:temp-root, a question naming only
+# the folder, so --once keeps one open entry however many wakes and agents
+# meet it), exit 1: no discovery, no task state change, no provider call.
+# A usable temp root returns 0 with no output, and a second call in the
+# same firing returns at once (wake_entry.sh calls it before the provider
+# CLI version query, wake_common_preflight again).
+# ---------------------------------------------------------------------------
+_wake_temp_root_preflight() {
+  [[ -n "${_WAKE_TEMP_ROOT_CHECKED:-}" ]] && return 0
+  local _dir="${PGAI_AGENT_KANBAN_TEMP_DIR:-}"
+  if [[ -n "$_dir" ]] && pgai_temp_dir_writable "$_dir"; then
+    _WAKE_TEMP_ROOT_CHECKED=1
+    return 0
+  fi
+  [[ -n "$_dir" ]] || _dir="${PGAI_TEMP_ROOT_REFUSED:-}"
+  [[ -n "$_dir" ]] || _dir="$(pgai_configured_temp_root "${TEAM_ROOT}/kanban.cfg")"
+  local _user _cfg _remedy _project _entry
+  _user="$(id -un 2>/dev/null || echo "uid ${EUID}")"
+  _cfg="${TEAM_ROOT}/kanban.cfg"
+  _remedy="sed -i $(printf '%q' "s|^tmp_root[[:space:]]*=.*|tmp_root = ${HOME:-/home/${_user}}|") $(printf '%q' "$_cfg")"
+  declare -F operator_inbox_notice >/dev/null 2>&1 \
+    || source "${SCRIPT_DIR}/../lib/operator_inbox_notice.sh"
+  _project="$(operator_inbox_project "$TEAM_ROOT")"
+  pgai_emit_error_contract "wake.temp_root_unwritable" \
+    "wake: the framework temp root ${_dir} cannot be used by ${_user} (it is missing, not writable, or owned by another user); no wake dispatches a task while it stands. Set [paths] tmp_root in ${_cfg} (or PGAI_AGENT_KANBAN_TEMP_DIR, which wins over it) to a folder this user owns." \
+    "$_remedy" "$_project" || true
+  if [[ -n "$_project" ]] && _entry="$(operator_inbox_notice "$TEAM_ROOT" "$_project" "wake:temp-root" \
+      "The framework temp root ${_dir} cannot be used by the user the kanban runs as, so no wake dispatches any task. Point the kanban at a temp root of its own?" \
+      "Every wake exits at its preflight without dispatching; the wake log reads wake.temp_root_unwritable." \
+      "Set [paths] tmp_root in ${_cfg} (or PGAI_AGENT_KANBAN_TEMP_DIR) to a folder that user owns, for example: ${_remedy}. The next wake creates the temp root mode 0700 and dispatches; then close this entry.")"; then
+    _entry="operator inbox entry ${_entry} is open"
+  else
+    _entry="operator inbox entry not written: ${_entry:-no project to hold it}"
+  fi
+  log "wake.temp_root_unwritable: the framework temp root ${_dir} cannot be used by ${_user}; no task dispatched this firing (${_entry}); fix: ${_remedy}"
+  # BLOCK-WORTHY: a dispatch whose scratch writes all fail spends a provider
+  # call whose result cannot be recorded; stop before any project is entered.
+  # CENSUS-ANCHOR: wake-common-temp-root-01
+  exit 1
 }
 
 # ---------------------------------------------------------------------------
@@ -347,6 +403,8 @@ wake_common_run() {
 
   # --- Multi-project iteration ---
   log "starting multi-project iteration (agent=${AGENT})"
+  # HALT-AFTER is for one project: a file at the kanban root is ignored, said once a batch.
+  _root_ha_warning="$(pgai_halt_after_root_warning "$KANBAN_ROOT")" && log "$_root_ha_warning"
 
   _ITER_PROJECT_COUNT=0
   # Projects run_project_chain declined this firing because another agent
@@ -620,6 +678,17 @@ wake_common_run() {
   # --- Idle stamp: written for each project whose pass was a clean idle
   # pass, removed for every other (lib/wake_idle_stamp.sh) ---
   wake_idle_stamp_finish "${_ITER_PROJECTS[@]}"
+
+  # --- The temp sweep a scheduled cleanup skipped for a held lock ---
+  # Every chain lock of this wake is given back by now. While the skip
+  # streak's record exists, the sweep is retried when no lock under locks/
+  # is held (temp_purge_retry_after_wake, lib/temp_purge.sh); without the
+  # record this is one file test and nothing more.
+  if [[ -e "${TEAM_ROOT}/logs/temp-purge-install-skip.streak" ]]; then
+    # shellcheck source=scripts/lib/temp_purge.sh
+    source "${SCRIPT_DIR}/../lib/temp_purge.sh"
+    temp_purge_retry_after_wake
+  fi
 
   clock_epoch_into _wake_now
   ELAPSED=$(( _wake_now - WAKE_START_EPOCH ))

@@ -22,7 +22,8 @@
 # WHAT IS A SENTINEL HERE
 # -----------------------
 # The three basenames HALT, HALT-AFTER and DEFER-LOW-BUGS, looked for at the
-# kanban root itself (the fleet-scoped HALT / HALT-AFTER) and directly under
+# kanban root itself (the fleet-scoped HALT, and a HALT-AFTER, which is ignored
+# there but still a leak) and directly under
 # every projects/<name>/ (the project-scoped forms). Nothing deeper: those
 # are the only two scopes the framework arms.
 #

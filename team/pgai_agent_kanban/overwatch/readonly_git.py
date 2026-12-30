@@ -104,7 +104,8 @@ def run_readonly_git(repo: Path | str, subcommand: str, *args: str, exact_bytes:
         exact_bytes: Decode the output with ``surrogateescape`` instead of
                     replacing undecodable bytes, so
                     ``result.stdout.encode("utf-8", "surrogateescape")``
-                    gives git's exact bytes back (a patch that must apply).
+                    gives git's exact bytes back, line endings included (a
+                    patch that must apply).
 
     Returns:
         The finished call, or None when *repo* is not a directory, git
@@ -162,7 +163,12 @@ def run_worktree_cleanup(repo: Path | str, verb: str, *args: str) -> GitResult |
 
 
 def _run(repo: Path | str, *argv: str, errors: str = "replace") -> GitResult | None:
-    """Run ``git -C <repo> <argv...>`` once the caller has checked *argv*."""
+    """Run ``git -C <repo> <argv...>`` once the caller has checked *argv*.
+
+    The output is read as bytes and decoded here, with *errors* for stdout:
+    text mode would turn every ``\r\n`` and lone ``\r`` into ``\n``, and a
+    caller asking for exact bytes must get git's line endings back.
+    """
     if not Path(repo).is_dir():
         return None
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
@@ -170,12 +176,10 @@ def _run(repo: Path | str, *argv: str, errors: str = "replace") -> GitResult | N
         done = subprocess.run(
             ["git", "-C", str(repo), *argv],
             capture_output=True,
-            text=True,
-            errors=errors,
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
             env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return GitResult(done.returncode, done.stdout, done.stderr)
+    return GitResult(done.returncode, done.stdout.decode("utf-8", errors), done.stderr.decode("utf-8", "replace"))

@@ -17,9 +17,14 @@ age, so every move is announced first:
     Called by the temp purge planner (``temp_plan``). The ``pollution``
     folder is kept at any age while one of its notice files names an entry
     that is still open, or names none because the inbox write failed (the
-    next move tries again). A notice whose project directory no longer
-    exists, or whose entry is closed or gone from the inbox, holds nothing:
-    the folder then follows its age rule.
+    next move tries again). The entry is looked up under the kanban root the
+    notice records and, when it is not open there, under the kanban root of
+    the running cleanup, so a notice still holds after the install was moved
+    to another folder. A notice whose project directory exists under neither
+    root, or whose entry is closed or gone from both inboxes, holds nothing:
+    the folder then follows its age rule. Only an entry whose Source is
+    ``pollution-quarantine`` counts, because entry numbers restart in every
+    project of every install.
 
 The notice file
 ---------------
@@ -121,7 +126,11 @@ def _write_notice(path: pathlib.Path, project: str, kanban_root: pathlib.Path, e
 
 
 def _entry_state(kanban_root: pathlib.Path, project: str, entry_id: str) -> str:
-    """``open``, ``closed`` (closed, removed, or no project directory) or ``unreadable``."""
+    """``open``, ``closed`` (closed, removed, or no project directory) or ``unreadable``.
+
+    Only an open entry of this module's :data:`INBOX_SOURCE` is ``open``: an
+    open entry with the same number about something else is another entry.
+    """
     from pgai_agent_kanban.ops.context import OpsContext
     from pgai_agent_kanban.overwatch import inbox
 
@@ -131,7 +140,18 @@ def _entry_state(kanban_root: pathlib.Path, project: str, entry_id: str) -> str:
         entries = inbox.list_open(OpsContext(kanban_root=kanban_root), project)
     except (inbox.InboxError, OSError):
         return "unreadable"
-    return "open" if any(entry.entry_id == entry_id for entry in entries) else "closed"
+    ours = (entry for entry in entries if entry.source.strip() == INBOX_SOURCE)
+    return "open" if any(entry.entry_id == entry_id for entry in ours) else "closed"
+
+
+def _running_root() -> pathlib.Path | None:
+    """The kanban root of the running process, or None when the environment names none."""
+    from pgai_agent_kanban.ops.context import OpsContext
+
+    try:
+        return OpsContext.from_env().kanban_root
+    except RuntimeError:
+        return None
 
 
 def _texts(project: str, pollution_dir: pathlib.Path, dev_tree: str, task_id: str, root: pathlib.Path) -> dict:
@@ -216,6 +236,7 @@ def open_notice(pollution_dir: str | os.PathLike[str]) -> str:
         names = sorted(child.name for child in folder.iterdir() if child.name.startswith(NOTICE_PREFIX))
     except OSError:
         return ""
+    running = _running_root() if names else None
     for name in names:
         try:
             recorded = read_notice(folder / name)
@@ -226,7 +247,11 @@ def open_notice(pollution_dir: str | os.PathLike[str]) -> str:
             return f"the operator-inbox entry for project {project} is not written yet"
         if not ini.is_project_name(project) or not recorded["kanban_root"]:
             continue
-        state = _entry_state(pathlib.Path(recorded["kanban_root"]), project, recorded["entry"])
+        recorded_root = pathlib.Path(recorded["kanban_root"])
+        state = _entry_state(recorded_root, project, recorded["entry"])
+        # The install may have moved since the notice was written: ask its root as it is now.
+        if state == "closed" and running is not None and running != recorded_root.resolve():
+            state = _entry_state(running, project, recorded["entry"])
         if state == "open":
             return f"operator-inbox entry {recorded['entry']} of project {project} is open"
         if state == "unreadable":

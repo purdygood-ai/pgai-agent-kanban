@@ -18,5 +18,4 @@ Active provider: claude[K
 [0;36mwriter: [0m[2m0/0[0m[K
 [0;36mtester: [0m[2m0/0[0m[K
 [0;36mcm:     [0m[2m0/0[0m[K
-[K
-[J
+[K[J

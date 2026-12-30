@@ -70,7 +70,9 @@ already exist. It never asks a model anything and adds no mutation path.
     WONT-DO (:func:`release_waiting_on`), nothing else of that release can
     run: the entry's Meanwhile line and the Blockers note say the release
     is waiting on the task, naming the version, instead of promising that
-    the chain carries on.
+    the chain carries on. The task's state is read again just before the
+    entry is written; a task that reads DONE or WONT-DO by then (closed
+    earlier in the same sweep) gets nothing written, and the result says so.
 
 ``runaway``
     The runaway detector's own stop (:func:`pgai_agent_kanban.overwatch.
@@ -121,10 +123,15 @@ A decided action that did not run, told to the operator
 -------------------------------------------------------
 Some decided actions do not run and would not run on a later firing either:
 a verb ``[overwatch] block_triage = false`` keeps unrun while its task is
-still stopped, and a HALT-first envelope that failed (the repair HALT could
-not be written). Each writes one operator-inbox entry and nothing else
-(:func:`report_not_carried_out`): what was decided, that it did not run and
-why, and runnable commands that resolve the stop. The decision wake reports
+still stopped, a HALT-first envelope that failed (the repair HALT could
+not be written), a resolution stage that raised on a chain HALT (the
+HALT stays as it is), and a ``clear-chain-halt`` that could not back up
+or remove a chain HALT whose cause is resolved (the entry names the HALT,
+quotes the error and says what to repair; every sweep still tries the
+clear, and the first that removes it needs no answer). Each writes one
+operator-inbox entry and nothing else (:func:`report_not_carried_out`):
+what was decided, that it did not run and why, and runnable commands that
+resolve the stop. The decision wake reports
 an executor that raised the same way. The entry's question starts with a
 fixed lead naming the action and the subject, and an open entry with that
 lead and source is reused, so a firing that meets the same failure again
@@ -176,6 +183,7 @@ from pgai_agent_kanban.overwatch import runaway  # noqa: E402
 from pgai_agent_kanban.overwatch.block_record import (  # noqa: E402
     ACTION_VERBS,
     BlockRecordError,
+    has_block_record,
     load_block_record,
     update_block_record,
 )
@@ -243,6 +251,9 @@ _LEDGER_RUNAWAY = "runaway"
 _TRIAGE_OFF = "[overwatch] block_triage is false, which keeps OVERWATCH to records"
 
 #: Task states that end a task, and those that mean it is not blocked.
+#: defer_to_stage's status for a resolution stage that raised.
+STAGE_FAILED = "failed"
+
 _TERMINAL = frozenset({"DONE", "WONT-DO"})
 _NOT_BLOCKED = frozenset({"DONE", "WONT-DO", "WORKING", "BACKLOG", "WAITING"})
 
@@ -601,7 +612,9 @@ def _count_requeue(run: _Run) -> str:
 def _clear_needs_human(run: _Run, entry_id: str | None) -> bool:
     """Set the task's Needs Human to no, and name a new inbox entry in its
     Blockers, through the status-writer; True when status.md changed. A task
-    whose ## State is not one of the six states is left untouched."""
+    whose ## State is not one of the six states is left untouched, and a
+    BLOCKED task with no Block Record gets the two sections alone, so no
+    record is added."""
     assert run.status_file is not None and run.task_id is not None
     text = run.status_text()
     state = ts.section_value(text, "State").strip().upper()
@@ -633,6 +646,13 @@ def _clear_needs_human(run: _Run, entry_id: str | None) -> bool:
         # entry was closed); opened here first, the block starts when the
         # stop did, never later than the decision time its end carries.
         run.ledger_open()
+        if not has_block_record(text):
+            # BLOCKED written again through the status-writer would give the
+            # block a record of the default reason, read later as a new
+            # block: the task keeps having none, and only these two change.
+            updates = {"Needs Human": "no", **({"Blockers": blockers} if blockers is not None else {})}
+            ts.set_sections(run.status_file, updates)
+            return True
     ts.write_task_status(
         run.status_file,
         state=state,
@@ -827,6 +847,17 @@ def _run_clear_chain_halt(run: _Run, verb: str) -> _VerbRun:
     if clear.cleared:
         line = f"{clear.step} (backup: {clear.backup_path})"
         return _VerbRun(done=True, detail=f"{verb}: {clear.step}", verbs_run=[line])
+    if clear.removal_failed:
+        # Still the HALT decided on, and it could not be removed: an error the
+        # operator is told about once, not a HALT that changed or went away.
+        if clear.backup_path is None:
+            repair = f"make {run.project_root / 'overwatch' / 'backups'} writable by the user OVERWATCH runs as"
+        else:
+            repair = f"let the user OVERWATCH runs as delete {run.halt_path} (check {run.project_root})"
+        return _VerbRun(
+            error=f"the cause of the HALT at {run.halt_path} is resolved, but the HALT could not be removed "
+            f"({clear.error}); to let the next sweep clear it, {repair}"
+        )
     return _VerbRun(skipped=True, detail=f"{verb} left the HALT in place: {clear.error}")
 
 
@@ -857,7 +888,9 @@ def _run_resolution_stage(run: _Run, verb: str) -> _VerbRun:
     line = f"{verb}: {deferral.detail}"
     if deferral.status == STAGE_EXECUTED:
         return _VerbRun(done=True, detail=line, verbs_run=[line], stage_event=deferral.decision_event_appended)
-    if run.task_id is not None:
+    if run.task_id is not None or deferral.status == STAGE_FAILED:
+        # A stage that raised did not run, on a HALT as on a task; one that
+        # declined a HALT has asked through its own lane already.
         return _VerbRun(error=deferral.detail, verbs_run=[line])
     return _VerbRun(skipped=True, detail=line)
 
@@ -975,7 +1008,21 @@ def _park(
 ) -> ExecutionResult:
     """Write *inbox*'s entry (reusing an open one), clear the task's Needs
     Human, and record it all when anything changed. Runs inside the envelope
-    for a task, outside it otherwise."""
+    for a task, outside it otherwise.
+
+    The task's state is read again first: a stop gathered earlier in the
+    sweep can be out of date (a cancel-and-rebundle drill on the HALT closes
+    the RC's tasks WONT-DO), and a task that now reads DONE or WONT-DO gets
+    no entry, no status write and no Decision event."""
+    if run.has_task():
+        state = run.task_state()
+        if state in _TERMINAL:
+            return run.result(
+                STATUS_NOTHING,
+                f"{run.task_id} reads {state} now; no inbox entry, ## Blockers, Needs Human or Decision event "
+                "written",
+                verb_error=verb_error,
+            )
     already = _open_entry(run, inbox)
     if already is not None and not (run.has_task() and _needs_human(run) != "no"):
         return run.result(
@@ -1081,6 +1128,11 @@ def _carry_out_verb(run: _Run, verb: str, runner: Callable[[_Run, str], _VerbRun
             )
         return run.result(STATUS_NOTHING, done.detail)
     if not done.done:
+        if run.task_id is None and run.inputs.subject == dc.SUBJECT_HALT:
+            # The HALT stands: the operator gets the error and the unhalt
+            # command, and the HALT itself is left as it is.
+            fix = f"Fix what the error names; the next sweep runs {verb} again"
+            return _report_declined(run, done.error, fix, STATUS_NOTHING, f"{verb} could not be carried out")
         inbox = dc.inbox_after_verb(run.inputs, verb, done.error)
         return _park(run, inbox, verb_error=done.error, verbs_run=done.verbs_run)
     run.ledger_open()

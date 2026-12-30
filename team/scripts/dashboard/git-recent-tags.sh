@@ -12,8 +12,10 @@
 # Document-workflow projects (workflow_type=document) are omitted.
 # A release project whose dev tree is missing, unconfigured, or not a git
 # repo renders a clear-error line ("git tree not available: <path>") for
-# that project's section and continues to the next project, without
-# breaking the window or performing any network git operation.
+# that project's section, and one whose tags git cannot list (a damaged
+# packed-refs, say) renders "git tags could not be read: <path>"; either
+# way the script continues to the next project, without breaking the
+# window or performing any network git operation.
 #
 # All tag data rendered by this script comes from local tag refs only
 # (`git tag --list`, `git log -1`) — no fetch, pull, push, clone, or
@@ -60,6 +62,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --project)
       PROJECT_FILTER="${2:-}"
+      if [[ -z "$PROJECT_FILTER" || "$PROJECT_FILTER" == --* ]]; then
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would show every project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_git_recent_tags.project_needs_value" \
+          "git-recent-tags.sh: --project needs a value (see git-recent-tags.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: dashboard-git-recent-tags-project-needs-value-01
+        exit 1
+      fi
       shift 2
       ;;
     *)
@@ -108,7 +119,8 @@ YELLOW="$(ansi_code yellow)"
 # ---------------------------------------------------------------------------
 # render_project_recent_tags <project_name> <dev_tree> <branch_prefix>
 # Renders the recent tags block for one project. Gracefully degrades when
-# the dev tree is missing or not a git repo — prints a warning and returns 0.
+# the dev tree is missing or not a git repo, or when git cannot list its
+# tags — prints a warning naming the tree and returns 0.
 # ---------------------------------------------------------------------------
 render_project_recent_tags() {
   local proj_name="$1"
@@ -160,8 +172,19 @@ render_project_recent_tags() {
   # Uses --sort=-version:refname so tags sort correctly (version sort handles
   # v0.2.0 > v0.10.0 correctly; naive string sort would not).
   # -------------------------------------------------------------------------
+  # The list is cut to ten after git has exited, so a git that fails is told
+  # apart from a repository with no matching tag.
   local tags_output
-  tags_output="$(git -C "$dev_tree" tag --list "$tag_pattern" --sort=-version:refname 2>/dev/null | head -10 || true)"
+  local -a newest_tags=()
+  if ! tags_output="$(git -C "$dev_tree" tag --list "$tag_pattern" --sort=-version:refname 2>/dev/null)"; then
+    printf '%sgit tags could not be read: %s%s\n' "$YELLOW" "$dev_tree" "$RESET"
+    printf '\n'
+    return 0
+  fi
+  if [[ -n "$tags_output" ]]; then
+    mapfile -t -n 10 newest_tags <<< "$tags_output"
+    printf -v tags_output '%s\n' "${newest_tags[@]}"
+  fi
 
   if [[ -z "$tags_output" ]]; then
     printf '  %s(no tags found)%s\n' "$DIM" "$RESET"
@@ -171,7 +194,7 @@ render_project_recent_tags() {
       # Get the tag date — dereference annotated tags to the tag object itself.
       # %(*objectname) is empty for lightweight tags; fall back to commit date.
       local tag_date
-      tag_date="$(git -C "$dev_tree" log -1 --format="%ai" "${tag}" 2>/dev/null \
+      tag_date="$(git -C "$dev_tree" log -1 --format="%ai" "${tag}" -- 2>/dev/null \
                   | cut -c1-10 || echo "unknown")"
       printf '  %s%-30s%s  %s%s%s\n' \
         "${GREEN}${BOLD}" "$tag" "$RESET" \

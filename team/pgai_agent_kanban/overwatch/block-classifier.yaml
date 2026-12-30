@@ -30,7 +30,11 @@
 #                   {branch}; an unknown key reads `unknown`. escalate is
 #                   never a decision. On a row with an action it applies
 #                   once triage stops: max_attempts spent, an unmet
-#                   precondition, or the requeue budget spent.
+#                   precondition, or the requeue budget spent. Either shape
+#                   may add cases: {KEY=VALUE: {inbox: QUESTION, answer:
+#                   TEXT}}, a question and answer asked instead when the
+#                   record's evidence carries KEY with VALUE (case-blind);
+#                   the first matching case wins.
 #   action          one of: requeue_owner, prune_worktree_then_requeue,
 #                   recompute_gate, defer_to_resolution_stage,
 #                   run_allowlisted_verb. Omitted, with the five keys below,
@@ -75,6 +79,11 @@
 #                          accepts `snapshot` (evidence to save under
 #                          artifacts/block-evidence/ first: commits_ahead,
 #                          dirty_patch) and `reset_zero_progress` (true|false).
+#                          A requeue_owner row without `resume` keeps a
+#                          feature branch holding commits of its own: the
+#                          executor records resume: branch when the task's
+#                          feature branch holds commits no other ref
+#                          reaches, and leaves resume as it is otherwise.
 #                          The other actions take no params.
 #   cooldown_before_first  true: the first sighting (attempts 0, no
 #                          cooldown_until yet) waits one window before the
@@ -135,8 +144,8 @@ reason_codes:
       inbox: "{task_id} was killed at the per-task timeout again after a requeue on its existing branch: split it into smaller tickets, or raise the timeout?"
       answer: "split the task into smaller tickets or raise [wake] max_task_seconds; the feature branch and the commits-ahead snapshot under artifacts/block-evidence/ keep the work done so far"
 
-  # Still refusing after 3: a fleet-level cause (provider, model or usage
-  # limit), which only a human changes.
+  # Still refusing after 3: a fleet-level cause (provider, model, access or
+  # usage limit), which only a human changes.
   provider_refusal:
     action: requeue_owner
     params:
@@ -149,14 +158,20 @@ reason_codes:
     verification: zero_progress_not_readvanced
     preconditions: []
     decision:
-      inbox: "The provider keeps refusing {task_id} (signature={signature}) after every retry: is the provider login, the configured model or the account's usage limit at fault?"
-      answer: "check the active provider's authentication, the model it is configured to use and the account's usage limit; these are fleet-wide and refuse every task until fixed"
+      inbox: "The provider keeps refusing {task_id} (signature={signature}) after every retry: is the provider login or its access, the configured model or the account's usage limit at fault?"
+      answer: "check the active provider's authentication and what its login or key may access, the model it is configured to use and the account's usage limit; these are fleet-wide and refuse every task until fixed"
+      cases:
+        signature=auth:
+          inbox: "The provider keeps refusing {task_id} (signature=auth) after every retry: the provider CLI is not logged in, or its login or API key was rejected. Log in to the provider CLI?"
+          answer: "log in to the active provider's CLI (for claude: claude auth login, then claude auth status --json) or replace its API key in the secrets file, then confirm with scripts/provider-status.sh; this is fleet-wide and refuses every task until fixed"
 
-  # Zero-progress cap reached: returned to BACKLOG once, then asked.
+  # Zero-progress cap reached: returned to BACKLOG once with the count reset
+  # (the requeued attempt gets the full cap), then asked.
   zero_progress:
     action: requeue_owner
     params:
       note: "previous attempt exited cleanly without forward progress; re-read the task README and status before continuing"
+      reset_zero_progress: true
     max_attempts: 1
     cooldown_s: 1800
     backoff: none

@@ -3,8 +3,9 @@
 project_summary.py — Comprehensive historical audit report for a named project.
 
 Reads bugs, priorities, requirements, release-notes, and task status files
-for a project registered under projects/<name>/ and produces a structured
-report covering:
+for a project registered under projects/<name>/, together with the bugs,
+priorities, requirements and task folders an archive run moved to
+archive/<name>/, and produces a structured report covering:
 
   - Project overview (version, release history)
   - Requirements (shipped / in-flight / queued + last-5 one-liners)
@@ -15,7 +16,16 @@ report covering:
 
 Two summary modes:
   offline (default)  — one-liners extracted from file metadata; fast, no LLM cost.
-  llm (--llm flag)   — sends each item to the Anthropic API for polished prose.
+  llm (--llm flag)   — one model call per item for polished prose, made by the
+                       active provider's CLI ([providers] active) with the
+                       summary model ([models.<provider>] summary, else that
+                       section's default, else the CLI's own), in the wake
+                       environment. No key variable of its own is read.
+                       Run it through scripts/project-summary.sh, which loads
+                       that environment, checks the CLI and sets
+                       PGAI_SUMMARY_CALL; a call that fails or does not answer
+                       within 60 seconds gets a WARNING line and the item's
+                       offline one-liner.
 
 Usage:
     python3 team/pgai_agent_kanban/reports/project_summary.py [options]
@@ -27,7 +37,8 @@ Options:
     --days N              Limit "recent" sections to last N days (default: no limit).
     --brief               Counts only — no per-item summaries.
     --all                 Show all items (override default truncation).
-    --llm                 Use LLM mode for summaries (requires ANTHROPIC_API_KEY).
+    --llm                 Use LLM mode for summaries: the active provider's CLI
+                          and the summary model, in the wake environment.
     --format text|md|json Output format (default: text).
     --output FILE         Write output to FILE instead of stdout.
     -h, --help            Show this help and exit.
@@ -35,11 +46,13 @@ Options:
 Environment:
     PGAI_AGENT_KANBAN_ROOT_PATH         Kanban root (required; no default -- unset or empty
                                         fails loud with exit 1).
-    ANTHROPIC_API_KEY                   Required when --llm is used.
+    PGAI_SUMMARY_CALL                   Required when --llm is used: the command that makes
+                                        one model call. scripts/project-summary.sh sets it.
 
 Exit codes:
     0  Success.
-    1  Usage error or unrecoverable configuration failure.
+    1  Usage error or unrecoverable configuration failure, including --llm
+       without PGAI_SUMMARY_CALL.
 """
 
 from __future__ import annotations
@@ -48,6 +61,8 @@ import json
 import os
 import pathlib
 import re
+import signal
+import subprocess
 import sys
 from datetime import datetime, timedelta, UTC
 from typing import Any
@@ -64,7 +79,14 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.lib.dev_tree import project_dev_tree
+from pgai_agent_kanban.archive.layout import (  # noqa: E402
+    CATEGORY_BUGS,
+    CATEGORY_PRIORITY,
+    CATEGORY_REQUIREMENTS,
+    archive_layout_for_category_dir,
+)
+from pgai_agent_kanban.archive.lookup import task_dirs_with_archived  # noqa: E402
+from pgai_agent_kanban.lib.dev_tree import project_dev_tree  # noqa: E402
 from pgai_agent_kanban.lib.html_comments import strip_html_comments  # noqa: E402
 from pgai_agent_kanban.task_status import read_section, section_value  # noqa: E402
 
@@ -97,6 +119,18 @@ _DONE_TASK_STATUSES = {_STATUS_DONE}
 _INFLIGHT_TASK_STATUSES = {_STATUS_WORKING, _STATUS_BACKLOG, _STATUS_WAITING, _STATUS_BLOCKED}
 
 _SEVERITY_ORDER = ["critical", "high", "medium", "low", "unknown"]
+
+# The helper files a project scaffold places in each intake folder (see
+# team/templates/project/<workflow>/ and ops.projects' template and README
+# copies), lower-cased. A loader skips a file only when its whole name,
+# compared without regard to case, is one of these; an item whose slug merely
+# contains "readme" or "template" is read like any other.
+_HELPER_FILE_NAMES: dict[str, frozenset[str]] = {
+    CATEGORY_BUGS: frozenset({"readme.md", "bug-template.md"}),
+    CATEGORY_PRIORITY: frozenset({"readme.md", "priority-template.md"}),
+    CATEGORY_REQUIREMENTS: frozenset({"readme.md", "requirements-template.md"}),
+}
+_RELEASE_NOTES_HELPER_FILE_NAMES = frozenset({"release-notes-template.md"})
 _KNOWN_SEVERITIES = {"critical", "high", "medium", "low"}
 
 
@@ -419,7 +453,7 @@ class RequirementItem:
 class ReleaseNote:
     """Parsed representation of a release notes file."""
 
-    __slots__ = ("path", "version", "release_date", "summary", "oneliner")
+    __slots__ = ("path", "version", "release_date", "shipped_at", "summary", "oneliner")
 
     def __init__(self, path: pathlib.Path) -> None:
         self.path = path
@@ -435,6 +469,8 @@ class ReleaseNote:
 
         date_str = _extract_bold_field(text, "Release Date")
         self.release_date = _parse_date_loose(date_str)
+        # The recorded ship time (UTC), set by _load_release_notes for the last release only.
+        self.shipped_at: datetime | None = None
 
         self.summary = _extract_field(text, "Summary") or ""
         self.oneliner = ""
@@ -529,12 +565,37 @@ def _sort_key_date(dt: datetime | None) -> datetime:
 # ---------------------------------------------------------------------------
 
 
+def _category_files(project_root: pathlib.Path, category: str) -> list[pathlib.Path]:
+    """Return the item files of *category* for the project at *project_root*, live and archived.
+
+    Reads ``<project_root>/<category>/*.md`` and the same folder in the
+    project's archive (``archive/<project>/<category>/``, located by
+    ``archive_layout_for_category_dir``). A file present in both places is
+    read once, from the live folder. Helper files named in
+    ``_HELPER_FILE_NAMES`` are skipped in both. A project with no archive, or
+    a *project_root* not in the ``<kanban_root>/projects/<project>`` shape,
+    reads its live folder alone. Sorted by file name.
+    """
+    skip = _HELPER_FILE_NAMES.get(category, frozenset())
+    live_dir = project_root / category
+    folders = [live_dir]
+    layout = archive_layout_for_category_dir(live_dir, category)
+    if layout is not None:
+        folders.append(layout.category_dir(category))
+    chosen: dict[str, pathlib.Path] = {}
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for f in sorted(folder.glob("*.md")):
+            if f.name.lower() in skip or f.name in chosen:
+                continue
+            chosen[f.name] = f
+    return [chosen[name] for name in sorted(chosen)]
+
+
 def _load_bugs(project_root: pathlib.Path) -> list[BugItem]:
-    bugs_dir = project_root / "bugs"
-    if not bugs_dir.is_dir():
-        return []
     items = []
-    for f in sorted(bugs_dir.glob("*.md")):
+    for f in _category_files(project_root, CATEGORY_BUGS):
         try:
             items.append(BugItem(f))
         except Exception:  # noqa: BLE001 -- an unparseable file is left out of the summary, never fatal to it
@@ -543,14 +604,8 @@ def _load_bugs(project_root: pathlib.Path) -> list[BugItem]:
 
 
 def _load_priorities(project_root: pathlib.Path) -> list[PriorityItem]:
-    priority_dir = project_root / "priority"
-    if not priority_dir.is_dir():
-        return []
     items = []
-    for f in sorted(priority_dir.glob("*.md")):
-        # Skip template files
-        if "template" in f.name.lower():
-            continue
+    for f in _category_files(project_root, CATEGORY_PRIORITY):
         try:
             items.append(PriorityItem(f))
         except Exception:  # noqa: BLE001 -- an unparseable file is left out of the summary, never fatal to it
@@ -559,13 +614,8 @@ def _load_priorities(project_root: pathlib.Path) -> list[PriorityItem]:
 
 
 def _load_requirements(project_root: pathlib.Path) -> list[RequirementItem]:
-    req_dir = project_root / "requirements"
-    if not req_dir.is_dir():
-        return []
     items = []
-    for f in sorted(req_dir.glob("*.md")):
-        if "template" in f.name.lower() or "readme" in f.name.lower():
-            continue
+    for f in _category_files(project_root, CATEGORY_REQUIREMENTS):
         try:
             items.append(RequirementItem(f))
         except Exception:  # noqa: BLE001 -- an unparseable file is left out of the summary, never fatal to it
@@ -603,7 +653,7 @@ def _load_release_notes(kanban_root: pathlib.Path, project_root: pathlib.Path) -
         if f.name in seen:
             continue
         seen.add(f.name)
-        if "template" in f.name.lower():
+        if f.name.lower() in _RELEASE_NOTES_HELPER_FILE_NAMES:
             continue
         try:
             items.append(ReleaseNote(f))
@@ -612,15 +662,38 @@ def _load_release_notes(kanban_root: pathlib.Path, project_root: pathlib.Path) -
 
     # Sort by version tuple ascending
     items.sort(key=lambda r: r.version_tuple())
+    if items:
+        items[-1].shipped_at = _recorded_ship_time(project_root / "release-state" / f"{items[-1].version}.json")
     return items
 
 
+def _recorded_ship_time(record: pathlib.Path) -> datetime | None:
+    """The ``closed_at`` of a per-release record whose ``outcome`` is ``shipped``, else None.
+
+    A record that is absent, cannot be read or parsed, or carries another
+    outcome (``cancelled``, ``in_progress``) gives None, never an error.
+    """
+    try:
+        data = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("outcome") != "shipped" or not isinstance(data.get("closed_at"), str):
+        return None
+    return _parse_date_loose(data["closed_at"])
+
+
 def _load_task_events(project_root: pathlib.Path, cutoff: datetime | None) -> list[TaskEvent]:
-    tasks_dir = project_root / "tasks"
-    if not tasks_dir.is_dir():
-        return []
+    """Return one TaskEvent per live or archived task folder holding a ``status.md``.
+
+    Walks ``task_dirs_with_archived(<project_root>/tasks)``, so a task the
+    archive run moved still counts in Recent Activity under the same *cutoff*;
+    a task that is live is read from its live folder.
+    """
     events: list[TaskEvent] = []
-    for status_file in sorted(tasks_dir.glob("*/status.md")):
+    for task_dir in task_dirs_with_archived(project_root / "tasks"):
+        status_file = task_dir / "status.md"
+        if not status_file.is_file():
+            continue
         try:
             ev = TaskEvent(status_file)
         except Exception:  # noqa: BLE001 -- an unparseable file is left out of the summary, never fatal to it
@@ -695,96 +768,75 @@ def apply_offline_summaries(
 # ---------------------------------------------------------------------------
 
 
-def _call_anthropic_api(content: str, api_key: str) -> str:
-    """Send content to the Anthropic Messages API and return a one-line summary.
+#: The environment variable naming the command that makes one model call:
+#: scripts/project-summary.sh --llm sets it to lib/summary_model_call.sh after
+#: loading the wake environment and resolving the active provider and model.
+SUMMARY_CALL_ENV = "PGAI_SUMMARY_CALL"
 
-    Uses the standard messages endpoint with a small max_tokens budget.
-    Raises RuntimeError on any failure.
-    """
-    import json as _json
-    import urllib.error
-    import urllib.request
+#: How long one summary call may take before it is stopped and the item gets
+#: its offline one-liner.
+LLM_CALL_TIMEOUT_SECONDS = 60
 
-    prompt = (
+#: How long a stopped call is given to exit after SIGTERM before SIGKILL.
+_LLM_CALL_KILL_GRACE_SECONDS = 5
+
+
+def _summary_prompt(content: str) -> str:
+    """The prompt of one summary call: the instruction and the first 4000 characters of *content*."""
+    return (
         "Summarize the following kanban artifact in exactly one sentence (max 80 characters). "
         "Output only the sentence — no preamble, no trailing punctuation beyond a period.\n\n" + content[:4000]
     )
-    payload = {
-        "model": "claude-haiku-4-5",
-        "max_tokens": 100,
-        "messages": [{"role": "user", "content": prompt}],
-    }
-    data = _json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
-        data=data,
-        headers={
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = _json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Anthropic API HTTP {e.code}: {e.read().decode()[:200]}") from e
-    except Exception as e:
-        raise RuntimeError(f"Anthropic API error: {e}") from e
-
-    try:
-        text = body["content"][0]["text"].strip()
-    except (KeyError, IndexError, TypeError) as e:
-        raise RuntimeError(f"Unexpected API response shape: {body!r}") from e
-
-    return _truncate(text)
 
 
-def _call_claude_cli(content: str) -> str:
-    """Use the local `claude` CLI to produce a one-line summary.
+def _stop_call(proc: subprocess.Popen) -> None:
+    """Stop *proc* and everything it started (its own session): SIGTERM, then SIGKILL after a grace period."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            proc.communicate(timeout=_LLM_CALL_KILL_GRACE_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
-    Invoked when ANTHROPIC_API_KEY is absent but the Claude CLI is available
-    (e.g. the installation uses OAuth credentials written by `claude login`).
-    Raises RuntimeError on any failure.
+
+def _llm_summarize(content: str, call: str) -> str:
+    """Produce a one-line summary of *content* with one model call.
+
+    *call* is the command project-summary.sh named in ``PGAI_SUMMARY_CALL``;
+    it is given the prompt as its one argument, makes the call through the
+    active provider's library and prints the answer. The first line of that
+    answer, truncated, is the summary. The call runs in a session of its own,
+    so a call that does not answer within ``LLM_CALL_TIMEOUT_SECONDS`` is
+    stopped together with the CLI it started.
+
+    Raises RuntimeError when the call cannot start, exits non-zero or does not
+    answer in time.
     """
-    import subprocess
-
-    prompt = (
-        "Summarize the following kanban artifact in exactly one sentence (max 80 characters). "
-        "Output only the sentence — no preamble, no trailing punctuation beyond a period.\n\n" + content[:4000]
-    )
     try:
-        result = subprocess.run(
-            ["claude", "--print", "--model", "claude-haiku-4-5", prompt],
-            capture_output=True,
+        proc = subprocess.Popen(
+            [call, _summary_prompt(content)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=60,
+            start_new_session=True,
         )
-    except FileNotFoundError as e:
-        raise RuntimeError("claude CLI not found in PATH") from e
+    except OSError as e:
+        raise RuntimeError(f"model call could not start ({call}): {e}") from e
+    try:
+        stdout, stderr = proc.communicate(timeout=LLM_CALL_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as e:
-        raise RuntimeError("claude CLI timed out") from e
-    except Exception as e:
-        raise RuntimeError(f"claude CLI error: {e}") from e
+        _stop_call(proc)
+        raise RuntimeError(f"model call did not answer within {LLM_CALL_TIMEOUT_SECONDS} seconds") from e
 
-    if result.returncode != 0:
-        raise RuntimeError(f"claude CLI exited {result.returncode}: {result.stderr[:200]}")
-    return _truncate(result.stdout.strip().splitlines()[0] if result.stdout.strip() else "")
-
-
-def _llm_summarize(content: str, api_key: str) -> str:
-    """Produce a one-line summary via LLM, using API key or CLI as available.
-
-    Priority order:
-    1. Anthropic Messages API (when api_key is non-empty).
-    2. Local `claude` CLI (when api_key is empty but CLI is available).
-
-    Raises RuntimeError when neither path succeeds.
-    """
-    if api_key:
-        return _call_anthropic_api(content, api_key)
-    return _call_claude_cli(content)
+    if proc.returncode != 0:
+        detail = " ".join(stderr.split())
+        raise RuntimeError(f"model call exited {proc.returncode}: {detail[:200]}")
+    return _truncate(stdout.strip().splitlines()[0] if stdout.strip() else "")
 
 
 def apply_llm_summaries(
@@ -792,12 +844,9 @@ def apply_llm_summaries(
     priorities: list[PriorityItem],
     requirements: list[RequirementItem],
     releases: list[ReleaseNote],
-    api_key: str,
+    call: str,
 ) -> None:
-    """Fill .oneliner on every item using LLM API calls.
-
-    Uses the Anthropic Messages API when api_key is set, falling back to the
-    local `claude` CLI (OAuth flow) when only that is available.
+    """Fill .oneliner on every item with one model call each, made by *call* (see _llm_summarize).
 
     Falls back to offline summary on per-item errors so one bad call does not
     abort the entire report.
@@ -809,7 +858,7 @@ def apply_llm_summaries(
         text = _safe_read(b.path)
         if text:
             try:
-                b.oneliner = _llm_summarize(text, api_key)
+                b.oneliner = _llm_summarize(text, call)
             except RuntimeError as e:
                 b.oneliner = _truncate(f"[LLM error] {b.oneliner}")
                 sys.stderr.write(f"WARNING: LLM summary for {b.bug_id}: {e}\n")
@@ -818,7 +867,7 @@ def apply_llm_summaries(
         text = _safe_read(p.path)
         if text:
             try:
-                p.oneliner = _llm_summarize(text, api_key)
+                p.oneliner = _llm_summarize(text, call)
             except RuntimeError as e:
                 p.oneliner = _truncate(f"[LLM error] {p.oneliner}")
                 sys.stderr.write(f"WARNING: LLM summary for {p.priority_id}: {e}\n")
@@ -827,7 +876,7 @@ def apply_llm_summaries(
         text = _safe_read(r.path)
         if text:
             try:
-                r.oneliner = _llm_summarize(text, api_key)
+                r.oneliner = _llm_summarize(text, call)
             except RuntimeError as e:
                 r.oneliner = _truncate(f"[LLM error] {r.oneliner}")
                 sys.stderr.write(f"WARNING: LLM summary for {r.req_id}: {e}\n")
@@ -836,7 +885,7 @@ def apply_llm_summaries(
         text = _safe_read(rn.path)
         if text:
             try:
-                rn.oneliner = _llm_summarize(text, api_key)
+                rn.oneliner = _llm_summarize(text, call)
             except RuntimeError as e:
                 rn.oneliner = _truncate(f"[LLM error] {rn.oneliner}")
                 sys.stderr.write(f"WARNING: LLM summary for {rn.version}: {e}\n")
@@ -918,20 +967,28 @@ class ProjectReport:
             return None
         return self.releases[0].release_date
 
-    def time_since_last_release(self) -> str:
-        """Return the age of the last release as ``"<N>h ago"`` (under a day) or ``"<N>d ago"``.
+    def time_since_last_release(self, now: datetime | None = None) -> str:
+        """Return the age of the last release, never negative.
 
-        ``"unknown"`` when no release note carries a date.
+        From the recorded ship time when there is one: ``"<N>h ago"`` under a
+        day, ``"<N>d ago"`` from one day on. Otherwise from the date of its
+        release notes, in whole days on the host's local calendar (the notes
+        carry the local date): ``"today"`` or ``"<N>d ago"``. ``"unknown"``
+        when there is neither. *now* is an aware time, the current one when
+        omitted.
         """
+        now = now or datetime.now(tz=UTC)
+        shipped_at = self.releases[-1].shipped_at if self.releases else None
+        if shipped_at is not None:
+            delta = max(now - shipped_at, timedelta(0))
+            if delta.days == 0:
+                return f"{delta.seconds // 3600}h ago"
+            return f"{delta.days}d ago"
         dt = self.last_release_date()
         if dt is None:
             return "unknown"
-        now = datetime.now(tz=UTC)
-        delta = now - dt
-        if delta.days == 0:
-            hours = delta.seconds // 3600
-            return f"{hours}h ago"
-        return f"{delta.days}d ago"
+        days = max((now.astimezone().date() - dt.date()).days, 0)
+        return "today" if days == 0 else f"{days}d ago"
 
     def bugs_by_severity(self) -> dict[str, int]:
         """Return a count of bugs per severity; a bug with no severity counts under ``"unknown"``."""
@@ -1399,21 +1456,18 @@ def main() -> None:  # noqa: C901 — linear CLI parsing
     # A real run needs the root: an unset or empty variable fails loud here.
     kanban_root = _kanban_root()
 
-    # Validate LLM mode credentials
-    api_key = ""
+    # LLM mode: the model calls are made by the command project-summary.sh
+    # names, after it loaded the wake environment and checked the provider.
+    summary_call = ""
     if use_llm:
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-        if not api_key:
-            # Fall back to the local `claude` CLI (OAuth flow used by wake scripts)
-            import shutil
-
-            if shutil.which("claude") is None:
-                sys.stderr.write(
-                    "ERROR: --llm requires either ANTHROPIC_API_KEY or the `claude` CLI.\n"
-                    "  Set ANTHROPIC_API_KEY, or install the Claude CLI with `claude login`.\n"
-                )
-                sys.exit(1)
-            # api_key stays '' — _llm_summarize will use the CLI path
+        summary_call = os.environ.get(SUMMARY_CALL_ENV, "").strip()
+        if not summary_call:
+            sys.stderr.write(
+                f"ERROR: --llm needs {SUMMARY_CALL_ENV}, which scripts/project-summary.sh sets after it loads\n"
+                "  the wake environment and the active provider. Run:\n"
+                f"  {kanban_root}/scripts/project-summary.sh --llm\n"
+            )
+            sys.exit(1)
 
     # Project resolution
     all_projects = _list_projects(kanban_root)
@@ -1459,7 +1513,7 @@ def main() -> None:  # noqa: C901 — linear CLI parsing
         events = _load_task_events(proot, cutoff)
 
         if use_llm:
-            apply_llm_summaries(bugs, priorities, requirements, releases, api_key)
+            apply_llm_summaries(bugs, priorities, requirements, releases, summary_call)
         else:
             apply_offline_summaries(bugs, priorities, requirements, releases)
 

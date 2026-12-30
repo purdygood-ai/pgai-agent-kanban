@@ -65,6 +65,14 @@ Public API
         surface that formats str(exc) on its own has no remedy to print
         the moment a raiser stops producing the house shape.
 
+    record_refusal_text(text, *, project=None, kanban_root=None,
+                        surface=None) -> bool
+        Record the house-shape block a CLI is about to print as part of a
+        longer refusal text -- narration before it, a closing line after
+        it -- without printing anything, so the CLI keeps its stderr byte
+        for byte and the refusal still reaches the refusal ledger. Plain
+        text with no block records nothing.
+
 Both functions require all three fields to be non-empty (after stripping
 whitespace) — a missing field defeats the point of a dual-channel contract,
 so a blank error, message, or remedy raises ``ValueError`` rather than
@@ -94,11 +102,20 @@ exact same on-disk record shape.
     block this function prints. A ledger-write failure (an unresolvable
     kanban root, an unwritable path) is swallowed silently, exactly like a
     project-less call. The one exception to silence is a project the
-    root's projects.cfg does not register: the ledger writes nothing and
+    root's projects.cfg does not register (on a root with no projects.cfg,
+    one with no ``projects/<project>/`` folder): the ledger writes nothing and
     narrates one ``refusal_ledger: ...`` line on stderr. Recording runs
     after the fields validate and BEFORE the block is printed, so that line
     precedes the ``error:`` label -- :func:`parse_error_contract` ignores
     text before the label, so the block's remedy is never extended by it.
+
+A CLI that prints a refusal's text as built rather than through the emitter
+(the CM ``ship_rc``/``unwind_rc``/``cancel_rc`` CLIs, the ops read CLI)
+records it through ``record_refusal_text``, which takes the same path:
+same project resolution, same ledger writer, same best-effort rule. Two
+differences keep that CLI's stderr exactly as it was: it prints nothing
+itself, and a project the root does not vouch for is skipped silently
+rather than narrated.
 """
 
 from __future__ import annotations
@@ -340,39 +357,120 @@ def dual_channel_from_text(text: str, fallback_error_key: str, fallback_remedy: 
     return {"error": fallback_error_key, "message": text, "remedy": fallback_remedy}
 
 
-def _record_refusal_best_effort(error: str, message: str, remedy: str, *, project: str | None) -> None:
-    """Best-effort refusal-ledger recording for emit_error_contract.
+def record_refusal_text(
+    text: str,
+    *,
+    project: str | None = None,
+    kanban_root: str | os.PathLike[str] | None = None,
+    surface: str | None = None,
+) -> bool:
+    """Record the house-shape block inside refusal *text* to the refusal ledger.
 
-    Resolves the caller's surface (file:function of the immediate caller of
-    emit_error_contract, one frame up from this helper) and delegates to
+    For a CLI that prints a refusal's text as it was built -- a leading
+    newline, narration lines before the block, a closing ``HALT:`` or
+    ``ERROR:`` line after it -- rather than through
+    :func:`emit_error_contract`. The CLI prints *text* itself, unchanged;
+    this function prints nothing, so stderr stays byte for byte what it was.
+
+    The block is read with :func:`parse_error_contract`. The house shape
+    gives each field one line, so the remedy is its first line: text after
+    it is the CLI's own closing narration, not part of the remedy.
+
+    Args:
+        text: The refusal text the CLI prints.
+        project: The project in scope; ``PGAI_PROJECT_NAME`` when omitted.
+        kanban_root: The kanban root holding the project's ledger;
+            resolved as :func:`pgai_agent_kanban.env.resolve_kanban_root`
+            does when omitted.
+        surface: The ``file:function`` that raised the refusal; the
+            caller's own when omitted. A caller recording a refusal its
+            library may already have recorded passes the library's surface,
+            so the repeat writes nothing.
+
+    Returns:
+        True when a record was written. False, having written nothing, when
+        *text* carries no complete block, no project is in scope, the
+        root's projects.cfg does not register the project or, with no
+        projects.cfg, the root has no folder for it (skipped silently:
+        narrating it would change the CLI's stderr), or the write
+        failed. Never raises.
+    """
+    try:
+        contract = parse_error_contract(text)
+        if contract is None:
+            return False
+        error = contract["error"]
+        message = contract["message"]
+        remedy = contract["remedy"].split("\n", 1)[0].strip()
+        if not message or not remedy or not error or len(error.split()) != 1:
+            return False
+        resolved_project = (project or os.environ.get("PGAI_PROJECT_NAME") or "").strip()
+        if not resolved_project:
+            return False
+        if kanban_root is None:
+            from pgai_agent_kanban.env import resolve_kanban_root
+
+            kanban_root = resolve_kanban_root()
+        root = os.fspath(kanban_root)
+        from pgai_agent_kanban.lib.refusal_ledger import unregistered_project_narration
+
+        if unregistered_project_narration(root, resolved_project) is not None:
+            return False
+        return _record_refusal_best_effort(
+            error, message, remedy, project=resolved_project, kanban_root=root, surface=surface
+        )
+    except Exception:  # noqa: BLE001 - recording is diagnostics, never a gate
+        return False
+
+
+def _record_refusal_best_effort(
+    error: str,
+    message: str,
+    remedy: str,
+    *,
+    project: str | None,
+    kanban_root: str | None = None,
+    surface: str | None = None,
+) -> bool:
+    """Best-effort refusal-ledger recording for emit_error_contract and record_refusal_text.
+
+    Resolves the caller's surface when *surface* is not given (file:function
+    of the immediate caller of emit_error_contract or record_refusal_text,
+    one frame up from this helper) and delegates to
     pgai_agent_kanban.lib.refusal_ledger.record_refusal(), which never
-    raises and is itself a no-op when no project is in scope. Any error
-    here (including the refusal-ledger module being unavailable) is
+    raises and is itself a no-op when no project is in scope. *kanban_root*
+    is passed through (None resolves the root from the environment). Any
+    error here (including the refusal-ledger module being unavailable) is
     swallowed — recording is diagnostics, never a gate.
+
+    Returns:
+        True when a record was written, else False.
     """
     try:
         from pgai_agent_kanban.lib.refusal_ledger import record_refusal
 
         resolved_project = project or os.environ.get("PGAI_PROJECT_NAME")
-        surface = _caller_surface()
-        record_refusal(
+        if surface is None:
+            surface = _caller_surface()
+        return record_refusal(
             error,
             message,
             remedy,
             project=resolved_project,
             surface=surface,
+            kanban_root=kanban_root,
         )
     except Exception:  # noqa: BLE001 - recording is diagnostics, never a gate
-        pass
+        return False
 
 
 def _caller_surface() -> str:
-    """Return "<basename(file)>:<function>" for emit_error_contract's
-    immediate caller (the actual refusal site).
+    """Return "<basename(file)>:<function>" for the immediate caller of
+    emit_error_contract or record_refusal_text (the actual refusal site).
 
     Stack depth from here: [0] this function, [1] _record_refusal_best_effort
-    (who called this), [2] emit_error_contract (who called that), [3] the
-    real refusal site that called emit_error_contract.
+    (who called this), [2] emit_error_contract or record_refusal_text (who
+    called that), [3] the real refusal site that called it.
     """
     try:
         frame = inspect.stack()[3]

@@ -8,5 +8,4 @@ Waiting: 1     Backlog: 1[K
 [0;32m✓[0m golden-done               [2m(CODER)[0m[K
 [K
 [0;36mLast 5 shipped:[0m[K
-  [0;32mv0.1.0        [0m [2m<ELAPSED> ago[0m[K
-[J
+  [0;32mv0.1.0        [0m [2m<ELAPSED> ago[0m[K[J

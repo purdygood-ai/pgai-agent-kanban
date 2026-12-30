@@ -24,13 +24,17 @@
 #                       which stops the run with its error when none resolves);
 #                       nothing after it, an empty word or a word starting
 #                       with `-` is refused (kanban_root.needs_directory, exit 1)
-#   --project-root DIR  PGAI_PROJECT_ROOT (default: kanban-root/projects/pgai-agent-kanban)
+#   --project-root DIR  PGAI_PROJECT_ROOT (default: kanban-root/projects/$PGAI_PROJECT_NAME;
+#                       with neither it nor PGAI_PROJECT_NAME the run is refused
+#                       (test-stale-artifact-branches.project-unnamed, exit 1))
 #                       --worktree or --project-root with nothing after it or
 #                       an empty word is refused
 #                       (test-stale-artifact-branches.option-needs-directory, exit 1)
 #   --help              Print this usage text and exit 0
 #
 # Environment:
+#   PGAI_PROJECT_NAME           The project the run is for; names the default
+#                               --project-root
 #   PGAI_AGENT_KANBAN_TEMP_DIR  Overrides the framework temp root (resolved by
 #                               team/scripts/lib/temp.sh) that the synthetic
 #                               task folders are built under and removed from
@@ -41,7 +45,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_UNDER_TEST="$(dirname "$SCRIPT_DIR")/cleanup-stale-artifact-only-branches.sh"
 
 WORKTREE="${PWD}"
@@ -112,7 +116,7 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -lt 2 || -z "$2" ]]; then
         # BLOCK-WORTHY (docs/blocking-site-census.md): the operator meant to
         # name a project root and named none; nothing has been created yet.
-        option_value_refuse --project-root "$(( ${#_SMOKE_ARGS[@]} - $# ))" "the kanban root's projects/pgai-agent-kanban"
+        option_value_refuse --project-root "$(( ${#_SMOKE_ARGS[@]} - $# ))" "the kanban root's projects/\$PGAI_PROJECT_NAME"
         # CENSUS-ANCHOR: test-stale-artifact-branches-project-root-value-01
         exit 1
       fi
@@ -196,8 +200,24 @@ if [[ -z "$KANBAN_ROOT" ]]; then
   KANBAN_ROOT="$PGAI_AGENT_KANBAN_ROOT_PATH"
 fi
 
+# No --project-root: the project the run is for, PGAI_PROJECT_NAME. A script
+# never assumes a project's name, so with neither the run is refused.
 if [[ -z "$PROJECT_ROOT" ]]; then
-  PROJECT_ROOT="$KANBAN_ROOT/projects/pgai-agent-kanban"
+  if [[ -z "${PGAI_PROJECT_NAME:-}" ]]; then
+    printf -v _smoke_rerun '%q' "$0"
+    (( ${#_SMOKE_ARGS[@]} == 0 )) || _smoke_rerun+=" $(printf '%q ' "${_SMOKE_ARGS[@]}")"
+    # shellcheck source=../lib/error_contract.sh
+    source "$(dirname "$SCRIPT_DIR")/lib/error_contract.sh"
+    # BLOCK-WORTHY (docs/blocking-site-census.md): no project is named, so
+    # there is no project root to run against; guessing one could act on a
+    # project the run is not for. Nothing has been created yet.
+    pgai_emit_error_contract "test-stale-artifact-branches.project-unnamed" \
+      "No --project-root was given and PGAI_PROJECT_NAME is not set, so there is no project to run the smoke tests for; nothing was run. The remedy sets PGAI_PROJECT_NAME to the product's own project as an example; name your project there, or pass --project-root DIR." \
+      "env PGAI_PROJECT_NAME=pgai-agent-kanban ${_smoke_rerun% }"
+    # CENSUS-ANCHOR: test-stale-artifact-branches-project-unnamed-01
+    exit 1
+  fi
+  PROJECT_ROOT="$KANBAN_ROOT/projects/$PGAI_PROJECT_NAME"
 fi
 
 if [[ ! -f "$SCRIPT_UNDER_TEST" ]]; then

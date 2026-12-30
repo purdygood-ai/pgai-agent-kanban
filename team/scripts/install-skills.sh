@@ -160,6 +160,17 @@ _is_refuse_usage() {
     exit 2
 }
 
+# An option typed without its value is refused here, in this script's own
+# words, before the shared check would refuse it in its generic ones.
+for _is_flag in dir provider claude-home codex-home; do
+    if argparse_missing "${_is_flag}" \
+        || { argparse_has "${_is_flag}" && [[ -z "$(operator_args_get "${_is_flag}")" ]]; }; then
+        _is_refuse_usage "install_skills.option_value_required" \
+            "install-skills.sh: --${_is_flag} needs a value and none was given. Nothing was written." \
+            "${_IS_SELF} --list --provider all"
+    fi
+done
+
 _is_unknown=""
 if ! _is_unknown="$(operator_args_validate_known "install-skills.sh" OPERATOR_VALID_FLAGS 2>&1)"; then
     _is_refuse_usage "install_skills.unknown_argument" \
@@ -171,15 +182,6 @@ if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
         "install-skills.sh: unknown argument: ${ARGPARSE_POSITIONAL[0]}. ${_IS_ACCEPTED} Nothing was written." \
         "${_IS_SELF} --help"
 fi
-
-for _is_flag in dir provider claude-home codex-home; do
-    if argparse_missing "${_is_flag}" \
-        || { argparse_has "${_is_flag}" && [[ -z "$(operator_args_get "${_is_flag}")" ]]; }; then
-        _is_refuse_usage "install_skills.option_value_required" \
-            "install-skills.sh: --${_is_flag} needs a value and none was given. Nothing was written." \
-            "${_IS_SELF} --list --provider all"
-    fi
-done
 
 _is_provider="all"
 argparse_has provider && _is_provider="$(operator_args_get provider)"

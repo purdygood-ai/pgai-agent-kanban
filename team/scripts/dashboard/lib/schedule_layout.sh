@@ -12,9 +12,10 @@
 #
 # This file owns both halves of keeping it whole:
 #   - dashboard_schedule_list_rows: the list band's exact height for a
-#     roster of N agents — the header row, one row per agent, and one row
-#     of headroom (cadence-loop.sh ends every line with a newline, so
-#     content exactly as tall as the pane scrolls the header off).
+#     roster of N agents — the header row, one row per agent, and one
+#     spare row (the band's height is kept as it was; cadence-loop.sh
+#     paints no newline after a frame's last line, so content as tall as
+#     the pane keeps its header on the top row either way).
 #   - dashboard_install_schedule_layout_hook /
 #     dashboard_remove_schedule_layout_hook: tmux hooks that re-apply that
 #     height to the list pane. The event band takes whatever is left, so

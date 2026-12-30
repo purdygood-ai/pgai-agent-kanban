@@ -69,12 +69,12 @@ def _sandbox_env(kanban_root: pathlib.Path) -> dict[str, str]:
     return env
 
 
-def _run(argv: list[str], kanban_root: pathlib.Path) -> subprocess.CompletedProcess:
+def _run(argv: list[str], kanban_root: pathlib.Path, **extra_env: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         argv,
         capture_output=True,
         text=True,
-        env=_sandbox_env(kanban_root),
+        env={**_sandbox_env(kanban_root), **extra_env},
         cwd=str(kanban_root),
         timeout=120,
         stdin=subprocess.DEVNULL,
@@ -132,7 +132,11 @@ def test_file_quarantined_to_project_rejected_dir_is_listed_and_recovered(two_pr
     assert "BUG-12-bad.md\t" not in counts
 
     relisted = _run([str(_LIST_REJECTED), "--project", _PROJECT], root)
-    assert (relisted.returncode, relisted.stdout) == (0, "(no quarantined files found across all projects)\n")
+    assert (relisted.returncode, relisted.stdout) == (0, f"(no quarantined files found for project {_PROJECT})\n")
+
+    every = _run([str(_LIST_REJECTED)], root, TERM="xterm")
+    assert every.returncode == 0, _diagnostic(every)
+    assert "\033" not in every.stdout, "list-rejected.sh wrote colour codes into a pipe:\n" + _diagnostic(every)
 
 
 @pytest.mark.parametrize(

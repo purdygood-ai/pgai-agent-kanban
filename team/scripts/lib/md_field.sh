@@ -62,6 +62,10 @@
 #                           neither starts nor ends a section
 #     --end-at-subheading   a "###" heading ends the section too
 #     --end-at-rule         a "---" rule starting a line ends it too
+#     --closed-fences       a "##" line inside a closed fenced code block
+#                           neither starts nor ends a section; a fence
+#                           never closed hides nothing (the reading for
+#                           requirement, bug, priority and bundle files)
 #
 #   Exit status:
 #     0  every heading is present -- including a heading whose body or
@@ -77,7 +81,7 @@
 #   Examples:
 #     state="$(read_md_field --value "$status_file" State)"
 #     body="$(read_md_field "$readme" Goal)" || [[ $? -eq 3 ]]
-#     read_md_field --value --exact-heading --comments "$release_state" \
+#     read_md_field --value --exact-heading --comments --closed-fences "$release_state" \
 #         "Active RC" "RC Opened At"
 #
 # read_md_fields <array> [--] [--section=<heading> [OPTION...]]... -- <file>...
@@ -169,11 +173,11 @@ read_md_field() {
     case "$1" in
       --value) mode="--value"; shift ;;
       --drop-comments) reading+=("$1"); shift ;;
-      --exact-heading|--free-spacing|--comments|--end-at-subheading|--end-at-rule)
+      --exact-heading|--free-spacing|--comments|--end-at-subheading|--end-at-rule|--closed-fences)
         reading+=("$1"); shift ;;
       --) shift; break ;;
       --*)
-        echo "read_md_field: unknown option '$1'; accepted: --value --drop-comments --exact-heading --free-spacing --comments --end-at-subheading --end-at-rule" >&2
+        echo "read_md_field: unknown option '$1'; accepted: --value --drop-comments --exact-heading --free-spacing --comments --end-at-subheading --end-at-rule --closed-fences" >&2
         return 1 ;;
       *) break ;;
     esac

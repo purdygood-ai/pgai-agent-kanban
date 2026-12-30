@@ -14,15 +14,19 @@ The panes colour, pin and anchor rows by a *display status*, derived from
 the board status in exactly one place (:func:`display_status`):
 
     board status          display status     colour
-    "working"             "running"          yellow
-    "label" (active RC)   "running"          yellow (plus an "[active]" suffix)
-    "done"                "done"             green
-    "wont-do"             "wont-do"          green
-    "duplicate"           "duplicate"        green
-    "blocked"             "blocked"          red
+    "working"             "running"          working (yellow)
+    "label" (active RC)   "running"          working (plus an "[active]" suffix)
+    "done"                "done"             done (green)
+    "wont-do"             "wont-do"          done
+    "duplicate"           "duplicate"        done
+    "blocked"             "blocked"          blocked (red)
     "needs-operator"      "needs-operator"   palette ``status_needs_operator``
     "carried"             "carried"          white (plus the carried marker)
     "open"                "open"             white
+
+The working, done and blocked colours are the configured dashboard colours
+(``color_working``, ``color_done``, ``color_blocked``; the defaults are shown
+in brackets), resolved by ``lib.palette.dashboard_color_names``.
 
 ``"running"`` is the word the row-selection helpers key on
 (``pgai_agent_kanban.dashboard.status_priority_cap`` never evicts a
@@ -133,12 +137,19 @@ CARRIED_TEXT_MARKER = " [carried]"
 NEEDS_OPERATOR_TEXT_MARKER = " [needs-op]"
 
 
+#: The dashboard colour roles (``lib.palette.DASHBOARD_COLOR_SETTINGS``) a
+#: palette's status colours take: ``Palette.blocked``, ``working`` and ``done``.
+STATUS_COLOR_ROLES = ("blocked", "working", "done")
+
+
 @dataclasses.dataclass(frozen=True)
 class Palette:
     """The ANSI escapes a pane draws with, as the bash driver resolved them.
 
     ``use_color`` is False under ``NO_COLOR`` / ``TERM=dumb``; the escapes
-    are then empty strings and no row is coloured.  ``needs_operator`` is
+    are then empty strings and no row is coloured.  ``blocked``, ``working``
+    and ``done`` are the status colours ``lib.palette.dashboard_color_names``
+    resolves (red, yellow and green unless configured).  ``needs_operator`` is
     the semantic palette's ``NEEDS_OPERATOR_PALETTE_KEY`` escape and
     ``label`` its ``FRAME_LABEL_PALETTE_KEY`` escape
     (``pgai_agent_kanban.lib.palette.resolve_semantic_color``); the AGENTS
@@ -146,9 +157,9 @@ class Palette:
     """
 
     use_color: bool
-    red: str = ""
-    yellow: str = ""
-    green: str = ""
+    blocked: str = ""
+    working: str = ""
+    done: str = ""
     white: str = ""
     dim: str = ""
     reset: str = ""
@@ -238,11 +249,11 @@ def status_color(status: str, palette: Palette) -> str:
     """Return the colour escape for a display status (white when unknown)."""
     s = (status or "").strip().lower()
     if s == "running":
-        return palette.yellow
+        return palette.working
     if s in _SETTLED_STATUSES:
-        return palette.green
+        return palette.done
     if s == "blocked":
-        return palette.red
+        return palette.blocked
     if s == NEEDS_OPERATOR_STATUS:
         return palette.needs_operator
     return palette.white

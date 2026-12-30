@@ -7,18 +7,30 @@
 #
 # Public functions
 # ----------------
-#   docker_guide_flavor_build_command <doc_command> <flavor> <engine>
+#   docker_guide_test_repository <run_id>
+#       Echoes pgai-strangers-path-test-<run_id>, the image repository one
+#       harness run builds into: never pgai-kanban, the repository an
+#       operator's own docker/build.sh tags, and different for every run,
+#       so no image that was on the machine before the run is retagged.
+#       <run_id> is lowercase letters, digits and '-' (the caller's choice).
+#
+#   docker_guide_flavor_build_command <doc_command> <flavor> <engine> <repository>
 #       Echoes the documented build command (docs/docker.md Step 3,
 #       `docker/build.sh debian`) with <flavor> in place of debian and
-#       `--engine <engine>` appended, so the build uses the engine the
-#       harness probed. Returns 1 (nothing echoed) when <doc_command> does
-#       not run `docker/build.sh FLAVOR`: the harness cannot tell which
-#       image such a command builds.
+#       `--engine <engine> --repository <repository> --tag <flavor>`
+#       appended, so the build uses the engine the harness probed and is
+#       tagged <repository>:<flavor> alone (build.sh adds no second tag when
+#       the tag equals the flavor). Appended last, these override the same
+#       options anywhere earlier in the documented command. Returns 1
+#       (nothing echoed) when <doc_command> does not run
+#       `docker/build.sh FLAVOR`: the harness cannot tell which image such a
+#       command builds. Returns 2 with a message on stderr when <repository>
+#       is empty: a build without it would replace the operator's
+#       pgai-kanban:<flavor> and pgai-kanban:latest.
 #
-#   docker_guide_flavor_image_tag <flavor>
-#       Echoes pgai-kanban:<flavor>, the per-flavor tag docker/build.sh
-#       always produces (its other tag, pgai-kanban:latest, names whichever
-#       flavor was built last).
+#   docker_guide_flavor_image_tag <flavor> <repository>
+#       Echoes <repository>:<flavor>, the one tag the build command above
+#       produces.
 #
 #   docker_guide_heartbeat_fault <pseudocron_log>
 #       Reads a pseudocron log the way docs/docker.md Step 8 says to.
@@ -36,19 +48,29 @@
 #       <doc_file> containing <doc_text> (a fixed string), else
 #       <after_line> itself, so a citation always names a real line.
 
-# docker_guide_flavor_build_command <doc_command> <flavor> <engine>
+# docker_guide_test_repository <run_id>
+docker_guide_test_repository() {
+  printf 'pgai-strangers-path-test-%s\n' "$1"
+}
+
+# docker_guide_flavor_build_command <doc_command> <flavor> <engine> <repository>
 docker_guide_flavor_build_command() {
-  local doc_command="$1" flavor="$2" engine="$3"
+  local doc_command="$1" flavor="$2" engine="$3" repository="${4:-}"
   local build_re='^(.*docker/build\.sh)[[:space:]]+([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$'
   if [[ ! "$doc_command" =~ $build_re ]]; then
     return 1
   fi
-  printf '%s %s%s --engine %s\n' "${BASH_REMATCH[1]}" "$flavor" "${BASH_REMATCH[3]}" "$engine"
+  if [[ -z "$repository" ]]; then
+    echo "docker_guide_flavor_build_command: no test repository given; the build would replace the operator's pgai-kanban:${flavor} and pgai-kanban:latest" >&2
+    return 2
+  fi
+  printf '%s %s%s --engine %s --repository %s --tag %s\n' \
+    "${BASH_REMATCH[1]}" "$flavor" "${BASH_REMATCH[3]}" "$engine" "$repository" "$flavor"
 }
 
-# docker_guide_flavor_image_tag <flavor>
+# docker_guide_flavor_image_tag <flavor> <repository>
 docker_guide_flavor_image_tag() {
-  printf 'pgai-kanban:%s\n' "$1"
+  printf '%s:%s\n' "$2" "$1"
 }
 
 # docker_guide_heartbeat_fault <pseudocron_log>

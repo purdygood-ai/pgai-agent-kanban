@@ -65,7 +65,8 @@ as unfinished:
 Fail closed
 -----------
 An item whose own status cannot be read — a missing or empty field, an
-unreadable file, a version that does not parse — is never selected. When
+unreadable file or one that does not decode as UTF-8, a version that does
+not parse — is never selected. When
 ``release-state.md`` fails validation the Active RC is unknown, so no task
 and no requirement is selected (bugs and priorities do not depend on it);
 the plan's ``notes`` say so.
@@ -87,6 +88,15 @@ Public API
     defaults to the project's ``[archive] archive_count``
     (``config.effective_archive_count``); ``kanban_root`` defaults to the
     root ``env.resolve_kanban_root`` reads. ``count`` 0 is an empty plan.
+
+``needed_tasks(project_root) -> dict[str, list[str]]``
+    Each task ID named in the ``## Prerequisites`` of a task of
+    *project_root* that is not DONE or WONT-DO, mapped to those tasks in
+    name order: the map ``plan`` holds a prerequisite by. The verb
+    ``python3 -m pgai_agent_kanban.archive needed_tasks --project-root DIR``
+    prints it, one ``<prerequisite> <first task that names it>`` line per
+    prerequisite, sorted; ``purge-old-files.sh`` reads it to keep such a
+    task folder.
 """
 
 from __future__ import annotations
@@ -117,11 +127,13 @@ from pgai_agent_kanban.env import resolve_kanban_root
 from pgai_agent_kanban.lib import md_fields, semver
 from pgai_agent_kanban.lib.bundle_items import CLOSED_BUNDLE_STATUSES, bundle_listings, running_items
 from pgai_agent_kanban.lib.released_version import last_released_version
+from pgai_agent_kanban.lib.task_id_shape import TASK_SEQUENCE_FIELD
 from pgai_agent_kanban.lib.terminal_states import CLOSED_STATES, canonical_state
 from pgai_agent_kanban.task_status import read_section, read_state
 
 __all__ = [
     "ACTIVE_RC_UNKNOWN",
+    "CLI_VERBS",
     "ArchivePlan",
     "HOLD_ACTIVE_RC_UNKNOWN",
     "HOLD_CARRIED_ITEM",
@@ -136,8 +148,12 @@ __all__ = [
     "PlannedItem",
     "QueueLine",
     "TrainingLog",
+    "needed_tasks",
     "plan",
 ]
+
+#: Verbs ``python3 -m pgai_agent_kanban.archive`` routes to this module.
+CLI_VERBS: tuple[str, ...] = ("needed_tasks",)
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -183,14 +199,17 @@ _RELEASE_STATE_FILE = "release-state.md"
 _QUEUE_ENTRY_RE = re.compile(r"^\s*-\s*\[(?P<marker>[^\]\n]*)\]\s+(?P<token>\S+)")
 # The role, date and sequence inside a canonical task ID. A legacy
 # ``CLAUDE-<ROLE>-...`` ID counts with its role; a bare ``CLAUDE-<date>-...``
-# ID is its own ``CLAUDE`` group.
-_TASK_ORDER_RE = re.compile(r"^(?:CLAUDE-)?(?P<role>[A-Z]+)-(?P<date>[0-9]{8})-(?P<sequence>[0-9]{3})-")
+# ID is its own ``CLAUDE`` group. The sequence is the task-ID sequence field
+# (three digits, or four to six past 999), compared as a number.
+_TASK_ORDER_RE = re.compile(
+    rf"^(?:CLAUDE-)?(?P<role>[A-Z]+)-(?P<date>[0-9]{{8}})-(?P<sequence>{TASK_SEQUENCE_FIELD})-"
+)
 #: The version key of a task with no readable release version and no
 #: versioned task of its role created before it: below every real release.
 _NO_VERSION_KEY = (-1, -1, -1)
 # Where a task ID can start inside a training-log file name; group 0 is the
 # ID's "<AGENT>-<date>-<seq>-" head, the lookup key for selected tasks.
-_TASK_HEAD_RE = re.compile(r"(?:CLAUDE-)?[A-Z]+-[0-9]{8}-[0-9]{3}-")
+_TASK_HEAD_RE = re.compile(rf"(?:CLAUDE-)?[A-Z]+-[0-9]{{8}}-{TASK_SEQUENCE_FIELD}-")
 # A character that continues a task-ID slug.
 _SLUG_CHAR_RE = re.compile(r"[a-z0-9-]")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -397,7 +416,11 @@ def _list_dir(directory: pathlib.Path) -> list[str]:
 
 
 def _read_text(path: pathlib.Path) -> str | None:
-    """The UTF-8 text of *path*, or ``None`` when it cannot be read."""
+    """The UTF-8 text of *path*, or ``None`` when it cannot be read or does not decode.
+
+    Strict on purpose: the planner holds a file it cannot decode rather than
+    judge it by a ``## Status`` read through replaced bytes.
+    """
     try:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -467,7 +490,7 @@ def _task_candidates(layout: ProjectLayout) -> list[_Candidate]:
         order = _TASK_ORDER_RE.match(name)
         if parsed is None or parsed.category != CATEGORY_TASKS or order is None or not path.is_dir():
             continue
-        created = (order.group("date"), order.group("sequence"), name)
+        created = (order.group("date"), int(order.group("sequence")), name)
         found.append(_Candidate(CATEGORY_TASKS, name, path, created, order.group("role")))
     return found
 
@@ -530,9 +553,36 @@ def _task_facts(task_dir: pathlib.Path) -> _TaskFacts:
         return _TaskFacts(state, None, ())
     return _TaskFacts(
         state,
-        md_fields.field_value(readme, "Release Version"),
+        md_fields.field_value(readme, "Release Version", skip_code_blocks=False),
         _parse_prerequisites(readme),
     )
+
+
+def _prerequisites_of_unfinished(task_facts: dict[str, _TaskFacts]) -> dict[str, list[str]]:
+    """Each prerequisite a task that is not DONE or WONT-DO names -> the tasks naming it.
+
+    The naming tasks keep the order of *task_facts*. A task whose own state
+    cannot be read counts as unfinished, so what it names stays needed.
+    """
+    needed: dict[str, list[str]] = {}
+    for task_id, facts in task_facts.items():
+        if facts.state in _TASK_FINISHED:
+            continue
+        for prerequisite in facts.prerequisites:
+            needed.setdefault(prerequisite, []).append(task_id)
+    return needed
+
+
+def needed_tasks(project_root: PathLike) -> dict[str, list[str]]:
+    """The tasks of *project_root* an unfinished task names under ``## Prerequisites``.
+
+    Maps each named task ID to the unfinished tasks naming it, in name
+    order -- the map :func:`plan` holds a prerequisite by. A missing or
+    unreadable ``tasks/`` folder gives an empty map.
+    """
+    layout = ProjectLayout(pathlib.Path(project_root))
+    tasks = _task_candidates(layout)
+    return _prerequisites_of_unfinished({task.item_id: _task_facts(task.path) for task in tasks})
 
 
 def _read_active_rc(project_root: pathlib.Path) -> tuple[str, str | None]:
@@ -574,6 +624,9 @@ def _open_bundle_listings(layout: ProjectLayout) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+_UNDECODABLE_DETAIL = "the file cannot be read or does not decode as UTF-8"
+
+
 @dataclasses.dataclass(frozen=True)
 class _Context:
     """Everything the hold rules read, gathered once per plan."""
@@ -586,8 +639,15 @@ class _Context:
 
 
 def _intake_hold(candidate: _Candidate, finished: frozenset, context: _Context) -> tuple[str, str] | None:
-    """The hold for an older bug or priority, or ``None`` when it may move."""
-    status = _first_token(md_fields.read_field(candidate.path, "Status"))
+    """The hold for an older bug or priority, or ``None`` when it may move.
+
+    A file that cannot be read or does not decode as UTF-8 is held as
+    unreadable, exactly as a requirement is.
+    """
+    text = _read_text(candidate.path)
+    if text is None:
+        return HOLD_STATUS_UNREADABLE, _UNDECODABLE_DETAIL
+    status = _first_token(md_fields.field_value(text, "Status"))
     if not status:
         return HOLD_STATUS_UNREADABLE, "## Status is missing, empty or unreadable"
     if canonical_state(status) not in finished:
@@ -599,9 +659,15 @@ def _intake_hold(candidate: _Candidate, finished: frozenset, context: _Context) 
 
 
 def _requirement_hold(candidate: _Candidate, context: _Context) -> tuple[str, str] | None:
-    """The hold for an older requirement, or ``None`` when it may move."""
+    """The hold for an older requirement, or ``None`` when it may move.
+
+    A file that cannot be read or does not decode as UTF-8 is held as
+    unreadable, exactly as a bug or priority is.
+    """
     text = _read_text(candidate.path)
-    status = _first_token(md_fields.field_value(text, "Status")) if text is not None else ""
+    if text is None:
+        return HOLD_STATUS_UNREADABLE, _UNDECODABLE_DETAIL
+    status = _first_token(md_fields.field_value(text, "Status"))
     if not status:
         return HOLD_STATUS_UNREADABLE, "## Status is missing, empty or unreadable"
     if canonical_state(status) not in _REQUIREMENT_FINISHED:
@@ -785,13 +851,9 @@ def plan(
     tasks = _task_candidates(layout)
     task_facts = {task.item_id: _task_facts(task.path) for task in tasks}
     tasks = _order_tasks(tasks, task_facts)
-    live_prerequisites: dict[str, list[str]] = {}
-    for task_id, facts in task_facts.items():
-        if facts.state in _TASK_FINISHED:
-            continue
-        for prerequisite in facts.prerequisites:
-            live_prerequisites.setdefault(prerequisite, []).append(task_id)
-    context = _Context(active_rc, last_released, _open_bundle_listings(layout), live_prerequisites, task_facts)
+    context = _Context(
+        active_rc, last_released, _open_bundle_listings(layout), _prerequisites_of_unfinished(task_facts), task_facts
+    )
 
     by_category = {
         CATEGORY_BUGS: (_numbered_candidates(layout, CATEGORY_BUGS), lambda c: _intake_hold(c, _BUG_FINISHED, context)),
@@ -832,3 +894,24 @@ def plan(
         tuple(held),
         tuple(notes),
     )
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    """Print :func:`needed_tasks` from the command line.
+
+    ``needed_tasks --project-root DIR``: one ``<prerequisite> <first task
+    that names it>`` line per prerequisite, sorted by prerequisite; exits 0.
+    """
+    import argparse
+    import sys
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] not in CLI_VERBS:
+        sys.stderr.write(f"pgai_agent_kanban.archive.plan: VERB must be one of: {', '.join(CLI_VERBS)}\n")
+        return 2
+    parser = argparse.ArgumentParser(prog="python3 -m pgai_agent_kanban.archive needed_tasks")
+    parser.add_argument("--project-root", required=True, help="the live project's directory, holding tasks/")
+    opts = parser.parse_args(args[1:])
+    for prerequisite, naming in sorted(needed_tasks(opts.project_root).items()):
+        print(f"{prerequisite} {naming[0]}")
+    return 0

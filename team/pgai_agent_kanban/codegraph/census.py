@@ -77,7 +77,7 @@ default (the first non-blank value wins; see
     map_budget_lines = 200    # a non-negative whole number; 0 turns the dispatched repo map off
     pack_budget_lines = 150   # a non-negative whole number; 0 turns the dispatched context pack off
     doc_list_budget_lines = 60   # a non-negative whole number; 0 turns the dispatched doc list off
-    doc_links = true          # true | false; case is ignored; false skips the doc pass
+    doc_links = true          # true | false, exactly; false skips the doc pass
     doc_paths = *.md          # comma-separated shell-style patterns naming the doc files
     doc_exclude = CHANGELOG.md, release-notes/*   # patterns removing doc files doc_paths named
 
@@ -482,8 +482,11 @@ def _unclosed_bracket(pattern: str) -> bool:
 
 
 def _parse_doc_links(raw: str) -> tuple[bool | None, str]:
-    """``doc_links`` *raw* as a boolean, or ``(None, problem)``: ``true`` or ``false``, case ignored."""
-    word = raw.strip().lower()
+    """``doc_links`` *raw* as a boolean, or ``(None, problem)``: exactly ``true`` or ``false``.
+
+    Another spelling -- ``True``, ``on``, ``yes`` -- is refused, never read as either.
+    """
+    word = raw.strip()
     if word in {"true", "false"}:
         return word == "true", ""
     return None, ""
@@ -540,7 +543,7 @@ def resolve_doc_links(
     ``<project_root>/project.cfg``, else ``<kanban_root>/kanban.cfg``, else
     their defaults (:data:`DOC_LINKS_DEFAULT`, :data:`DOC_PATHS_DEFAULT`,
     :data:`DOC_EXCLUDE_DEFAULT`). *project_root* ``None`` reads kanban.cfg
-    alone. ``doc_links`` accepts ``true`` or ``false``, case ignored; the two
+    alone. ``doc_links`` accepts exactly ``true`` or ``false``; the two
     pattern keys accept comma-separated shell-style patterns, none blank and
     none with an unclosed ``[``. Anything else is the default, with one line
     in :attr:`DocLinkSettings.warnings` naming the key and the file. Never
@@ -551,7 +554,7 @@ def resolve_doc_links(
         project_root,
         KEY_DOC_LINKS,
         _parse_doc_links,
-        "true or false",
+        "true or false ('True', 'on' and 'yes' are not accepted spellings)",
         DOC_LINKS_DEFAULT,
         str(DOC_LINKS_DEFAULT).lower(),
     )

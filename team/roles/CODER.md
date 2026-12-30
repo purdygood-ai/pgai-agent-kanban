@@ -51,6 +51,8 @@ The wake has already created your feature branch from what `## Source Branch` na
 ### Implementation law
 
 - **Read the existing code before writing new code.** A change that reads like the file around it is cheaper to verify than a clever one.
+- **Fix the cause where it lives.** Before you add a branch, an argument or a second copy of a check where a defect showed, ask who else calls the function that is wrong. When they share the defect, change the function; list in `## Summary` each caller you left and why.
+- **A fix on a path that runs every wake, dispatch, request, loop item or cache lookup adds no process start, file read, folder walk or parse per item** unless the task says so or no correct fix avoids it. Say in `## Summary` what the path did before and after, as a count.
 - **Test by running the code, not by reasoning about it.**
 - **When your change is meant to PREVENT something, exercise the prevention once before DONE.** Set up the failure scenario, run the protected operation, watch the guard fire. Happy-path behavior is not guard correctness, and verification checks this behaviorally — catch it first.
 - **Adding a GUARD to shared infrastructure? Sweep the dependent fixtures.** A new early-return prerequisite on a shared function silently short-circuits every fixture that builds synthetic state for it. Grep the test tree, update each fixture to satisfy it, and run the affected suites locally before DONE — a missed fixture can force mid-RC manual intervention.
@@ -60,6 +62,8 @@ The wake has already created your feature branch from what `## Source Branch` na
 - **Version comparisons always call a semver helper**, never a string compare (`v0.9.7` sorts above `v0.17.1` as text). The project README names the helper.
 - **Tests you author follow the project's test-authoring guidelines** (the project README names them).
 - **A test for a change to module X lives in X's existing test file.** Add a case there; when only the input or expected value differs from an existing test, parametrise that test instead of writing a sibling. Create a new test file only when the change creates a new source module. A test file named after a ticket or a bug is never the right place. A test your change makes meaningless is deleted in the same commit, not left to drift. A change that spans modules goes to the existing test file for that cross-module behaviour when one exists; a module with no test file gets one named for the module, never for the ticket; and the targeted sweep is the test files that import the changed module, not the whole tree.
+- **Where the project keeps test rules, the rule changes with the behavior.** When the project README names a rules folder, a change that adds or changes a behavior adds or edits that behavior's rule row in the same commit, and its test names the rule.
+- **Tool-made directories stay out of the worktree.** Make a virtual environment, or any other tool-made directory the project does not ignore, under `$PGAI_AGENT_KANBAN_TEMP_DIR`, never inside the repository.
 - Commit as you go and update `status.md` after each significant step. Never `git stash`; to leave a branch, commit first or discard with `git checkout -- .`.
 
 ### Parsers are liberal in what they accept, strict in what they produce
@@ -124,7 +128,7 @@ Write `## State` as `DONE`, and fill in the sections around it: `## Summary`, `#
 
 **Never write into a project's `bugs/` directory.** Filing is the verification lane's alone. The code-writing lane creates, edits, renames, and stages no bug report anywhere — not in `bugs/`, and not in a scratch file on its way there. A defect you notice while implementing goes into `## Summary` for the verification lane to file on its own wake. Queue files, `bug_backlog.md` included, are the wake's: never edit them either.
 
-**Scope adherence.** Change exactly the labels, columns, colors, copy, fields, or values the task names — nothing else. On display and formatting work especially, do not extend, relabel, restructure, recolor, reorder, or "improve" beyond the named changes; cosmetic over-reach wastes a cycle, and the same instinct on a load-bearing file costs more. The guard lifts only when the task itself asks for restructuring: the signal is what the task says, not what you would do if you owned the file. Core's "Scope" names the two adjacent fixes always allowed, and core's "When a task cannot continue" is the one rule for a spec that looks wrong or self-contradictory.
+**Scope adherence.** Change exactly the labels, columns, colors, copy, fields, or values the task names — nothing else. On display and formatting work especially, do not extend, relabel, restructure, recolor, reorder, or "improve" beyond the named changes; cosmetic over-reach wastes a cycle, and the same instinct on a load-bearing file costs more. The guard lifts only when the task itself asks for restructuring: the signal is what the task says, not what you would do if you owned the file. Core's "Scope" names the three adjacent fixes always allowed, and core's "When a task cannot continue" is the one rule for a spec that looks wrong or self-contradictory.
 
 **The container tier is operator-only, and synthetic load is forbidden** — core's "Resource safety".
 

@@ -176,13 +176,20 @@ ENGINE_UNAVAILABLE_NON_BUILD_FAILURE_OUTPUT = (
     + _LANE_FAILED_TRAILER.replace("813s", "4s")
 )
 
+def _closing_line(skipped: int) -> str:
+    """The lane's last line on a pytest exit of 0 with at least one pair built and *skipped* pairs skipped."""
+    if skipped:
+        return f"Cold-build lane PARTIAL: {skipped} (engine, flavor) pair(s) skipped (see narration above) — exit 0\n"
+    return "Cold-build lane PASSED\n"
+
+
 # Exit 0: every pair narrate-skipped, nothing built, and every engine-free
 # cold test passed.
 ENGINE_UNAVAILABLE_OTHER_TESTS_PASSED_OUTPUT = (
     _engine_unavailable_progress("........")
     + "======================= 23 passed, 17 skipped in 3.10s ========================\n"
     "Cold-build lane wall-clock runtime: 4s\n"
-    "Cold-build lane PASSED\n"
+    "Cold-build lane: all (engine, flavor) pairs skipped (see narration above) — exit 0\n"
 )
 
 # Exit 0: every (engine, flavor) pair built and every other cold test passed.
@@ -241,7 +248,7 @@ REGISTRY_UNREACHABLE_OUTPUT = (
     f"\n[cold-build] SKIP — {REGISTRY_UNREACHABLE_SKIP_REASON}\nsss\n"
     "================== 49 passed, 3 skipped in 402.17s ===================\n"
     "Cold-build lane wall-clock runtime: 403s\n"
-    "Cold-build lane PASSED\n"
+    + _closing_line(1)
 )
 
 # The cold-build module's own check that an unreachable base image skips
@@ -273,8 +280,7 @@ def _declared_pairs_with_self_test(built_pairs: tuple, skip_reasons: tuple, pass
         + "\n"
         + SELF_TEST_UNREACHABLE_BASE_PROGRESS
         + f"\n======================== {counts} in 795.12s =========================\n"
-        "Cold-build lane wall-clock runtime: 796s\n"
-        "Cold-build lane PASSED\n"
+        "Cold-build lane wall-clock runtime: 796s\n" + _closing_line(len(skip_reasons))
     )
 
 

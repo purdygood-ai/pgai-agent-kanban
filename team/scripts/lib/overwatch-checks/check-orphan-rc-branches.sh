@@ -77,7 +77,9 @@
 #
 # When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
 # with neither set the script exits non-zero with an error naming both.
-# OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
+# OVERWATCH_PROJECT is kept when set, else the one project projects.cfg
+# registers; with several projects registered, or none, the check refuses
+# (overwatch_resolve_check_project, overwatch_config.sh).
 #
 # Usage:
 #   bash check-orphan-rc-branches.sh [--dry-run]
@@ -175,15 +177,16 @@ _corb_tag_exists() {
 
 # ---------------------------------------------------------------------------
 # _corb_list_local_rc_branches <dev_tree> [prefix]
-# Echo one local <prefix>rc/* branch name per line.
+# Echo one local <prefix>rc/* branch name per line, as git prints it with
+# --format, so a branch checked out in this or another worktree carries no
+# "*" or "+" marker.
 # Branch names are in full form: <prefix>rc/vX.Y.Z
 # When prefix is empty, lists bare rc/* branches.
 # ---------------------------------------------------------------------------
 _corb_list_local_rc_branches() {
     local dev_tree="$1"
     local prefix="${2:-}"
-    git -C "${dev_tree}" branch --list "${prefix}rc/*" 2>/dev/null \
-        | sed 's/^[[:space:]]*\*\?[[:space:]]*//'
+    git -C "${dev_tree}" branch --list "${prefix}rc/*" --format='%(refname:short)' 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------

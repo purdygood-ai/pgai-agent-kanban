@@ -80,10 +80,10 @@ means these directives apply.
 
 12. **No inline Python in bash.** A bash script calls a Python module
     through `pp_run_ops` or `python3 -m`; it never carries the logic
-    in a heredoc or a `python3 -c` string. Put the logic in a function
-    in a Python module — in the kanban, under `pgai_agent_kanban/` —
-    and have the script call it.
-    `team/scripts/lint_inline_python.py` counts both shapes in every
+    in a heredoc, a `python3 -c` string or a here-string. Put the logic
+    in a function in a Python module — in the kanban, under
+    `pgai_agent_kanban/` — and have the script call it.
+    `team/scripts/lint_inline_python.py` counts each shape in every
     non-test script under `team/scripts` and in `install.sh` against
     `team/config/inline-python-allowlist.txt`. That allowlist is empty,
     so any inline Python in a scanned file is a finding: move it into a
@@ -349,7 +349,8 @@ summary="${fields[3]}"
 - **Call shape:** `read_md_fields ARRAY [--section=HEADING [OPTION...]]... -- FILE...`.
   OPTION is `--value`, `--raw` (body mode, the default), `--drop-comments`
   or any `read_md_field` reading option (`--exact-heading`,
-  `--free-spacing`, `--comments`, `--end-at-subheading`, `--end-at-rule`),
+  `--free-spacing`, `--comments`, `--end-at-subheading`, `--end-at-rule`,
+  `--closed-fences`),
   and applies to the `--section` before it, so one call mixes modes and
   readings.
 - **Result:** two elements per (file, section) pair, files in the order

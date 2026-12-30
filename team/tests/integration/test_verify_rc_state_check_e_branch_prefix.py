@@ -18,6 +18,11 @@ Coverage:
     reports [OK]/[ERROR]/[WARN] exactly as it always has -- asserted
     explicitly here rather than left to be inferred from the prefixed
     cases above.
+  - A branch checked out in a linked worktree is named plainly, without
+    git's ``+ `` marker: the Active RC's own branch held there is matched
+    (no "Extra" warning), another RC branch held there is reported as
+    extra by its plain name, and with Active RC=none it is reported by its
+    plain name too.
 
 Design notes:
   - All tests use tmp_path for scratch; no bare /tmp paths.
@@ -336,3 +341,50 @@ def test_check_e_unprefixed_project_reports_each_stray_branch_exactly_once(
     assert len(warn_lines) == 1, (
         f"expected exactly one [WARN] line naming rc/v0.0.1, found " f"{len(warn_lines)}:\n{result.stdout}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Branches checked out in a linked worktree are named plainly.
+# ---------------------------------------------------------------------------
+
+
+def test_check_e_matches_the_active_rc_branch_a_linked_worktree_holds_and_names_extras_plainly(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_local_repo(repo)
+    _create_branch(repo, "ai_rc/v0.1.0")
+    kanban_root = _build_kanban_root(tmp_path, "verifytest-linked", repo, "ai_")
+    _write_release_state(kanban_root / "projects" / "verifytest-linked", "v0.1.0")
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(tmp_path / "wt"), "ai_rc/v0.1.0"], check=True)
+
+    held = _run_verify_rc_state(kanban_root, "verifytest-linked")
+
+    assert "Extra" not in held.stdout, held.stdout
+    assert "[OK]    Active RC v0.1.0 has matching local branch: ai_rc/v0.1.0" in held.stdout, held.stdout
+
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "ai_rc/v0.0.9", str(tmp_path / "wt2")], check=True
+    )
+    extra = _run_verify_rc_state(kanban_root, "verifytest-linked")
+
+    extra_lines = [line for line in extra.stdout.splitlines() if "Extra" in line]
+    assert len(extra_lines) == 1, extra.stdout
+    assert "Extra ai_rc/* branch found: ai_rc/v0.0.9 (Active RC is v0.1.0)" in extra_lines[0], extra_lines[0]
+    assert "+ " not in extra_lines[0], extra_lines[0]
+
+
+def test_check_e_names_a_linked_worktree_branch_plainly_when_active_rc_none(tmp_path: pathlib.Path) -> None:
+    repo = tmp_path / "repo"
+    _init_local_repo(repo)
+    _create_branch(repo, "ai_rc/v0.0.1")
+    kanban_root = _build_kanban_root(tmp_path, "verifytest-linked-none", repo, "ai_")
+    _write_release_state(kanban_root / "projects" / "verifytest-linked-none", "none")
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(tmp_path / "wt"), "ai_rc/v0.0.1"], check=True)
+
+    result = _run_verify_rc_state(kanban_root, "verifytest-linked-none")
+
+    assert (
+        "release-state.md shows Active RC=none but local branch exists: ai_rc/v0.0.1 —" in result.stdout
+    ), result.stdout
+    assert "+ ai_rc" not in result.stdout, result.stdout

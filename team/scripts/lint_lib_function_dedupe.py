@@ -282,7 +282,8 @@ def find_duplicate_functions(
             continue
         if verbose and funcs:
             print(f"    functions: {', '.join(funcs)}", flush=True)
-        for func_name in funcs:
+        # A file that defines a name twice (one per branch of an `if`) is one file.
+        for func_name in dict.fromkeys(funcs):
             func_to_files[func_name].append(sh_file.name)
 
     # Collect violations: function names defined in more than one file,

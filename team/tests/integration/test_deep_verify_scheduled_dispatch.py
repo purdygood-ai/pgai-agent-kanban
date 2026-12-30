@@ -25,6 +25,13 @@ Coverage:
     unrecognized value refuses dual-channel and runs nothing.
   - A fixture project that has never been deep-verified is treated as due
     on its first scheduled invocation.
+  - A record stamped when last week's run ended (after the scheduled
+    minute) is due at the same minute a week on: age counts in slots.
+  - A ledger whose latest record is malformed prints one line naming the
+    ledger as unreadable with the reason and is read as never verified:
+    the hook runs inside the window and its record becomes the latest;
+    outside the window nothing runs; deep_verify = off prints only the
+    skipped line.
   - --scheduled with no --project fans out over every active registered
     project from a single invocation.
   - A project with no hook is skipped with one line before its due-check
@@ -70,7 +77,8 @@ _NOW_IN_WINDOW = "2026-09-10T03:15:00+00:00"
 
 def _make_kanban_root(tmp_path: pathlib.Path, *, projects: dict) -> pathlib.Path:
     """projects: {name: {"deep_verify": "weekly"|"off"|None|<raw>, "priority": int,
-    "ledger_last_run": iso, "hook": text|None (None: no hook), "scheduled_args": raw}}
+    "ledger_last_run": iso, "ledger_verdict": word (default built), "hook": text|None (None: no hook),
+    "scheduled_args": raw}}
 
     Each project's project.cfg names an empty dev tree under *tmp_path*, which holds
     no in-repo hook, so hook resolution never reaches the checkout this script ships from."""
@@ -108,7 +116,7 @@ def _make_kanban_root(tmp_path: pathlib.Path, *, projects: dict) -> pathlib.Path
                 f"# Deep-Verify Ledger — {name}\n\n"
                 f"## Deep-Verify Run: {ledger_last_run} — {name} — v1.0.0\n"
                 "- Commit: abc1234\n"
-                "- Verdict: built\n"
+                f"- Verdict: {opts.get('ledger_verdict', 'built')}\n"
                 "- Detail: docker/claude-code: built\n",
                 encoding="utf-8",
             )
@@ -208,6 +216,88 @@ def test_ledger_two_days_old_is_not_due_and_costs_nothing(
     assert len(narration_lines) == 1
     assert "demo" in narration_lines[0]
     assert "next due" in narration_lines[0]
+
+
+def test_a_record_stamped_after_last_weeks_scheduled_minute_is_due_a_week_on(tmp_path: pathlib.Path) -> None:
+    # The run started at 03:15 and its record was stamped when it ended, at
+    # 03:40: a week on, the 03:15 check of the next slot runs it again.
+    root = _make_kanban_root(
+        tmp_path, projects={"demo": {"deep_verify": "weekly", "ledger_last_run": "2026-09-03T03:40:00+00:00"}}
+    )
+
+    result = _run_scheduled(root, project="demo")
+
+    assert result.returncode == 0, result.stderr
+    assert "running now" in result.stdout
+    assert _record_count(root, "demo") == 2
+
+
+# ---------------------------------------------------------------------------
+# A malformed latest record: read as never deep-verified, said once
+# ---------------------------------------------------------------------------
+
+
+def _malformed_ledger_root(tmp_path: pathlib.Path, deep_verify: str = "weekly") -> pathlib.Path:
+    return _make_kanban_root(
+        tmp_path,
+        projects={
+            "demo": {
+                "deep_verify": deep_verify,
+                "ledger_last_run": "2026-08-27T03:15:00+00:00",
+                "ledger_verdict": "pased",
+            }
+        },
+    )
+
+
+def _unreadable_lines(result: subprocess.CompletedProcess) -> list[str]:
+    return [line for line in result.stdout.splitlines() if "unreadable" in line]
+
+
+def test_a_malformed_ledger_inside_the_window_is_read_as_never_verified_and_runs_the_hook(
+    tmp_path: pathlib.Path,
+) -> None:
+    root = _malformed_ledger_root(tmp_path)
+
+    result = _run_scheduled(root, project="demo")
+
+    assert result.returncode == 0, result.stderr
+    (line,) = _unreadable_lines(result)
+    assert f"project=demo ledger {_ledger_path(root, 'demo')} unreadable (" in line
+    assert "Verdict='pased'" in line
+    assert line.endswith("treating the project as never deep-verified")
+    assert _record_count(root, "demo") == 2
+    text = _ledger_path(root, "demo").read_text(encoding="utf-8")
+    # The malformed block stays untouched; the new record follows it.
+    assert text.index("- Verdict: pased") < text.index("- Verdict: passed")
+
+    # The appended record is now the latest: the next check reads it and is not due.
+    again = _run_scheduled(root, project="demo", now="2026-09-10T03:20:00+00:00")
+    assert again.returncode == 0, again.stderr
+    assert not _unreadable_lines(again)
+    assert "scheduled run not due" in again.stdout and "next due" in again.stdout
+    assert _record_count(root, "demo") == 2
+
+
+def test_a_malformed_ledger_outside_the_window_says_so_and_runs_nothing(tmp_path: pathlib.Path) -> None:
+    root = _malformed_ledger_root(tmp_path)
+
+    result = _run_scheduled(root, project="demo", now="2026-09-10T12:00:00+00:00")
+
+    assert result.returncode == 0, result.stderr
+    assert len(_unreadable_lines(result)) == 1
+    assert "outside off-hours window" in result.stdout
+    assert _record_count(root, "demo") == 1
+
+
+def test_a_malformed_ledger_with_deep_verify_off_prints_only_the_skipped_line(tmp_path: pathlib.Path) -> None:
+    root = _malformed_ledger_root(tmp_path, deep_verify="off")
+
+    result = _run_scheduled(root, project="demo")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "deep-verify: project=demo scheduled run skipped (deep_verify=off)"
+    assert _record_count(root, "demo") == 1
 
 
 # ---------------------------------------------------------------------------

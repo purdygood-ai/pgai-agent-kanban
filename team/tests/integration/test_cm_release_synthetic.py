@@ -36,6 +36,23 @@ Coverage:
     network calls (git network stub) and one skipped-unresolved-project
     line per script; a registered project with no push_to_remote key still
     pushes, and push_to_remote = false stays local.
+  - Uncommitted dev-tree changes (TestUncommittedDevTreeChanges): set aside
+    before the RC checkout and put back on every exit, a hard kill and a
+    rollback included, with the index as it was and files announced with
+    `git add -N` among them; a stash that does not apply is kept and named
+    in one operator inbox entry; --decide-only, a clean tree and a changed
+    submodule stash nothing; an unmerged index is one warning, left as is.
+  - Ignored release files (TestIgnoredReleaseFiles): VERSION, CHANGELOG.md
+    and the release notes are committed whatever an ignore rule says; no
+    other ignored file is, and an ignored README.md git does not track is
+    left alone.
+  - A release killed after its tag with the RC branch still present
+    (TestInterruptedReleaseAfterItsTag) is finished by the next run without
+    moving main; an RC that gained a commit since stops with trigger 5b.
+    A ship-rc stopped during its post-tag hook (no close marker, no release
+    notes on main) is finished the same way, its summary naming no
+    release-notes commit; a pre-tag hook that checks out another branch or
+    a detached commit ships main, warned once, and keeps that branch.
 
 Design notes:
   - All tests use pytest's tmp_path for scratch.  No bare /tmp paths.
@@ -57,10 +74,12 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 
 import pytest
 from tests.fixtures.binary_guard import require_binary
@@ -101,6 +120,7 @@ _KANBAN_PY_DIR = _TEAM_DIR / "pgai_agent_kanban"
 
 _OPEN_RC_SCRIPT = _CM_SCRIPTS_DIR / "open-rc.sh"
 _RELEASE_SCRIPT = _CM_SCRIPTS_DIR / "release.sh"
+_SHIP_RC_SCRIPT = _SCRIPTS_DIR / "ship-rc.sh"
 
 
 # ---------------------------------------------------------------------------
@@ -3799,3 +3819,607 @@ class TestRetiredApprovalGateAfterReopen:
         wontdo = f"{lane.root}/scripts/wontdo.sh --project {lane.project} --key {_GATED_RELEASE_TASK}"
         assert line.endswith(f"remedy: retire the cancelled cut's task: {wontdo}"), _out(why)
         assert "none needed" not in line, _out(why)
+
+
+# ---------------------------------------------------------------------------
+# Uncommitted changes in the development tree, and a release killed after
+# its tag with the RC branch still present
+# ---------------------------------------------------------------------------
+
+
+class _TreeLane:
+    """A pushing project whose dev tree tracks ops.txt ("notes"), with
+    kanban-side release hooks and a hard kill of a running release."""
+
+    def __init__(self, parent: pathlib.Path, project: str, *, published: str = "") -> None:
+        self.parent = parent
+        self.project = project
+        self.repo = parent / "dev_repo"
+        self.remote = parent / "bare_remote.git"
+        _init_git_repo_with_remote(self.repo, self.remote)
+        (self.repo / "ops.txt").write_text("notes\n", encoding="utf-8")
+        (self.repo / "release-notes" / "PUBLISHED").write_text(published, encoding="utf-8")
+        for version in published.split():
+            (self.repo / "release-notes" / f"{version}.md").write_text(
+                f"# Release {version}\n\n## Status\nFUNCTIONAL\n\n## Features\n- Shipped.\n", encoding="utf-8"
+            )
+        _git_local(self.repo, "add", "-A")
+        _git_local(self.repo, "commit", "-m", "Track ops.txt")
+        _git_local(self.repo, "push", "origin", "main")
+        self.root = _build_kanban_root(parent, project, self.repo, push_to_remote="true")
+        self.project_dir = self.root / "projects" / project
+        self.halt = self.project_dir / "HALT"
+        self.marker = parent / "hook-ran"
+
+    def run(self, *args: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        return _run_cm_script(
+            _RELEASE_SCRIPT, list(args), self.root, self.project, repo_root=self.repo, extra_env=extra_env
+        )
+
+    def commit_main(self, files: dict[str, str]) -> None:
+        """Commit *files* on main, ignore rules or not, and push main."""
+        for name, content in files.items():
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(content, encoding="utf-8")
+        _git_local(self.repo, "add", "--force", "--", *files)
+        _git_local(self.repo, "commit", "-m", "Main work")
+        _git_local(self.repo, "push", "origin", "main")
+
+    def open_rc(self, version: str, files: dict[str, str]) -> str:
+        opened = _run_cm_script(_OPEN_RC_SCRIPT, [version], self.root, self.project, repo_root=self.repo)
+        assert opened.returncode == 0, _out(opened)
+        rc_branch = f"rc/{version}"
+        _git_local(self.repo, "checkout", rc_branch)
+        for name, content in files.items():
+            (self.repo / name).write_text(content, encoding="utf-8")
+        _git_local(self.repo, "add", "-A")
+        _git_local(self.repo, "commit", "-m", f"RC work for {version}")
+        _git_local(self.repo, "push", "origin", rc_branch)
+        _git_local(self.repo, "checkout", "main")
+        return rc_branch
+
+    def hook(self, phase: str, body: str) -> pathlib.Path:
+        path = self.project_dir / "hooks" / f"cm-release-{phase}.sh"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/usr/bin/env bash\n{body}", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def stalling_hook(self, phase: str, rerun_exit: int = 0) -> None:
+        """A hook that, the first time, records it ran and stalls; later runs exit *rerun_exit*."""
+        self.hook(phase, f'[[ -e "{self.marker}" ]] && exit {rerun_exit}\ntouch "{self.marker}"\nsleep 60\n')
+
+    def kill_during_hook(self) -> None:
+        """Start a release and SIGKILL its whole process group once the stalling hook runs."""
+        env = _build_cm_script_env(self.root, self.project, repo_root=self.repo)
+        proc = subprocess.Popen(
+            ["bash", str(_RELEASE_SCRIPT)],
+            env=env,
+            cwd=str(self.root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            for _ in range(600):
+                if self.marker.exists() or proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            assert self.marker.exists(), f"the stalling hook never ran (release exit {proc.poll()})"
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=30)
+
+    def stashes(self) -> list[str]:
+        return _git_local(self.repo, "stash", "list", "--format=%H %gs").splitlines()
+
+    def show(self, ref: str, path: str = "ops.txt") -> str:
+        return _git_local(self.repo, "show", f"{ref}:{path}")
+
+    def sha(self, ref: str) -> str:
+        return _git_local(self.repo, "rev-parse", f"{ref}^{{commit}}")
+
+    def inbox(self) -> str:
+        path = self.project_dir / "operator-inbox.md"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+_SET_ASIDE_MESSAGE = "cm-release set aside uncommitted changes: project {project}, release {version}"
+
+
+class TestUncommittedDevTreeChanges:
+    """A release sets staged and unstaged changes to tracked files aside just
+    before it checks out the RC branch, and puts them back on every exit, so
+    it neither ships nor deletes them and never stops on them; a stash that
+    does not apply is kept and named in one operator inbox entry."""
+
+    @pytest.mark.parametrize("with_notes", [True, False])
+    def test_a_staged_change_is_neither_shipped_nor_lost(self, tmp_path: pathlib.Path, with_notes: bool) -> None:
+        lane = _TreeLane(tmp_path, "tree-staged")
+        files = {"feat.txt": "feature\n"}
+        if with_notes:
+            files["release-notes/v0.1.0.md"] = "# Release v0.1.0\n\n## Status\nPENDING-RELEASE\n\n## Features\n- A.\n"
+        lane.open_rc("v0.1.0", files)
+        (lane.repo / "ops.txt").write_text("notes\nmy half-done edit\n", encoding="utf-8")
+        _git_local(lane.repo, "add", "ops.txt")
+        (lane.repo / "draft.txt").write_text("draft\n", encoding="utf-8")
+        _git_local(lane.repo, "add", "-N", "draft.txt")
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert lane.show("v0.1.0") == "notes"
+        assert "draft.txt" not in _git_local(lane.repo, "ls-tree", "-r", "--name-only", "v0.1.0")
+        assert (lane.repo / "draft.txt").read_text(encoding="utf-8") == "draft\n"
+        assert "could not be set aside" not in _out(released), _out(released)
+        assert _git_local(lane.remote, "show", "main:ops.txt") == "notes"
+        assert (lane.repo / "ops.txt").read_text(encoding="utf-8") == "notes\nmy half-done edit\n"
+        assert lane.stashes() == []
+        assert not lane.halt.exists(), _out(released)
+        message = _SET_ASIDE_MESSAGE.format(project=lane.project, version="v0.1.0")
+        assert f'[cm-release] Set aside the uncommitted changes to tracked files in {lane.repo} as git stash' in _out(
+            released
+        )
+        assert f'("{message}")' in released.stdout, _out(released)
+        assert "[cm-release] Put back the uncommitted changes set aside in git stash" in released.stdout
+
+    def test_a_stop_before_the_tag_puts_the_change_back_after_the_rollback(self, tmp_path: pathlib.Path) -> None:
+        lane = _TreeLane(tmp_path, "tree-rollback")
+        lane.open_rc("v0.1.0", {"feat.txt": "more\n"})
+        lane.hook("pre-tag", "exit 1\n")
+        before = lane.sha("main")
+        (lane.repo / "ops.txt").write_text("notes\nsecond edit\n", encoding="utf-8")
+
+        stopped = lane.run()
+        assert stopped.returncode == 1, _out(stopped)
+        assert "Rollback complete" in stopped.stderr, _out(stopped)
+        assert lane.sha("main") == before
+        assert (lane.repo / "ops.txt").read_text(encoding="utf-8") == "notes\nsecond edit\n"
+        assert lane.stashes() == []
+
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_a_change_that_does_not_apply_is_kept_and_named_in_one_inbox_entry(
+        self, tmp_path: pathlib.Path, staged: bool
+    ) -> None:
+        lane = _TreeLane(tmp_path, "tree-conflict")
+        lane.open_rc("v0.1.0", {"ops.txt": "rc-line\n"})
+        (lane.repo / "ops.txt").write_text("own-line\n", encoding="utf-8")
+        if staged:
+            _git_local(lane.repo, "add", "ops.txt")
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert not any(line.startswith(("error:", "message:")) for line in _out(released).splitlines()), _out(released)
+        assert lane.show("v0.1.0") == "rc-line"
+        assert _git_local(lane.repo, "status", "--short") == ""
+        stashes = lane.stashes()
+        assert len(stashes) == 1, stashes
+        sha = stashes[0].split()[0]
+        assert lane.show(sha) == "own-line"
+        remedy = f"git -C {lane.repo} stash apply {sha}"
+        assert f"kept git stash {sha}" in released.stderr and remedy in released.stderr, _out(released)
+        assert lane.inbox().count(f"git stash {sha}") == 1, lane.inbox()
+        assert f"Remedy: {remedy}" in lane.inbox()
+
+        applied = subprocess.run(remedy.split(), capture_output=True, text=True)
+        assert "own-line" in (lane.repo / "ops.txt").read_text(encoding="utf-8"), applied.stdout + applied.stderr
+
+    @pytest.mark.parametrize("rerun_exit", [0, 1])
+    def test_a_hard_kill_during_the_pre_tag_hook_leaves_the_change_in_the_stash(
+        self, tmp_path: pathlib.Path, rerun_exit: int
+    ) -> None:
+        lane = _TreeLane(tmp_path, "tree-kill")
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        before = lane.sha("main")
+        lane.stalling_hook("pre-tag", rerun_exit)
+        (lane.repo / "ops.txt").write_text("notes\nkept edit\n", encoding="utf-8")
+
+        lane.kill_during_hook()
+        message = _SET_ASIDE_MESSAGE.format(project=lane.project, version="v0.1.0")
+        assert [entry.split(" ", 1)[1] for entry in lane.stashes()] == [f"On main: {message}"]
+        assert (lane.repo / "ops.txt").read_text(encoding="utf-8") == "notes\n"
+
+        rerun = lane.run()
+        assert rerun.returncode == rerun_exit, _out(rerun)
+        assert (lane.repo / "ops.txt").read_text(encoding="utf-8") == "notes\nkept edit\n", _out(rerun)
+        assert lane.stashes() == []
+        if rerun_exit:
+            assert lane.sha("main") == before, _out(rerun)
+            assert not _git_tag_exists(lane.repo, "v0.1.0")
+        else:
+            assert _git_tag_exists(lane.repo, "v0.1.0"), _out(rerun)
+
+    def test_decide_only_sets_nothing_aside(self, tmp_path: pathlib.Path) -> None:
+        lane = _TreeLane(tmp_path, "tree-decide")
+        lane.open_rc("v0.1.0", {"ops.txt": "rc-line\n"})
+        (lane.repo / "ops.txt").write_text("own-line\n", encoding="utf-8")
+        before = (_git_local(lane.repo, "status", "--short"), _git_local(lane.repo, "for-each-ref"))
+
+        decided = lane.run("--decide-only")
+        assert "ship-policy: decision=" in decided.stdout, _out(decided)
+        assert lane.stashes() == []
+        assert (_git_local(lane.repo, "status", "--short"), _git_local(lane.repo, "for-each-ref")) == before
+        assert (lane.repo / "ops.txt").read_text(encoding="utf-8") == "own-line\n"
+        assert "Set aside" not in _out(decided)
+
+    def test_a_clean_tree_makes_no_stash_and_an_operators_own_stash_is_left_alone(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lane = _TreeLane(tmp_path, "tree-clean")
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        (lane.repo / "ops.txt").write_text("operator work\n", encoding="utf-8")
+        _git_local(lane.repo, "stash", "push", "-m", "my own work")
+        own = lane.stashes()
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert "Set aside" not in _out(released) and "Put back" not in _out(released), _out(released)
+        assert lane.stashes() == own
+        assert _git_local(lane.repo, "status", "--short") == ""
+
+
+    def test_staged_versions_deletions_and_new_files_come_back_as_they_were(self, tmp_path: pathlib.Path) -> None:
+        lane = _TreeLane(tmp_path, "tree-index")
+        lane.commit_main({"gone.txt": "old\n"})
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        ops = lane.repo / "ops.txt"
+        ops.write_text("notes\nstaged\n", encoding="utf-8")
+        _git_local(lane.repo, "add", "ops.txt")
+        ops.write_text("notes\nstaged\nthird\n", encoding="utf-8")
+        _git_local(lane.repo, "rm", "-q", "gone.txt")
+        (lane.repo / "new.txt").write_text("new\n", encoding="utf-8")
+        _git_local(lane.repo, "add", "new.txt")
+        before = _git_local(lane.repo, "status", "--short")
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert _git_local(lane.repo, "status", "--short") == before, _out(released)
+        assert _git_local(lane.repo, "show", ":ops.txt") == "notes\nstaged"
+        assert ops.read_text(encoding="utf-8") == "notes\nstaged\nthird\n"
+        assert lane.show("v0.1.0") == "notes"
+        assert lane.stashes() == []
+
+    def test_a_staged_part_that_no_longer_applies_comes_back_unstaged(self, tmp_path: pathlib.Path) -> None:
+        lane = _TreeLane(tmp_path, "tree-index-refused")
+        lines = [f"l{n}" for n in range(1, 10)]
+
+        def text(changed: dict[int, str]) -> str:
+            return "".join(f"{changed.get(n, line)}\n" for n, line in enumerate(lines, start=1))
+
+        lane.commit_main({"lines.txt": text({})})
+        lane.open_rc("v0.1.0", {"lines.txt": text({2: "L2"})})
+        (lane.repo / "lines.txt").write_text(text({4: "L4"}), encoding="utf-8")
+        _git_local(lane.repo, "add", "lines.txt")
+        (lane.repo / "lines.txt").write_text(text({4: "L4", 9: "L9"}), encoding="utf-8")
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert (lane.repo / "lines.txt").read_text(encoding="utf-8") == text({2: "L2", 4: "L4", 9: "L9"}), _out(
+            released
+        )
+        assert lane.stashes() == []
+        assert "kept git stash" not in _out(released)
+
+    def test_announced_files_and_staged_changes_survive_a_failed_release_with_their_modes(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lane = _TreeLane(tmp_path, "tree-announced")
+        lane.commit_main({"gone.txt": "old\n"})
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        repo = lane.repo
+        lane.hook("pre-tag", f'[[ -e "{repo}/untracked.txt" ]] && touch "{lane.marker}"\nexit 1\n')
+        _git_local(repo, "rm", "-q", "gone.txt")
+        (repo / "new.txt").write_text("new\n", encoding="utf-8")
+        _git_local(repo, "add", "new.txt")
+        (repo / "ops.txt").write_text("notes\nunstaged\n", encoding="utf-8")
+        binary = bytes(range(256))
+        (repo / "tool.bin").write_bytes(binary)
+        (repo / "tool.bin").chmod(0o755)
+        (repo / "sp ace").mkdir()
+        (repo / "sp ace" / "naïve.txt").write_text("naïve\n", encoding="utf-8")
+        (repo / "draft.txt").write_text("draft\n", encoding="utf-8")
+        os.symlink("ops.txt", repo / "link")
+        _git_local(repo, "add", "-N", "draft.txt", "link", "tool.bin", "sp ace/naïve.txt")
+        (repo / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+
+        stopped = lane.run()
+        assert stopped.returncode == 1, _out(stopped)
+        assert "could not be set aside" not in _out(stopped), _out(stopped)
+        assert lane.marker.exists(), "the untracked file was set aside while the release ran"
+        assert lane.stashes() == []
+        assert not (repo / "gone.txt").exists()
+        status = _git_local(repo, "status", "--short", "--", "gone.txt", "new.txt", "ops.txt").splitlines()
+        assert status == ["D  gone.txt", "A  new.txt", " M ops.txt"], status
+        assert (repo / "ops.txt").read_text(encoding="utf-8") == "notes\nunstaged\n"
+        assert os.readlink(repo / "link") == "ops.txt"
+        assert (repo / "tool.bin").read_bytes() == binary
+        assert os.access(repo / "tool.bin", os.X_OK)
+        assert (repo / "sp ace" / "naïve.txt").read_text(encoding="utf-8") == "naïve\n"
+        assert (repo / "draft.txt").read_text(encoding="utf-8") == "draft\n"
+        assert (repo / "untracked.txt").read_text(encoding="utf-8") == "untracked\n"
+
+    def test_a_staged_change_undone_in_the_file_comes_back_staged(self, tmp_path: pathlib.Path) -> None:
+        lane = _TreeLane(tmp_path, "tree-undone")
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        (lane.repo / "ops.txt").write_text("notes\nstaged\n", encoding="utf-8")
+        _git_local(lane.repo, "add", "ops.txt")
+        (lane.repo / "ops.txt").write_text("notes\n", encoding="utf-8")
+        assert _git_local(lane.repo, "status", "--short") == "MM ops.txt"
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert "could not be set aside" not in _out(released), _out(released)
+        assert lane.show("v0.1.0") == "notes"
+        assert _git_local(lane.repo, "status", "--short") == "MM ops.txt"
+        assert _git_local(lane.repo, "show", ":ops.txt") == "notes\nstaged"
+        assert lane.stashes() == []
+
+    def test_an_unresolved_merge_conflict_is_one_warning_and_is_left_as_it_is(self, tmp_path: pathlib.Path) -> None:
+        lane = _TreeLane(tmp_path, "tree-unmerged")
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        blobs = []
+        for content in ("base\n", "ours\n", "theirs\n"):
+            blob = subprocess.run(
+                ["git", "-C", str(lane.repo), "hash-object", "-w", "--stdin"],
+                input=content,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            blobs.append(blob)
+        index_info = "0 " + "0" * 40 + "\tops.txt\n"
+        index_info += "".join(f"100644 {blob} {stage}\tops.txt\n" for stage, blob in enumerate(blobs, start=1))
+        subprocess.run(
+            ["git", "-C", str(lane.repo), "update-index", "--index-info"], input=index_info, text=True, check=True
+        )
+        assert _git_local(lane.repo, "status", "--short") == "UU ops.txt"
+
+        ran = lane.run()
+        assert _out(ran).count("could not be set aside") == 1, _out(ran)
+        assert _git_local(lane.repo, "status", "--short") == "UU ops.txt"
+        assert lane.stashes() == []
+
+    def test_a_submodule_is_neither_set_aside_nor_touched_and_an_older_stash_is_kept(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lane = _TreeLane(tmp_path, "tree-submodule")
+        source = tmp_path / "sub_source"
+        source.mkdir()
+        _git_local(source, "init", "-q", "--initial-branch=main")
+        _git_local(source, "config", "user.email", "test@pgai.local")
+        _git_local(source, "config", "user.name", "PGAI Test")
+        commits = []
+        for n in range(3):
+            (source / "s.txt").write_text(f"s{n}\n", encoding="utf-8")
+            _git_local(source, "add", "s.txt")
+            _git_local(source, "commit", "-q", "-m", f"s{n}")
+            commits.append(_git_local(source, "rev-parse", "HEAD"))
+        sub = lane.repo / "sub"
+        _git_local(lane.repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(source), "sub")
+        _git_local(sub, "checkout", "-q", commits[0])
+        _git_local(lane.repo, "add", "sub", ".gitmodules")
+        _git_local(lane.repo, "commit", "-q", "-m", "Add the submodule")
+        _git_local(lane.repo, "push", "-q", "origin", "main")
+        opened = _run_cm_script(_OPEN_RC_SCRIPT, ["v0.1.0"], lane.root, lane.project, repo_root=lane.repo)
+        assert opened.returncode == 0, _out(opened)
+        _git_local(lane.repo, "checkout", "-q", "rc/v0.1.0")
+        _git_local(sub, "checkout", "-q", commits[1])
+        _git_local(lane.repo, "add", "sub")
+        _git_local(lane.repo, "commit", "-q", "-m", "RC moves the submodule")
+        _git_local(lane.repo, "push", "-q", "origin", "rc/v0.1.0")
+        _git_local(lane.repo, "checkout", "-q", "main")
+        (lane.repo / "ops.txt").write_text("operator work\n", encoding="utf-8")
+        _git_local(lane.repo, "stash", "push", "-q", "-m", "my own work")
+        own = lane.stashes()
+        _git_local(sub, "checkout", "-q", commits[2])
+        (sub / "s.txt").write_text("s2\nedit\n", encoding="utf-8")
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert lane.stashes() == own
+        own_sha = own[0].split()[0]
+        assert own_sha[:7] not in _out(released), _out(released)
+        assert "Set aside" not in _out(released), _out(released)
+        assert _git_local(sub, "rev-parse", "HEAD") == commits[2]
+        assert (sub / "s.txt").read_text(encoding="utf-8") == "s2\nedit\n"
+        assert _git_local(lane.repo, "rev-parse", "v0.1.0:sub") == commits[1]
+
+
+class TestIgnoredReleaseFiles:
+    """The release commits the files it writes (VERSION, CHANGELOG.md,
+    release-notes/<version>.md) whatever an ignore rule says, adds no other
+    ignored file, and leaves an ignored README.md git does not track alone."""
+
+    @pytest.mark.parametrize(
+        "repo_ignore,global_ignore",
+        [
+            ("VERSION\n", ""),
+            ("CHANGELOG.md\n", ""),
+            ("release-notes/\n", ""),
+            ("*\n!ops.txt\n!feat.txt\n", ""),
+            ("", "VERSION\n"),
+        ],
+    )
+    def test_the_release_commits_its_own_files_and_no_other_ignored_file(
+        self, tmp_path: pathlib.Path, repo_ignore: str, global_ignore: str
+    ) -> None:
+        lane = _TreeLane(tmp_path, "ignored-files")
+        lane.commit_main({".gitignore": repo_ignore + "*.log\n"})
+        config = tmp_path / "home" / ".config"
+        (config / "git").mkdir(parents=True)
+        (config / "git" / "ignore").write_text(global_ignore, encoding="utf-8")
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        (lane.repo / "build.log").write_text("build\n", encoding="utf-8")
+
+        released = lane.run(extra_env={"HOME": str(config.parent), "XDG_CONFIG_HOME": str(config)})
+        assert released.returncode == 0, _out(released)
+        tree = _git_local(lane.repo, "ls-tree", "-r", "--name-only", "v0.1.0").splitlines()
+        assert {"VERSION", "CHANGELOG.md", "release-notes/v0.1.0.md"} <= set(tree), tree
+        assert "build.log" not in tree
+        assert (lane.repo / "build.log").read_text(encoding="utf-8") == "build\n"
+        assert lane.show("v0.1.0", "VERSION") == "v0.1.0"
+
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_an_ignored_readme_gets_the_changelog_line_only_when_git_tracks_it(
+        self, tmp_path: pathlib.Path, tracked: bool
+    ) -> None:
+        lane = _TreeLane(tmp_path, "ignored-readme")
+        readme = lane.repo / "README.md"
+        before = readme.read_text(encoding="utf-8")
+        if not tracked:
+            _git_local(lane.repo, "rm", "-q", "--cached", "README.md")
+        lane.commit_main({".gitignore": "*.md\n"})
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        tree = _git_local(lane.repo, "ls-tree", "-r", "--name-only", "v0.1.0").splitlines()
+        assert {"CHANGELOG.md", "release-notes/v0.1.0.md"} <= set(tree), tree
+        if tracked:
+            assert lane.show("v0.1.0", "README.md").endswith("See CHANGELOG.md for release history."), _out(released)
+        else:
+            assert "README.md" not in tree
+            assert readme.read_text(encoding="utf-8") == before
+
+
+class TestInterruptedReleaseAfterItsTag:
+    """A release killed after its tag and before its RC branch cleanup is
+    finished by the next run, from the first step after the tag: no pre-tag
+    step, no release-file commit, main never moved back. An RC that gained
+    a commit since is not taken as tagged, and --decide-only writes nothing."""
+
+    @staticmethod
+    def _killed_after_tag(lane: _TreeLane) -> str:
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        lane.stalling_hook("post-tag")
+        lane.kill_during_hook()
+        tag = lane.sha("v0.1.0")
+        assert tag == lane.sha("main")
+        assert _git_branch_exists_local(lane.repo, "rc/v0.1.0")
+        assert (lane.project_dir / "release-state" / "v0.1.0.closing").exists()
+        return tag
+
+    @pytest.mark.parametrize("between_runs", ["pre-tag hook refuses an existing tag", "published bug filed"])
+    def test_the_next_run_finishes_the_close_without_moving_main(
+        self, tmp_path: pathlib.Path, between_runs: str
+    ) -> None:
+        lane = _TreeLane(tmp_path, "tagged-rerun", published="v0.0.1\n")
+        tag = self._killed_after_tag(lane)
+        if between_runs.startswith("pre-tag"):
+            lane.hook("pre-tag", f'git -C "{lane.repo}" rev-parse -q --verify refs/tags/v0.1.0 >/dev/null && exit 1\n')
+        else:
+            bugs = lane.project_dir / "bugs"
+            bugs.mkdir(parents=True, exist_ok=True)
+            (bugs / "BUG-0001-published-defect.md").write_text(
+                "# BUG-0001-published-defect\n\n**Severity:** medium\n\n## Status\nopen\n\n"
+                "## Affects\nv0.0.1\n\n## Symptom\nSomething shipped is wrong.\n",
+                encoding="utf-8",
+            )
+
+        rerun = lane.run()
+        assert rerun.returncode == 0, _out(rerun)
+        assert "is already tagged v0.1.0 at main's head by an interrupted run" in rerun.stdout, _out(rerun)
+        assert "resuming the close of v0.1.0" in rerun.stdout, _out(rerun)
+        assert lane.sha("v0.1.0") == tag == lane.sha("main")
+        assert not _git_branch_exists_local(lane.repo, "rc/v0.1.0")
+        assert _git_local(lane.remote, "rev-parse", "refs/tags/v0.1.0^{commit}") == tag
+        assert not lane.halt.exists(), _out(rerun)
+        assert not (lane.project_dir / "release-state" / "v0.1.0.closing").exists()
+
+    def test_an_rc_that_gained_a_commit_since_stops_with_trigger_5b_and_keeps_the_tag_on_main(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lane = _TreeLane(tmp_path, "tagged-moved-rc")
+        tag = self._killed_after_tag(lane)
+        _commit_on_branch(lane.repo, "rc/v0.1.0", "late.txt", "late\n", "late RC work", return_branch="main")
+
+        rerun = lane.run()
+        assert rerun.returncode == 1, _out(rerun)
+        assert "cm-release.trigger-5b.tag-points-at-wrong-commit" in rerun.stderr, _out(rerun)
+        assert "resuming the close" not in rerun.stdout, _out(rerun)
+        assert lane.sha("v0.1.0") == tag == lane.sha("main")
+        assert _git_branch_exists_local(lane.repo, "rc/v0.1.0")
+
+    def test_decide_only_in_the_tagged_state_writes_nothing(self, tmp_path: pathlib.Path) -> None:
+        lane = _TreeLane(tmp_path, "tagged-decide")
+        self._killed_after_tag(lane)
+
+        def snapshot() -> tuple[str, dict[str, bytes]]:
+            files = {str(p): p.read_bytes() for p in sorted(lane.project_dir.rglob("*")) if p.is_file()}
+            return _git_local(lane.repo, "for-each-ref", "--format=%(refname) %(objectname)"), files
+
+        before = snapshot()
+        decided = lane.run("--decide-only")
+        assert "ship-policy: decision=" in decided.stdout, _out(decided)
+        assert "resuming the close" not in _out(decided)
+        assert snapshot() == before
+
+    def test_a_ship_rc_stopped_during_its_post_tag_hook_is_finished_without_moving_main(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        lane = _TreeLane(tmp_path, "shiprc-tagged")
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        lane.hook("post-tag", f'touch "{lane.marker}"\nexec sleep 60\n')
+        ship = subprocess.Popen(
+            ["bash", str(_SHIP_RC_SCRIPT), "--project", lane.project, "--key", "v0.1.0"],
+            env=_build_cm_script_env(lane.root, lane.project, repo_root=lane.repo),
+            cwd=str(lane.root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            for _ in range(600):
+                if lane.marker.exists() or ship.poll() is not None:
+                    break
+                time.sleep(0.1)
+            assert lane.marker.exists(), f"the post-tag hook never ran (ship-rc exit {ship.poll()})"
+            ship.send_signal(signal.SIGTERM)
+            shipped = ship.communicate(timeout=60)[0]
+        finally:
+            if ship.poll() is None:
+                ship.kill()
+                ship.communicate()
+        assert ship.returncode == 143, shipped
+        tag = lane.sha("v0.1.0")
+        assert tag == lane.sha("main"), shipped
+        assert _git_branch_exists_local(lane.repo, "rc/v0.1.0")
+        assert not (lane.project_dir / "release-state" / "v0.1.0.closing").exists()
+        lane.hook("post-tag", "exit 0\n")
+
+        rerun = lane.run()
+        assert rerun.returncode == 0, _out(rerun)
+        assert "resuming the close of v0.1.0" in rerun.stdout, _out(rerun)
+        assert not lane.halt.exists(), _out(rerun)
+        assert lane.sha("v0.1.0") == tag == lane.sha("main")
+        assert not _git_branch_exists_local(lane.repo, "rc/v0.1.0")
+        assert _git_local(lane.remote, "rev-parse", "refs/tags/v0.1.0^{commit}") == tag
+        assert _git_local(lane.remote, "rev-parse", "main") == tag
+        assert not (lane.project_dir / "release-state" / "v0.1.0.closing").exists()
+        assert "release-notes/v0.1.0.md generated and committed" not in rerun.stdout, _out(rerun)
+
+
+class TestHookThatChecksOutAnotherBranch:
+    """A pre-tag hook that leaves another branch or a detached commit checked
+    out does not change what ships: the release checks main out again, warns
+    once, tags main and pushes it, and the hook's branch is kept."""
+
+    @pytest.mark.parametrize("left", ["branch", "detached"])
+    def test_the_release_ships_main_and_keeps_the_hooks_branch(self, tmp_path: pathlib.Path, left: str) -> None:
+        lane = _TreeLane(tmp_path, f"hook-checkout-{left}")
+        lane.open_rc("v0.1.0", {"feat.txt": "feature\n"})
+        switch = "checkout -q -b side" if left == "branch" else "checkout -q --detach HEAD~1"
+        lane.hook("pre-tag", f'git -C "{lane.repo}" {switch}\n')
+
+        released = lane.run()
+        assert released.returncode == 0, _out(released)
+        assert _git_local(lane.repo, "symbolic-ref", "--short", "HEAD") == "main"
+        tag = lane.sha("v0.1.0")
+        assert tag == lane.sha("main")
+        assert lane.show("v0.1.0", "feat.txt") == "feature"
+        assert _git_local(lane.remote, "rev-parse", "main") == tag
+        assert _out(released).count("checking out main again") == 1, _out(released)
+        assert not lane.halt.exists(), _out(released)
+        if left == "branch":
+            assert _git_branch_exists_local(lane.repo, "side")

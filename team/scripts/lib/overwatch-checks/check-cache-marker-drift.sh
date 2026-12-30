@@ -37,7 +37,9 @@
 #
 # When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
 # with neither set the script exits non-zero with an error naming both.
-# OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
+# OVERWATCH_PROJECT is kept when set, else the one project projects.cfg
+# registers; with several projects registered, or none, the check refuses
+# (overwatch_resolve_check_project, overwatch_config.sh).
 #
 # Usage:
 #   bash check-cache-marker-drift.sh [--dry-run]
@@ -92,9 +94,11 @@ _ccmd_load_md_field() {
 # Echo the ## Status field value from a bug or priority file.
 # Echoes "open", "running", "done", or the raw value found.
 # Echoes "none" if the field is absent or the file does not exist.
-# The section is read by read_md_field with --end-at-subheading: any letter
-# case on the heading, and the next "##" line ("###" included) ends it. The
-# value is its first non-blank line, lowercased, whitespace removed.
+# The section is read by read_md_field with --end-at-subheading and
+# --closed-fences: any letter case on the heading, the next "##" line ("###"
+# included) ends it, and a heading inside a closed fenced code block is a
+# sample, not the file's own section. The value is its first non-blank line,
+# lowercased, whitespace removed.
 # ---------------------------------------------------------------------------
 _ccmd_read_file_status() {
     local file="$1"
@@ -106,7 +110,7 @@ _ccmd_read_file_status() {
 
     local val=""
     if _ccmd_load_md_field; then
-        val="$(read_md_field --end-at-subheading "${file}" Status 2>/dev/null)" || val=""
+        val="$(read_md_field --end-at-subheading --closed-fences "${file}" Status 2>/dev/null)" || val=""
     fi
     val="${val%%$'\n'*}"
     val="$(printf '%s' "${val}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
@@ -259,7 +263,7 @@ overwatch_check_cache_marker_drift() {
     local project_name="${OVERWATCH_PROJECT}"
     local project_root="${KANBAN_ROOT}/projects/${project_name}"
     local tasks_root="${project_root}/tasks"
-    local queues_dir="${tasks_root}/queues/claude"
+    local queues_dir="${tasks_root}/queues"
 
     if [[ ! -d "${project_root}" ]]; then
         echo "check-cache-marker-drift: project root does not exist: ${project_root}" >&2

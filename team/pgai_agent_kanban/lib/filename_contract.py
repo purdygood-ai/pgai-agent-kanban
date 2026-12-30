@@ -30,6 +30,13 @@ from this module.  The contract is:
                         the given version_semantics.
       eligible=False → skip; skip_reason names the reason for the
                         caller's log line.
+      The one requirements-name rule: discovery's requirements scan skips
+      a name it refuses, and intake (deposit_intake) refuses to deposit it.
+
+  project_version_semantics(kanban_root, cfg_file)
+      The project's version_semantics as discovery resolves it: the
+      [capabilities] version_semantics of its workflow type's
+      workflow.cfg, ``semver`` when either cannot be read.
 
   skip_log_line(name, reason)
       Format the standard skip log line consumed by discovery callers.
@@ -45,14 +52,39 @@ from this module.  The contract is:
       version, else the name's (absent, empty, the template placeholder or
       any other non-version value), the next free patch only for the
       literal ``auto`` / ``next-patch``, and a mismatch when the section
-      names a dotted version other than the name's.
+      names a dotted version other than the name's, or is written as a
+      version without exactly three numbers (``v0.4``, ``1.2.3.4``).
+
+  is_three_part_version(value)
+      True when *value* is a version of exactly three numbers, ``v`` optional.
+
+  target_fix(name_version)
+      The value a refused ``## Target Version`` is set to (the file name's
+      version, else ``auto``), and target_section_sed(path, old, new) the
+      ``sed`` command that sets it.
+
+  name_for_version(name, version)
+      The name a requirements file takes once discovery resolves its
+      ``auto`` / ``next-patch`` target to *version*: unchanged when the name
+      already carries that version, the name's version swapped for it when
+      it carries another, and ``<version>-<whole stem in lower case>.md``
+      when it carries none.
+
+  suggest_semver_requirements_name(name)
+      The ``vX.Y.Z-<slug>.md`` name nearest a requirements name the semver
+      shape refuses (``v1.2-bad.md`` -> ``v1.2.0-bad.md``, ``v0.1.0.md`` ->
+      ``v0.1.0-request.md``): the name intake's refusal and the lane
+      verdict's rename command propose.
 
   Command line (bash callers, through pp_run_ops):
       python3 -m pgai_agent_kanban.lib.filename_contract target NAME SECTION
       prints requirements_target(NAME, SECTION) as lines: the kind, the
       chosen version, the file name's version, and -- for a mismatch only --
-      target_mismatch_message's reason. Exit 0; a wrong argument list prints
-      the usage on stderr and exits 2; ``--help`` prints this text.
+      target_mismatch_message's reason.
+      python3 -m pgai_agent_kanban.lib.filename_contract resolved-name NAME VERSION
+      prints name_for_version(NAME, VERSION) on one line.
+      Exit 0; a wrong argument list prints the usage on stderr and exits 2;
+      ``--help`` prints this text.
 
   intake_destination(name)
       The one intake filename check.  Returns the project sub-directory a
@@ -73,6 +105,7 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 import re
+import shlex
 import sys
 
 # Run by file path, this module has no parent package and only its own
@@ -90,7 +123,7 @@ if not __package__:
 # carrying a second copy.  api.validation imports nothing beyond the
 # standard library, so this adds no web-framework dependency here.
 from pgai_agent_kanban.api.validation import has_traversal  # noqa: E402
-from pgai_agent_kanban.lib import semver  # noqa: E402
+from pgai_agent_kanban.lib import ini, semver  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Intake requirements filename pattern (the looser rule).
@@ -240,6 +273,33 @@ def filename_semantics_eligible(
     return True, None
 
 
+_WORKFLOW_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def project_version_semantics(kanban_root: str | pathlib.Path, cfg_file: pathlib.Path | None) -> str:
+    """The project's ``version_semantics``, as discovery resolves it for requirements files.
+
+    The workflow type is ``[project] workflow_type`` of *cfg_file* (``release``
+    when absent), and its semantics the ``[capabilities] version_semantics``
+    of ``<kanban root>/workflows/<type>/workflow.cfg``; ``semver`` when
+    either cannot be read, the default discovery falls back to.
+
+    Args:
+        kanban_root: The kanban root holding ``workflows/``.
+        cfg_file:    The project's ``project.cfg`` (or legacy
+                     ``PROJECT.cfg``); ``None`` when it has none.
+
+    Returns:
+        The declared value (``semver``, ``label``, ``none``, ...), or
+        ``semver``.
+    """
+    workflow_type = (ini.read_line_value(cfg_file, "project", "workflow_type") if cfg_file else None) or "release"
+    manifest = pathlib.Path(kanban_root, "workflows", workflow_type, "workflow.cfg")
+    if not _WORKFLOW_TYPE_RE.fullmatch(workflow_type) or not manifest.is_file():
+        return "semver"
+    return ini.read_line_value(manifest, "capabilities", "version_semantics") or "semver"
+
+
 def skip_log_line(name: str, reason: str) -> str:
     """Format the canonical discovery skip log line.
 
@@ -318,6 +378,10 @@ TARGET_MISMATCH = "mismatch"
 
 _DOTTED_TARGET_RE = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+$", re.IGNORECASE)
 
+#: A first word written as a version: a ``v`` with numbers and dots, or
+#: numbers with at least one dot. Not ``vX.Y.Z`` and not a plain word.
+_VERSION_LIKE_RE = re.compile(r"^(v[0-9]+(\.[0-9]+)*|[0-9]+(\.[0-9]+)+)$", re.IGNORECASE)
+
 
 @dataclasses.dataclass(frozen=True)
 class RequirementsTarget:
@@ -331,6 +395,9 @@ class RequirementsTarget:
                       ``TARGET_MISMATCH`` (the section and the name disagree).
         version:      The chosen ``vX.Y.Z`` -- the section's for explicit and
                       mismatch, the name's for from-name; ``""`` for next-patch.
+                      A mismatch on a section written as a version without
+                      exactly three numbers holds that value as written
+                      (``v0.4``).
         name_version: The ``vX.Y.Z`` the file name starts with, ``""`` when
                       it carries none.
     """
@@ -362,6 +429,9 @@ def requirements_target(name: str, section: str) -> RequirementsTarget:
     - ``auto`` / ``next-patch``: the next free patch slot (``TARGET_NEXT_PATCH``).
     - A dotted version (``v`` optional): that version (``TARGET_EXPLICIT``),
       unless the name carries a different one (``TARGET_MISMATCH``).
+    - A value written as a version without exactly three numbers (``v0.4``,
+      ``1.2.3.4``): ``TARGET_MISMATCH`` with the value as written, whatever
+      the name carries -- no version can be planned from it.
     - Anything else -- absent, empty, the template's ``vX.Y.Z`` placeholder:
       the name's version (``TARGET_FROM_NAME``); a name that carries none
       (a ``BUG-``/``PRIORITY-`` bundle, say) gets the next free patch slot.
@@ -379,6 +449,8 @@ def requirements_target(name: str, section: str) -> RequirementsTarget:
         if from_name and not semver.eq(version, from_name):
             return RequirementsTarget(TARGET_MISMATCH, version, from_name)
         return RequirementsTarget(TARGET_EXPLICIT, version, from_name)
+    if _VERSION_LIKE_RE.match(value):
+        return RequirementsTarget(TARGET_MISMATCH, tokens[0], from_name)
     if from_name:
         return RequirementsTarget(TARGET_FROM_NAME, from_name, from_name)
     return RequirementsTarget(TARGET_NEXT_PATCH, "", "")
@@ -388,7 +460,16 @@ def target_mismatch_message(name: str, target: RequirementsTarget) -> str:
     """The reason half of a ``TARGET_VERSION_MISMATCH`` refusal of file *name*, naming both versions.
 
     The caller names the file ahead of it (``refusing <name>: <reason>``).
+    A section written as a version without exactly three numbers names no
+    file to rename to: the reason asks for the section to be set instead.
     """
+    if not is_three_part_version(target.version):
+        carried = f"its file name carries {target.name_version or 'none'}"
+        to_name = f"the file name's version {target.name_version}, to " if target.name_version else ""
+        return (
+            f"its ## Target Version {target.version} is not a version of three numbers (vX.Y.Z), and {carried}; "
+            f"set ## Target Version to {to_name}a version of three numbers, or to auto for the next patch"
+        )
     return (
         f"it asks for two versions: its ## Target Version is {target.version} "
         f"but its file name carries {target.name_version}. The version in the file name is the "
@@ -397,12 +478,85 @@ def target_mismatch_message(name: str, target: RequirementsTarget) -> str:
     )
 
 
+def is_three_part_version(value: str) -> bool:
+    """True when *value* is a version of exactly three numbers, ``v`` optional (``v0.4.0``, ``0.4.0``)."""
+    return bool(_DOTTED_TARGET_RE.match(value))
+
+
+def target_fix(name_version: str) -> str:
+    """The ``## Target Version`` a refused file is set to: *name_version* (its name's), else ``auto``."""
+    return name_version or "auto"
+
+
+def target_section_sed(path: str, old: str, new: str) -> str:
+    """A ``sed -i`` command that sets *path*'s ``## Target Version`` line starting with *old* to *new*.
+
+    Only a line inside the section (after its heading, before the next ``##``
+    heading) whose first word is *old* -- ``v`` optional, any case -- is
+    rewritten; a remark after it goes with it. *old* is a version-shaped
+    value (numbers and dots), so only its dots need escaping.
+    """
+    digits = old.lstrip("vV").replace(".", "\\.")
+    script = (
+        "/^##[[:space:]]+Target[[:space:]]+Version/,/^##[[:space:]]/"
+        f" s/^([[:space:]]*)[vV]?{digits}([[:space:]].*)?$/\\1{new}/"
+    )
+    return shlex.join(["sed", "-i", "-E", script, path])
+
+
 def renamed_for_target(name: str, target: RequirementsTarget) -> str:
     """*name* with its leading version replaced by the section's (``v0.4.0-x.md`` for ``v0.3.0-x.md``)."""
     return f"{target.version}-{name.split('-', 1)[1]}"
 
 
-_USAGE = "usage: python3 -m pgai_agent_kanban.lib.filename_contract target NAME SECTION"
+def name_for_version(name: str, version: str) -> str:
+    """The name requirements file *name* takes once its next-patch target resolves to *version*.
+
+    The file name and ``## Target Version`` then name the same version, so
+    every lookup of a requirement by ``<version>-*.md`` finds it.
+
+    - *name* already carries *version* (compared with ``lib.semver``): *name*.
+    - *name* carries another version: that version swapped for *version*
+      (``v0.3.0-big-feature.md`` -> ``v0.2.1-big-feature.md``).
+    - *name* carries none (a ``BUG-``/``PRIORITY-`` bundle, say):
+      ``<version>-<whole stem in lower case>.md``.
+    """
+    from_name = name_version(name)
+    if from_name and semver.eq(from_name, version):
+        return name
+    if from_name:
+        return f"{version}-{name.split('-', 1)[1]}"
+    stem = name[:-3] if name.lower().endswith(".md") else name
+    return f"{version}-{stem.lower()}.md"
+
+
+# The leading version of a requirements name, read liberally for a rename
+# suggestion: v, then dot-separated numbers, then the rest of the stem.
+_REQUIREMENTS_SUGGEST_RE = re.compile(r"^v([0-9]+(?:\.[0-9]+)*)(.*)\.md$", re.IGNORECASE)
+
+
+def suggest_semver_requirements_name(name: str) -> str:
+    """Return a ``vX.Y.Z-<slug>.md`` name near requirements file *name*.
+
+    The leading version keeps its first three numbers, missing ones read
+    ``0`` (``v1.2-bad.md`` gives ``v1.2.0-bad.md``); the slug is the rest of
+    the stem lower-cased with every run of characters outside ``[a-z0-9]``
+    turned into one hyphen, or ``request`` when nothing is left
+    (``v0.1.0.md`` gives ``v0.1.0-request.md``).  Used only to make a
+    remedy runnable -- intake's refusal and the lane verdict's line for a
+    name discovery skips; it never touches the filesystem.
+    """
+    m = _REQUIREMENTS_SUGGEST_RE.match(name)
+    numbers, rest = (m.group(1).split("."), m.group(2)) if m else (["0"], name.removesuffix(".md"))
+    numbers = (numbers + ["0", "0"])[:3]
+    slug = re.sub(r"[^a-z0-9]+", "-", rest.lower()).strip("-") or "request"
+    return f"v{'.'.join(str(int(n)) for n in numbers)}-{slug}.md"
+
+
+_USAGE = (
+    "usage: python3 -m pgai_agent_kanban.lib.filename_contract target NAME SECTION\n"
+    "       python3 -m pgai_agent_kanban.lib.filename_contract resolved-name NAME VERSION"
+)
 
 
 def main(argv: list | None = None) -> int:
@@ -411,9 +565,12 @@ def main(argv: list | None = None) -> int:
     if args and args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
-    if len(args) != 3 or args[0] != "target":
+    if len(args) != 3 or args[0] not in ("target", "resolved-name"):
         print(_USAGE, file=sys.stderr)
         return 2
+    if args[0] == "resolved-name":
+        print(name_for_version(args[1], args[2]))
+        return 0
     name, section = args[1], args[2]
     target = requirements_target(name, section)
     print(target.kind)

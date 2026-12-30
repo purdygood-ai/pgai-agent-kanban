@@ -246,6 +246,26 @@ _defer_scope_resolve() {
 }
 
 # ---------------------------------------------------------------------------
+# _defer_scope_summaries <kanban_root> [project_name...]
+#
+# Internal: the posture of the kanban root (root-only) and of each named
+# project, resolved in one Python process
+# (pgai_agent_kanban.lib.defer_posture scopes, the resolver defer.sh uses).
+# Prints one DFS_SEP-separated line per scope, the root first:
+#   scope<SEP>mode<SEP>level<SEP>until<SEP>error_file<SEP>owner
+# scope is empty for the root; the five fields after it are the line
+# _defer_scope_resolve prints for the same scope. Prints nothing when the
+# call fails.
+# ---------------------------------------------------------------------------
+_defer_scope_summaries() {
+    local kanban_root="$1"
+    shift
+    KANBAN_ROOT="$kanban_root" pp_run_ops pgai_agent_kanban.lib.defer_posture scopes "$kanban_root" "$@" \
+        2>/dev/null || true
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # dashboard_defer_status_segment <kanban_root> [project_name]
 # See "Public entry points" above.
 # ---------------------------------------------------------------------------
@@ -291,7 +311,8 @@ dashboard_defer_status_segment() {
 # dashboard_defer_scopes <kanban_root> [project_name]
 # See "Public entry points" above. Resolves the posture of every scope the
 # status line renders, but leaves the counting to the caller: no bug file
-# is read here.
+# is read here. The global bar resolves the root and every registered
+# project in one Python process (_defer_scope_summaries).
 #
 # With <project_name>: one line, that project's own posture (its bugs/ dir
 # when "on").
@@ -323,19 +344,35 @@ dashboard_defer_scopes() {
         return 0
     fi
 
+    local -a projects=()
+    mapfile -t projects < <(KANBAN_ROOT="$kanban_root" projects_cfg_list 2>/dev/null | sort -u)
+
+    # Every scope's posture from one Python process (_defer_scope_summaries);
+    # a scope it did not report -- the call failed -- resolves on its own
+    # through _defer_scope_resolve, as before.
+    local -A summaries=()
+    local root_summary="" _scope _summary
+    while IFS= read -r _summary; do
+        _scope="${_summary%%"${DFS_SEP}"*}"
+        if [[ -z "$_scope" ]]; then
+            root_summary="${_summary#*"${DFS_SEP}"}"
+        else
+            summaries["$_scope"]="${_summary#*"${DFS_SEP}"}"
+        fi
+    done < <(_defer_scope_summaries "$kanban_root" ${projects[@]+"${projects[@]}"})
+
     local g_mode g_level g_until g_errfile _g_owner
-    resolved="$(_defer_scope_resolve "$kanban_root" "")"
+    resolved="${root_summary:-$(_defer_scope_resolve "$kanban_root" "")}"
     IFS="$DFS_SEP" read -r g_mode g_level g_until g_errfile _g_owner <<< "$resolved"
 
     local -A named_errfiles=()
     [[ "$g_mode" == "malformed" ]] && named_errfiles["$g_errfile"]=1
-    local -a inherited_dirs=() project_lines=() projects=()
-    mapfile -t projects < <(KANBAN_ROOT="$kanban_root" projects_cfg_list 2>/dev/null | sort -u)
+    local -a inherited_dirs=() project_lines=()
 
     local _p _bdir
     for _p in ${projects[@]+"${projects[@]}"}; do
         [[ -z "$_p" ]] && continue
-        resolved="$(_defer_scope_resolve "$kanban_root" "$_p")"
+        resolved="${summaries[$_p]:-$(_defer_scope_resolve "$kanban_root" "$_p")}"
         IFS="$DFS_SEP" read -r mode level until_v errfile owner <<< "$resolved"
         case "$mode" in
             malformed)

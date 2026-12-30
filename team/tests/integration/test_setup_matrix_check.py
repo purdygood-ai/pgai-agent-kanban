@@ -71,8 +71,12 @@ Covered:
     values;
   * seeded: a crontab stub that puts its own folder back on the PATH line it
     lists makes provider-status.sh ready, failing cron-path at that probe; a
-    tree copy whose release-state.sh exits 0 first fails old-python naming
-    verb:release-state while still listing every verb; a tree copy whose
+    tree copy whose halt.sh exits 0 first fails old-python naming verb:halt
+    while still listing every verb; a tree copy whose halt-global.sh prints
+    python_version_guard.too_old and then another error contract, and whose
+    show.sh prints the refusal twice, fails old-python naming
+    verb:halt-global, each verb's result line naming the extra key or the
+    repeated refusal while halt.sh's single refusal stays ok; a tree copy whose
     kanban.cfg_example holds a key the two readers read apart fails
     commented-settings naming that key;
   * the project-variants and container-commands cells, run together, each
@@ -153,6 +157,7 @@ from tests.fixtures.setup_matrix_tree import (
     copy_tree_with_disagreeing_setting,
     copy_tree_with_doubled_image_build,
     copy_tree_with_install_tty_read,
+    copy_tree_with_printed_contracts,
     copy_tree_with_unguarded_verb,
     copy_tree_with_unquoted_cron_root,
     checkout_version,
@@ -425,13 +430,19 @@ def _operator_tmux_env(paths: dict[str, pathlib.Path]) -> dict[str, str]:
     return {"TMUX_TMPDIR": str(folder), "TMUX": f"{folder}/default,1,0"}
 
 
-_LOGGED_OUT_CLAUDE = r"""#!/usr/bin/env bash
+# A claude stub whose login lapses once it has dispatched: logged in for the
+# wake's login preflight, so the wake dispatches as usual, and logged out for
+# every query after that dispatch, so provider-status.sh reports it not ready.
+_LOGIN_LAPSES_AFTER_DISPATCH_CLAUDE = r"""#!/usr/bin/env bash
+log="${SETUP_MATRIX_STUB_LOG_DIR}/claude.log"
+logged_in=true
+grep -q '^dispatch ' "$log" 2>/dev/null && logged_in=false
 kind=query
 for arg in "$@"; do case "$arg" in -p | --print) kind=dispatch ;; esac; done
-printf '%s %s\n' "$kind" "$*" >>"${SETUP_MATRIX_STUB_LOG_DIR}/claude.log"
+printf '%s %s\n' "$kind" "$*" >>"$log"
 case "${1:-}" in
     --version) echo "0.0.0 (seeded)"; exit 0 ;;
-    auth) echo '{"loggedIn": false}'; exit 0 ;;
+    auth) echo "{\"loggedIn\": ${logged_in}}"; exit 0 ;;
 esac
 if [[ "$kind" == dispatch ]]; then
     printf '%s%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"seeded",' \
@@ -441,12 +452,12 @@ exit 0
 """
 
 
-def _seed_logged_out_claude(paths: dict[str, pathlib.Path]) -> dict[str, str]:
-    """A claude stub that dispatches like the harness's own but reports logged out."""
+def _seed_claude_logged_out_after_its_dispatch(paths: dict[str, pathlib.Path]) -> dict[str, str]:
+    """A claude stub that dispatches like the harness's own, then reports logged out."""
     stubs = paths["extra-stubs"]
     stubs.mkdir(exist_ok=True)
     stub = stubs / "claude"
-    stub.write_text(_LOGGED_OUT_CLAUDE, encoding="utf-8")
+    stub.write_text(_LOGIN_LAPSES_AFTER_DISPATCH_CLAUDE, encoding="utf-8")
     stub.chmod(0o755)
     return {"PGAI_SETUP_MATRIX_EXTRA_STUBS": str(stubs)}
 
@@ -584,7 +595,7 @@ def test_a_probe_with_an_unexpected_exit_code_fails_the_cell_naming_it(tmp_path:
     result = _run(
         paths,
         ["--cell", "plain", "--deep-verify"],
-        {"PGAI_DEEP_VERIFY_LOG_DIR": str(paths["dv-logs"]), **_seed_logged_out_claude(paths)},
+        {"PGAI_DEEP_VERIFY_LOG_DIR": str(paths["dv-logs"]), **_seed_claude_logged_out_after_its_dispatch(paths)},
     )
 
     assert result.returncode == 1, _diag(result)
@@ -737,7 +748,9 @@ def test_a_failing_run_exits_1_with_its_fail_line_when_the_cleanup_meets_an_exit
     paths = _paths(tmp_path)
     stubs, ps_env, ps_log = _seed_exited_pid_ps(tmp_path / "ps-stub", f"{paths['temp']}/harness/*/*/cells/*")
 
-    result = _run(paths, ["--cell", "plain"], {**ps_env, **_seed_logged_out_claude(paths)}, path_dirs=(stubs,))
+    claude_env = _seed_claude_logged_out_after_its_dispatch(paths)
+
+    result = _run(paths, ["--cell", "plain"], {**ps_env, **claude_env}, path_dirs=(stubs,))
 
     assert ps_log.is_file() and ps_log.read_text(encoding="utf-8").strip(), "the stub listed no exited pid"
     assert result.returncode == 1, _diag(result)
@@ -833,7 +846,7 @@ def test_two_installs_cell_keeps_two_roots_and_each_leaves_the_other_alone(tmp_p
             assert (home / root / "projects" / project / "tasks").is_dir(), f"{project} has no task folder"
             subtree = scratch / "tmp" / "projects" / project
             assert subtree.is_dir(), f"the project temp subtree {subtree} is gone"
-            owner = (subtree / ".kanban-root").read_text(encoding="utf-8").strip()
+            owner = (subtree / ".kanban-root").read_text(encoding="utf-8").splitlines()[0].strip()
             assert pathlib.Path(owner).resolve() == (home / root).resolve(), (project, owner)
     finally:
         reap_processes_carrying_env("SETUP_MATRIX_TMUX_DIR", str(scratch / "tmux"))
@@ -1130,8 +1143,9 @@ def test_a_provider_on_the_crontab_path_fails_cron_path_at_provider_status(tmp_p
 
 
 def test_a_verb_that_runs_nothing_fails_old_python_naming_it(tmp_path: pathlib.Path) -> None:
+    # Seed the manifest's first verb, so the cell's first failure is the seeded one whatever a later verb does.
     paths = _paths(tmp_path)
-    harness = copy_tree_with_unguarded_verb(tmp_path / "tree", "scripts/release-state.sh")
+    harness = copy_tree_with_unguarded_verb(tmp_path / "tree", "scripts/halt.sh")
 
     result = _run(
         paths,
@@ -1142,12 +1156,51 @@ def test_a_verb_that_runs_nothing_fails_old_python_naming_it(tmp_path: pathlib.P
 
     assert result.returncode == 1, _diag(result)
     log = paths["dv-logs"] / "setup-matrix-old-python.log"
-    assert f"FAIL old-python :: verb:release-state exit 0 :: {log}" in result.stdout.splitlines(), _diag(result)
+    assert f"FAIL old-python :: verb:halt exit 0 :: {log}" in result.stdout.splitlines(), _diag(result)
     dv = [line for line in result.stdout.splitlines() if line.startswith("DEEP-VERIFY-FAIL")]
-    assert dv == [f"DEEP-VERIFY-FAIL setup-matrix/old-python :: verb:release-state exit 0 :: {log}"], _diag(result)
+    assert dv == [f"DEEP-VERIFY-FAIL setup-matrix/old-python :: verb:halt exit 0 :: {log}"], _diag(result)
     refused = _old_python_results(log.read_text(encoding="utf-8"))
     assert list(refused) == [f"verb:{verb}" for verb in verb_names()] + _OLD_PYTHON_ENTRY_POINTS, list(refused)
-    assert refused["verb:release-state"] == (0, "no", "no", "FAIL (exit 0)"), refused["verb:release-state"]
+    assert refused["verb:halt"] == (0, "no", "no", "FAIL (exit 0)"), refused["verb:halt"]
+
+
+def test_a_second_error_contract_or_a_repeated_refusal_fails_old_python_naming_the_verb(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths = _paths(tmp_path)
+    too_old = "python_version_guard.too_old"
+    harness = copy_tree_with_printed_contracts(
+        tmp_path / "tree",
+        {
+            "scripts/halt-global.sh": (too_old, "halt_global.sentinel_create_failed"),
+            "scripts/show.sh": (too_old, too_old),
+        },
+    )
+
+    result = _run(
+        paths,
+        ["--cell", "old-python", "--deep-verify"],
+        {"PGAI_DEEP_VERIFY_LOG_DIR": str(paths["dv-logs"])},
+        harness=harness,
+    )
+
+    assert result.returncode == 1, _diag(result)
+    log = paths["dv-logs"] / "setup-matrix-old-python.log"
+    assert f"FAIL old-python :: verb:halt-global exit 1 :: {log}" in result.stdout.splitlines(), _diag(result)
+    dv = [line for line in result.stdout.splitlines() if line.startswith("DEEP-VERIFY-FAIL")]
+    assert dv == [f"DEEP-VERIFY-FAIL setup-matrix/old-python :: verb:halt-global exit 1 :: {log}"], _diag(result)
+    refused = _old_python_results(log.read_text(encoding="utf-8"))
+    assert list(refused) == [f"verb:{verb}" for verb in verb_names()] + _OLD_PYTHON_ENTRY_POINTS, list(refused)
+    assert refused["verb:halt-global"] == (
+        1,
+        "yes",
+        "no",
+        f"FAIL (another error contract besides {too_old}: halt_global.sentinel_create_failed)",
+    ), refused["verb:halt-global"]
+    assert refused["verb:show"] == (1, "yes", "no", f"FAIL ({too_old} printed 2 times, more than once)")
+    # One refusal and nothing else is still a refusal.
+    rc, *rest = refused["verb:halt"]
+    assert rc != 0 and rest == ["yes", "no", "ok"], refused["verb:halt"]
 
 
 def test_a_key_the_readers_read_apart_fails_commented_settings_naming_it(tmp_path: pathlib.Path) -> None:

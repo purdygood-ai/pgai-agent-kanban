@@ -10,7 +10,7 @@ configuration, so a sandbox root, a half-built config, or an inherited
 site asks this module whether the project resolves. The CM push watchdog and
 check-orphan-rc-branches act on the answer as given; check-push-lag is
 stricter and pushes only on an explicit ``push_to_remote = true``, treating
-an absent or any other value like ``false``.
+an absent value like ``false``.
 
 The rule
 --------
@@ -23,12 +23,17 @@ A project resolves only when all three hold:
 3. that file names a ``dev_tree_path`` under ``[project]``. The dev tree is
    that value and nothing else; ``PGAI_DEV_TREE_PATH`` is never consulted.
 
-A resolved project then reads ``[project] push_to_remote``: the exact value
-``false`` (one surrounding double quote stripped from each side) is
-``no-push``; absent, blank, ``true`` or any other value is ``push``. The
-resolver's answer for a missing key is therefore ``push``, which the CM push
-watchdog and check-orphan-rc-branches act on; check-push-lag does not (see
-above).
+A resolved project then reads ``[project] push_to_remote``, one surrounding
+double quote stripped from each side: absent, blank or ``true`` is ``push``,
+and ``false`` is ``no-push``. Any other value (``True``, ``on``, ``yes``, a
+typo) is refused: the answer is ``no-push`` with ``error``, ``message`` and
+``remedy`` set, and the three-line error contract
+(``push_decision.push_to_remote.not_a_boolean``, naming the key, the value
+and the file, with a remedy that sets the key to ``false`` -- the answer
+the refusal acted on -- and a message naming ``true`` as the value that
+pushes) is printed on stderr, so a mistyped value never pushes a project. The resolver's answer
+for a missing key is ``push``, which the CM push watchdog and
+check-orphan-rc-branches act on; check-push-lag does not (see above).
 
 The answer
 ----------
@@ -37,7 +42,8 @@ The answer
 
 ``push``        resolved; the site may push from ``dev_tree``.
 ``no-push``     resolved; ``push_to_remote = false`` — local-ahead state is
-                by design and the site pushes nothing.
+                by design and the site pushes nothing. Also the answer for a
+                refused ``push_to_remote`` value, with ``error`` set.
 ``unresolved``  a condition above failed. The site pushes nothing, contacts
                 no remote, and logs ``status_line`` — one line with the
                 status ``skipped-unresolved-project`` naming the missing
@@ -47,6 +53,14 @@ The answer
 The dev tree's existence on disk is not part of the decision; each site
 keeps its own handling of a configured path that is absent.
 
+:func:`push_to_remote_decision` applies the ``push_to_remote`` part of the
+rule alone to one config file, for readers that describe what a release
+will do rather than push (create-project's and import-project's next
+steps, the ``## Git Repo`` line of a task README): ``push`` or
+``no-push``, a refused value ``no-push`` with ``error`` set, and the
+refusal printed on stderr only when asked. :func:`resolve_push_decision`
+takes its answer from it, so the two never differ.
+
 CLI
 ---
 Bash callers use the wrapper ``team/scripts/lib/push_decision.sh``
@@ -55,8 +69,9 @@ Bash callers use the wrapper ``team/scripts/lib/push_decision.sh``
     python3 -m pgai_agent_kanban.lib.push_decision --kanban-root ROOT --project NAME
 
 The CLI prints one ``key=value`` line per field (``decision``, ``project``,
-``cfg_file``, ``dev_tree``, ``missing``, ``status_line``) and exits 0
-whenever it reached a decision, ``unresolved`` included; 2 on a usage error.
+``cfg_file``, ``dev_tree``, ``missing``, ``status_line``, ``error``,
+``message``, ``remedy``) and exits 0 whenever it reached a decision,
+``unresolved`` and a refused value included; 2 on a usage error.
 """
 
 from __future__ import annotations
@@ -80,14 +95,17 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.lib import ini, project_cfg  # noqa: E402
+from pgai_agent_kanban.lib.error_contract import emit_error_contract, shell_quote  # noqa: E402
 from pgai_agent_kanban.lib.text import breaks_to_spaces  # noqa: E402
 
 __all__ = [
     "PUSH",
     "NO_PUSH",
     "UNRESOLVED",
+    "NOT_A_BOOLEAN",
     "SKIP_STATUS",
     "PushDecision",
+    "push_to_remote_decision",
     "resolve_push_decision",
     "main",
 ]
@@ -103,6 +121,9 @@ UNRESOLVED = "unresolved"
 
 #: The status every site logs for an unresolved project.
 SKIP_STATUS = "skipped-unresolved-project"
+
+#: The error key of a push_to_remote value that is neither true nor false.
+NOT_A_BOOLEAN = "push_decision.push_to_remote.not_a_boolean"
 
 #: Missing-piece tokens carried in ``PushDecision.missing``.
 MISSING_REGISTRATION = "registration"
@@ -124,6 +145,14 @@ class PushDecision:
                      first failed condition.
         status_line: ``""`` when resolved, else the one log line a site
                      prints: ``skipped-unresolved-project: ...``.
+        error:       ``""`` unless ``push_to_remote`` was refused, then
+                     :data:`NOT_A_BOOLEAN` (the decision is ``no-push``).
+        message:     The refusal's plain-language message, else ``""``.
+        remedy:      The refusal's runnable remedy, else ``""``.
+        value:       The ``push_to_remote`` value read, one surrounding
+                     double quote stripped; ``""`` when absent or blank,
+                     or when resolution stopped before reading it. Not
+                     one of the CLI's lines.
     """
 
     decision: str
@@ -132,6 +161,10 @@ class PushDecision:
     dev_tree: str = ""
     missing: str = ""
     status_line: str = ""
+    error: str = ""
+    message: str = ""
+    remedy: str = ""
+    value: str = ""
 
     @property
     def may_push(self) -> bool:
@@ -147,6 +180,9 @@ class PushDecision:
             ("dev_tree", self.dev_tree),
             ("missing", self.missing),
             ("status_line", self.status_line),
+            ("error", self.error),
+            ("message", self.message),
+            ("remedy", self.remedy),
         )
         return [f"{key}={breaks_to_spaces(value)}" for key, value in fields]
 
@@ -188,6 +224,9 @@ def resolve_push_decision(kanban_root: PathLike, project: str) -> PushDecision:
     Returns:
         A :class:`PushDecision`. Never raises for a missing or unreadable
         project file: every such case is an ``unresolved`` decision naming it.
+        A ``push_to_remote`` other than ``true`` or ``false`` is ``no-push``
+        with the refusal in ``error``, ``message`` and ``remedy``, which is
+        also printed on stderr.
 
     Raises:
         ini.ProjectNameRuleError: This tree's own project-name rule cannot be
@@ -227,12 +266,61 @@ def resolve_push_decision(kanban_root: PathLike, project: str) -> PushDecision:
             cfg_file=str(cfg_path),
         )
 
+    return dataclasses.replace(push_to_remote_decision(cfg_path, name), dev_tree=dev_tree)
+
+
+def push_to_remote_decision(cfg_file: PathLike, project: str = "", *, report: bool = True) -> PushDecision:
+    """The push decision's answer for the ``push_to_remote`` in *cfg_file* alone.
+
+    Applies only the value part of the rule (the module docstring): one
+    surrounding double quote stripped, absent, blank or ``true`` is ``push``
+    and ``false`` is ``no-push``; any other value is ``no-push`` with
+    ``error``, ``message`` and ``remedy`` set. Registration and
+    ``dev_tree_path`` are not checked, so ``dev_tree`` is ``""``; a reader
+    that only describes what a release will do can ask about a project that
+    is not registered or has no dev tree yet.
+
+    Args:
+        cfg_file: The project's config file; an absent file reads as an
+                  absent key.
+        project:  The project name the answer carries; may be blank.
+        report:   Print a refusal's three-line error contract on stderr.
+
+    Returns:
+        A :class:`PushDecision` whose ``decision`` is ``push`` or
+        ``no-push`` and whose ``value`` is the value read.
+    """
+    cfg_path = pathlib.Path(cfg_file)
     raw = project_cfg.strip_one_quote_each_side(project_cfg.read_cfg_key(cfg_path, "project", "push_to_remote"), '"')
+    if raw in ("", "true", "false"):
+        return PushDecision(
+            decision=NO_PUSH if raw == "false" else PUSH,
+            project=project,
+            cfg_file=str(cfg_path),
+            value=raw,
+        )
+    # CONVERT (docs/blocking-site-census.md): a value that is neither true
+    # nor false is not read as consent to publish. The site pushes nothing
+    # and goes on with its local work; the refusal names the value so the
+    # operator can set the key to the spelling it means.
+    message = (
+        f"push_decision: [project] push_to_remote in {cfg_path} is '{raw}', which is not an accepted value; "
+        "it must be true or false ('True', 'on' and 'yes' are not accepted spellings), so nothing is pushed "
+        "for this project. To push, write push_to_remote = true instead."
+    )
+    # The remedy writes the answer the refusal acted on, so running it changes nothing but the spelling.
+    remedy = f"sed -i 's/^[[:space:]]*push_to_remote[[:space:]]*=.*/push_to_remote = false/' {shell_quote(cfg_path)}"
+    if report:
+        # CENSUS-ANCHOR: push-decision-not-a-boolean-01
+        emit_error_contract(NOT_A_BOOLEAN, message, remedy)
     return PushDecision(
-        decision=NO_PUSH if raw == "false" else PUSH,
-        project=name,
+        decision=NO_PUSH,
+        project=project,
         cfg_file=str(cfg_path),
-        dev_tree=dev_tree,
+        error=NOT_A_BOOLEAN,
+        message=message,
+        remedy=remedy,
+        value=raw,
     )
 
 
@@ -245,7 +333,8 @@ def _parser() -> argparse.ArgumentParser:
             "one key=value line each. A project resolves only when it is "
             "registered in projects.cfg, its own project.cfg exists, and that "
             "file names a dev_tree_path; push_to_remote = false then gives "
-            "no-push, anything else push. Exits 0 whenever a decision was "
+            "no-push, true or no value push, and any other value is refused "
+            "on stderr and gives no-push. Exits 0 whenever a decision was "
             "reached, unresolved included."
         ),
     )

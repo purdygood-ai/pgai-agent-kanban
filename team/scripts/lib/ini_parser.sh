@@ -11,8 +11,10 @@
 #     Read a value from an INI file.
 #     Returns the value (with leading/trailing whitespace stripped).
 #     Returns default (or empty string) with exit 0 if section/key is absent.
-#     Returns exit 1 and writes to stderr only on file I/O errors (unreadable).
+#     Returns exit 1, with a message on stderr, only on file I/O errors
+#     (unreadable).
 #     Comments (#, ;) and blank lines are ignored.
+#     A duplicate section or key is named on stderr ("Duplicates" below).
 #     An inline comment -- whitespace, then # or ;, to the end of the line --
 #     is stripped from a value, and what is left, when it is # or ; then
 #     whitespace then text ("pm = # note"), is a comment too and reads as
@@ -23,6 +25,9 @@
 #     value reads the same as it would from an LF file.
 #     Section names may contain dots (e.g., [project.foo]).
 #     Values may contain '=' characters.
+#     awk reads the file under LC_ALL=C, byte by byte, so a byte that is
+#     not UTF-8 in a comment is cut with the comment whatever the caller's
+#     locale, and a value of UTF-8 letters comes back byte for byte.
 #
 #   read_ini_quoted <file> <section> <key> [default]
 #     read_ini, for a value that may hold '#' or ';': a value opening with a
@@ -62,10 +67,26 @@
 #     substitution, reading the file as read_ini does. <var> must not be one
 #     of its own locals (a name starting with _ini_into_).
 #
+# Duplicates
+# ----------
+#   A file holding a duplicate section or key reads by one rule, shared with
+#   the Python reader (pgai_agent_kanban.lib.ini, get_value and
+#   read_line_value): the first occurrence of a key wins, and a repeated
+#   section is searched again. The first duplicate in the file -- a header
+#   naming a section already seen, or a key already seen in the section it
+#   sits in -- is named in one line on stderr:
+#     ini: duplicate section [S] in FILE at line N (first at line M); the first value of each key is used
+#     ini: duplicate key K in [S] of FILE at line N (first at line M); the first value is used
+#   read_ini and read_ini_quoted print it on every read of the file (they
+#   read to the end of it to find one), ini_scope_open once per copy; a read
+#   answered from a scope's copy prints nothing. A command substitution is
+#   its own process, so a script may print it more than once.
+#
 # Load scope
 # ----------
 #   ini_scope_open <file>
-#     Read <file> once, with one awk program, into this shell's memory.
+#     Read <file> once, with one awk program, into this shell's memory,
+#     naming a duplicate in it on stderr ("Duplicates" above).
 #     Until the matching ini_scope_close, read_ini, read_ini_into,
 #     list_ini_sections and list_ini_keys answer for <file> from that copy,
 #     with the output, messages and status they give reading the file under
@@ -75,7 +96,7 @@
 #     unreadable (status 1 and the function's own message). An edit to the
 #     file after the open is not seen until the copy is dropped or closed.
 #     Opens nest: opening a file that already has a copy only counts the
-#     open. Prints nothing; status 0.
+#     open. Prints nothing on stdout; status 0.
 #
 #   ini_scope_close <file>
 #     Count one close; the close matching the first open forgets the copy,
@@ -107,7 +128,8 @@
 #     them, so sourcing again (from any depth) keeps every open scope.
 #   - Functions change no caller variable but those globals and the <var>
 #     given to read_ini_into; everything else is local.
-#   - Failure writes go to stderr; stdout carries only the result value.
+#   - Failure messages and the duplicate line go to stderr; stdout carries
+#     only the result value.
 
 # Load-scope state. Declared, never assigned here: re-sourcing keeps it.
 #   _INI_SCOPE_DEPTH[file]    open count
@@ -149,6 +171,45 @@ read_ini_quoted() {
 }
 
 # ---------------------------------------------------------------------------
+# _ini_dup_awk <var>
+# Sets <var> to the awk functions that find the first duplicate in a file:
+#   ini_dup_header(name)  call on every section header
+#   ini_dup_key(sec, key) call on every key=value line below a header
+# A header naming a section already seen, or a key already seen in the
+# section it sits in, is the duplicate; the first one in the file is
+# reported, once, as the shared line (see "Duplicates" in the header).
+# ini_dup_report is "stderr" (print the line there) or "record" (print it on
+# stdout as a "D" record, then the line, for _ini_scope_load).
+# ---------------------------------------------------------------------------
+_ini_dup_awk() {
+    printf -v "$1" '%s' '
+        function ini_dup_say(line) {
+            dup_done = 1
+            if (ini_dup_report == "record") { print "D"; print line }
+            else { print line > "/dev/stderr" }
+        }
+        function ini_dup_header(name) {
+            if (dup_done) return
+            if (name in dup_sec_first) {
+                ini_dup_say("ini: duplicate section [" name "] in " FILENAME " at line " FNR \
+                    " (first at line " dup_sec_first[name] "); the first value of each key is used")
+                return
+            }
+            dup_sec_first[name] = FNR
+        }
+        function ini_dup_key(sec, key) {
+            if (dup_done || key == "") return
+            if ((sec SUBSEP key) in dup_key_first) {
+                ini_dup_say("ini: duplicate key " key " in [" sec "] of " FILENAME " at line " FNR \
+                    " (first at line " dup_key_first[sec SUBSEP key] "); the first value is used")
+                return
+            }
+            dup_key_first[sec SUBSEP key] = FNR
+        }
+'
+}
+
+# ---------------------------------------------------------------------------
 # _ini_read_file <caller> <keep_quoted> <file> <section> <key> <default>
 # The file read behind read_ini (keep_quoted 0) and read_ini_quoted
 # (keep_quoted 1). <caller> names the function in the unreadable-file
@@ -177,12 +238,15 @@ _ini_read_file() {
     #   - key found with blank value  -> awk prints "FOUND:"
     #   - key found with value "x"   -> awk prints "FOUND:x"
     #   - key not found              -> awk prints nothing (empty string)
-    local raw_output
-    raw_output=$(awk \
+    # The whole file is read, past the match, so a duplicate section or key
+    # anywhere in it is reported (_ini_dup_awk); the first match is printed.
+    local raw_output dup_awk
+    _ini_dup_awk dup_awk
+    raw_output=$(LC_ALL=C awk \
         -v target_section="$section" \
         -v target_key="$key" \
         -v keep_quoted="$keep_quoted" \
-        '
+        "$dup_awk"'
         # A CRLF-saved file ends every line in \r; drop it before any other
         # rule looks at the line so keys, sections, and values match an LF
         # file byte-for-byte.
@@ -196,6 +260,8 @@ _ini_read_file() {
             sub(/^\[[ \t]*/, "", secname)
             sub(/[ \t]*\].*$/, "", secname)
             in_section = (secname == target_section)
+            in_any = 1
+            ini_dup_header(secname)
             next
         }
 
@@ -203,8 +269,15 @@ _ini_read_file() {
         /^[ \t]*$/ { next }
         /^[ \t]*[#;]/ { next }
 
-        # Inside the target section, look for the target key.
-        in_section {
+        # Every key=value line inside a section counts for duplicates.
+        in_any && index($0, "=") > 0 {
+            dup_key = substr($0, 1, index($0, "=") - 1)
+            gsub(/^[ \t]+|[ \t]+$/, "", dup_key)
+            ini_dup_key(secname, dup_key)
+        }
+
+        # Inside the target section, look for the target key until found.
+        in_section && !found {
             # Split on the first = only (value may contain = characters).
             eq_pos = index($0, "=")
             if (eq_pos == 0) { next }
@@ -228,8 +301,9 @@ _ini_read_file() {
                 if (quote == "\"" || quote == "\047") {
                     close_at = index(substr(raw_val, 2), quote)
                     if (close_at > 0) {
-                        printf "FOUND:%s", substr(raw_val, 2, close_at - 1)
-                        exit 0
+                        found = 1
+                        found_val = substr(raw_val, 2, close_at - 1)
+                        next
                     }
                 }
             }
@@ -238,13 +312,15 @@ _ini_read_file() {
             if (raw_val ~ /^[#;][ \t]+[^ \t]/) { raw_val = "" }
 
             if (raw_key == target_key) {
-                # Print sentinel + value so blank values are distinguishable
-                # from "not found" (bash command substitution strips trailing
-                # newlines, making empty output ambiguous without a sentinel).
-                printf "FOUND:%s", raw_val
-                exit 0
+                found = 1
+                found_val = raw_val
             }
         }
+
+        # Print sentinel + value so blank values are distinguishable from
+        # "not found" (bash command substitution strips trailing newlines,
+        # making empty output ambiguous without a sentinel).
+        END { if (found) printf "FOUND:%s", found_val }
         ' "$file")
 
     if [[ "$raw_output" == FOUND:* ]]; then
@@ -284,7 +360,7 @@ list_ini_sections() {
         return 1
     fi
 
-    awk '
+    LC_ALL=C awk '
         { sub(/\r$/, "") }
         /^\[/ {
             secname = $0
@@ -323,7 +399,7 @@ list_ini_keys() {
         return 1
     fi
 
-    awk '
+    LC_ALL=C awk '
         BEGIN { secname = "" }
         { sub(/\r$/, "") }
         /^\[/ {
@@ -382,7 +458,7 @@ write_ini() {
         return 1
     }
 
-    awk \
+    LC_ALL=C awk \
         -v target_section="$section" \
         -v target_key="$key" \
         -v new_value="$value" \
@@ -574,8 +650,9 @@ _ini_scope_load() {
     # value), one field per line, then "E". The line rules are read_ini's,
     # list_ini_sections' and list_ini_keys', in the same order. The exec keeps
     # the command substitution to one process: its own fork becomes awk.
-    local records
-    records=$(exec awk '
+    local records dup_awk
+    _ini_dup_awk dup_awk
+    records=$(LC_ALL=C exec awk -v ini_dup_report=record "$dup_awk"'
         BEGIN { secname = ""; in_any = 0 }
         { sub(/\r$/, "") }
         /^\[/ {
@@ -583,6 +660,7 @@ _ini_scope_load() {
             sub(/^\[[ \t]*/, "", secname)
             sub(/[ \t]*\].*$/, "", secname)
             in_any = 1
+            ini_dup_header(secname)
             print "S"
             print secname
             next
@@ -595,6 +673,7 @@ _ini_scope_load() {
             raw_key = substr($0, 1, eq_pos - 1)
             raw_val = substr($0, eq_pos + 1)
             gsub(/^[ \t]+|[ \t]+$/, "", raw_key)
+            if (in_any) ini_dup_key(secname, raw_key)
             sub(/^[ \t]+/, "", raw_val)
             sub(/[ \t]+[#;].*$/, "", raw_val)
             sub(/[ \t]+$/, "", raw_val)
@@ -612,10 +691,14 @@ _ini_scope_load() {
 
     local serial=$((${_INI_SCOPE_SERIAL:-0} + 1))
     _INI_SCOPE_SERIAL="$serial"
-    local sections="" keys="" slot sec key
+    local sections="" keys="" slot sec key duplicate=""
     local -i i=0 n="${#lines[@]}" ended=0
     while ((i < n)); do
         case "${lines[i]}" in
+            D)
+                duplicate="${lines[i + 1]-}"
+                i+=2
+                ;;
             S)
                 sections+="${lines[i + 1]-}"$'\n'
                 i+=2
@@ -650,6 +733,7 @@ _ini_scope_load() {
         return 0
     fi
 
+    [[ -z "$duplicate" ]] || printf '%s\n' "$duplicate" >&2
     _INI_SCOPE_ID[$file]="$serial"
     _INI_SCOPE_SECTIONS[$file]="$sections"
     _INI_SCOPE_KEYS[$file]="$keys"

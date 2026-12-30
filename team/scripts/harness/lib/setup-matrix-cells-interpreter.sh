@@ -20,12 +20,16 @@
 #                       manifest's reader (team/scripts/lib/operator_verb_manifest.sh)
 #                       returns, the wake, the OVERWATCH sweep,
 #                       cleanup/cleanup.sh and cleanup/cleanup_logs.sh each
-#                       run once: each must exit non-zero with
-#                       python_version_guard.too_old in its output and no
-#                       Traceback. Every command runs, and the cell log lists
-#                       each one ("old-python <command> exit <N> too_old
-#                       <yes|no> traceback <yes|no> <ok|FAIL>"); the cell fails
-#                       naming the first command that did not refuse.
+#                       run once: each must exit non-zero, print the
+#                       python_version_guard.too_old error contract exactly
+#                       once, print no other error contract (no other
+#                       "error:   <key>" line) and no Traceback. Every command
+#                       runs, and the cell log lists each one ("old-python
+#                       <command> exit <N> too_old <yes|no> traceback <yes|no>
+#                       <ok|FAIL (<reason>)>", the reason naming any other
+#                       error key, or how many times the refusal was printed);
+#                       the cell fails naming the first command that did not
+#                       refuse.
 #   commented-settings  After install.sh, every key line of the install's
 #                       kanban.cfg and of its project.cfg template
 #                       (config/project.cfg_example, which create-project.sh
@@ -279,16 +283,25 @@ _setup_matrix_interpreter_second_requirements() {
     printf '%s\n' "$file"
 }
 
+# _setup_matrix_interpreter_error_keys <file>
+# Prints the key of every error contract in <file>, one per line, in order:
+# the value of each line that starts (after any indent) with "error:".
+_setup_matrix_interpreter_error_keys() {
+    sed -n -E 's/^[[:space:]]*error:[[:space:]]+([^[:space:]]+).*$/\1/p' "$1"
+}
+
 # _setup_matrix_interpreter_refusal <name> <command> [args...]
 # Runs one command in the cell (stdin from /dev/null); it refuses when it
-# exits non-zero, prints python_version_guard.too_old and no Traceback.
+# exits non-zero, prints the python_version_guard.too_old error contract
+# exactly once, prints no other error contract and no Traceback.
 # Logs the command, its output and one "old-python ..." result line; records
 # the first command that did not refuse in _SETUP_MATRIX_OLD_PYTHON_FIRST_FAIL.
 _setup_matrix_interpreter_refusal() {
     local name="$1"
     shift
     _SETUP_MATRIX_PROBE_SEQ=$((_SETUP_MATRIX_PROBE_SEQ + 1))
-    local out rc=0 too_old=no traceback=no verdict=ok reason=""
+    local out rc=0 too_old=no traceback=no verdict=ok reason="" key too_old_count=0
+    local -a keys=() others=()
     out="${SETUP_MATRIX_CELL_PROBES}/$(printf '%02d' "$_SETUP_MATRIX_PROBE_SEQ")-${name//[^A-Za-z0-9_.-]/_}.out"
     {
         printf '\n=== refusal %s (expects a non-zero exit with %s)\n' "$name" "$SETUP_MATRIX_TOO_OLD_KEY"
@@ -298,12 +311,24 @@ _setup_matrix_interpreter_refusal() {
     cat "$out" >>"$SETUP_MATRIX_CELL_LOG"
     grep -q -F "$SETUP_MATRIX_TOO_OLD_KEY" "$out" && too_old=yes
     grep -q -F 'Traceback' "$out" && traceback=yes
+    mapfile -t keys < <(_setup_matrix_interpreter_error_keys "$out")
+    for key in ${keys[@]+"${keys[@]}"}; do
+        if [[ "$key" == "$SETUP_MATRIX_TOO_OLD_KEY" ]]; then
+            too_old_count=$((too_old_count + 1))
+        elif [[ " ${others[*]-} " != *" ${key} "* ]]; then
+            others+=("$key")
+        fi
+    done
     if [[ "$rc" == 0 ]]; then
         reason="exit 0"
     elif [[ "$traceback" == yes ]]; then
         reason="a Traceback in its output"
     elif [[ "$too_old" == no ]]; then
         reason="no ${SETUP_MATRIX_TOO_OLD_KEY} in its output"
+    elif [[ "${#others[@]}" -gt 0 ]]; then
+        reason="another error contract besides ${SETUP_MATRIX_TOO_OLD_KEY}: ${others[*]}"
+    elif [[ "$too_old_count" -gt 1 ]]; then
+        reason="${SETUP_MATRIX_TOO_OLD_KEY} printed ${too_old_count} times, more than once"
     fi
     [[ -n "$reason" ]] && verdict="FAIL (${reason})"
     printf -- '--- exit %s\n' "$rc" >>"$SETUP_MATRIX_CELL_LOG"

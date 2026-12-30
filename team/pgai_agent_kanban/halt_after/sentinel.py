@@ -18,8 +18,13 @@ Provenance records and rc-gate latch handling stay with the callers: each
 knows its own ``op`` and kanban root, and only the operator verb clears a
 latch.
 
+HALT-AFTER is for one project. A file of that name at the kanban root is
+ignored by every reader; :func:`root_sentinel_warning` words the one warning
+they print about it.
+
 Public API:
     write_halt_after(project_root, token) -> bool
+    root_sentinel_warning(kanban_root) -> str
 """
 
 from __future__ import annotations
@@ -29,9 +34,9 @@ import pathlib
 
 from pgai_agent_kanban.lib.atomic_write import atomic_write
 
-__all__ = ["HALT_AFTER_FILENAME", "write_halt_after"]
+__all__ = ["HALT_AFTER_FILENAME", "root_sentinel_warning", "write_halt_after"]
 
-#: The sentinel's file name inside a project root (or the kanban root).
+#: The sentinel's file name inside a project root.
 HALT_AFTER_FILENAME = "HALT-AFTER"
 
 #: Scratch-file prefix inside the sentinel's directory; the leading dot keeps
@@ -64,3 +69,18 @@ def write_halt_after(project_root: str | os.PathLike[str], token: str) -> bool:
         previous = None
     atomic_write(path, content, prefix=_TMP_PREFIX, encoding="utf-8", preserve_mode=True)
     return previous != content.encode("utf-8")
+
+
+def root_sentinel_warning(kanban_root: str | os.PathLike[str]) -> str:
+    """The warning that ``<kanban_root>/HALT-AFTER`` is ignored, with what to use instead.
+
+    The one wording the wake log, the attention pane and ``python3 -m
+    halt_after`` print; the commands it names are the installed scripts
+    under *kanban_root*, so they run as printed.
+    """
+    root = os.fspath(kanban_root).rstrip("/") or "/"
+    return (
+        f"WARNING: {root}/{HALT_AFTER_FILENAME} is ignored: HALT-AFTER is for one project. "
+        f"Remove the file and use {root}/scripts/halt-after.sh --project NAME, "
+        f"or {root}/scripts/halt-global.sh to stop every project."
+    )

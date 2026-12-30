@@ -12,7 +12,7 @@ Commands (absolute paths, the same from any working directory)
     release  ``<kanban root>/scripts/cm/release.sh --project <p> --detailed-exit``, preceded, when the
              project pushes (:func:`pushes_to_remote`, the shared push-decision resolver
              ``pp_push_policy`` asks: a registered project whose ``project.cfg [project]
-             push_to_remote`` is absent, blank or anything but ``false``), by
+             push_to_remote`` is absent, blank or ``true``), by
              ``<kanban root>/scripts/deep-verify-freshness-check.sh --project <p> --version <v>``. The
              freshness check's result is named in the Summary and never changes the outcome.
              release.sh runs with ``PGAI_CM_SCRIPTED_RELEASE_TASK`` set to the task id, so an
@@ -28,9 +28,13 @@ Log
 Outcome table (the operation script's exit code)
     0    DONE.
     6    DONE; the Summary names the operator inbox entry (release: the tag is already on the
-         remote).
+         remote), or, when the task is for a version other than the open release and that
+         version is already released, the log's ``[cm-release] Leftover release task:``
+         sentence.
     4    WAITING, which the script set (release: verification requeued) -- confirmed, not set.
-    5    WONT-DO, which the script set (release: RC cancelled and rebundled) -- confirmed, not set.
+    5    WONT-DO, which the script set (release: RC cancelled and rebundled, or a task for a
+         version that is neither released nor the open release, named by the log's
+         ``[cm-release] Leftover release task:`` sentence) -- confirmed, not set.
     7    BLOCKED, Needs Human yes, Blocked By Agent HUMAN, Blockers carrying the error key,
          message and remedy of the project HALT file the script wrote, and a Block Record
          ``agent_unclassified`` owner CM. No inbox entry is written here: the one the HALT wrote
@@ -280,12 +284,29 @@ def _self_command(*args: str) -> str:
     return module_file_command(pathlib.Path(__file__).resolve(), *args)
 
 
-def load_task(kanban_root: os.PathLike[str] | str, project: str, task_id: str, operation: str) -> ScriptedTask:
+def _started_version(task_dir: pathlib.Path, task_id: str, operation: str) -> str:
+    """The version the last ``scripted run started`` line of the task's logs/progress.log names, else ``""``."""
+    try:
+        text = (task_dir / "logs" / "progress.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    pattern = rf"scripted run started:\s+{re.escape(operation)}\s+(\S+)\s+for task\s+{re.escape(task_id)}(?!\S)"
+    found = re.findall(pattern, text)
+    return found[-1] if found else ""
+
+
+def load_task(
+    kanban_root: os.PathLike[str] | str, project: str, task_id: str, operation: str, *, after_run: bool = False
+) -> ScriptedTask:
     """Resolve and check the task a scripted run is for.
 
     The version is the task README's ``## Release Version``; a release task
     without one falls back to release-state.md's ``## Active RC`` (the
-    version release.sh itself ships).
+    version release.sh itself ships). With *after_run* (the steps that
+    follow a run, ``tokens`` and ``record``) such a task first takes the
+    version of the run's own start line in logs/progress.log, the last one
+    when there are several: a release that shipped has set Active RC to
+    ``none``.
 
     Raises:
         ScriptedRunError: an operation other than open-rc or release, no
@@ -322,6 +343,8 @@ def load_task(kanban_root: os.PathLike[str] | str, project: str, task_id: str, o
     except (OSError, UnicodeDecodeError):
         readme_text = ""
     version = ts.section_value(readme_text, "Release Version").strip()
+    if not is_release_version(version) and operation == "release" and after_run:
+        version = _started_version(task_dir, task_id, operation)
     if not is_release_version(version) and operation == "release":
         try:
             state_text = (root / "projects" / project / "release-state.md").read_text(encoding="utf-8")
@@ -342,9 +365,9 @@ def pushes_to_remote(kanban_root: os.PathLike[str] | str, project: str) -> bool:
     """True when *project*'s release pushes: the shared push-decision resolver answers ``push``.
 
     This is the answer ``pp_push_policy`` (team/scripts/lib/project_paths.sh) gives release.sh: a
-    registered project with a ``dev_tree_path`` pushes unless ``[project] push_to_remote`` is
-    ``false``; an absent, blank, ``true`` or unrecognised value pushes, and an unresolved project
-    does not.
+    registered project with a ``dev_tree_path`` pushes when ``[project] push_to_remote`` is absent,
+    blank or ``true``; ``false`` does not push, any other value is refused on stderr and does not
+    push, and an unresolved project does not.
     """
     return resolve_push_decision(kanban_root, project).may_push
 
@@ -587,6 +610,8 @@ _HALT_BANNER_RE = re.compile(r"^[ \t]*\[cm-release\][ \t]+HALT[ \t]*$", re.MULTI
 _GATE_ERROR_RE = re.compile(r"^[ \t]*error[ \t]*:[ \t]*cm-release\.approval-gate", re.MULTILINE | re.IGNORECASE)
 #: The exit release.sh --detailed-exit gives its approval-gate refusal.
 EXIT_APPROVAL_GATE = 9
+#: The line release.sh prints when its task is not for the open release (lib/cm/release_leftover_task.sh).
+_LEFTOVER_RE = re.compile(r"^[ \t]*\[cm-release\][ \t]+Leftover release task:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
 
 
 def _log_halt_contract(log_text: str) -> dict[str, str] | None:
@@ -614,6 +639,12 @@ def _halt_contract(task: ScriptedTask, log_text: str) -> tuple[dict[str, str] | 
     if contract is not None:
         return contract, f"{task.log_rel} (the HALT file {task.halt_file} carries none)"
     return None, ""
+
+
+def _leftover_sentence(exit_code: int, log_text: str) -> str | None:
+    """The last ``Leftover release task:`` sentence of an exit 5 or 6 log, or None."""
+    found = _LEFTOVER_RE.findall(log_text) if exit_code in (5, 6) else []
+    return found[-1] if found else None
 
 
 def _inbox_entry(log_text: str) -> str | None:
@@ -733,7 +764,7 @@ def _summary(task: ScriptedTask, exit_code: int, log_text: str, inbox: str | Non
     parts = [
         f"{AGENT_LINE}.",
         f"Ran `{command.line}`: exit {exit_code}.",
-        _outcome_sentence(task, exit_code, inbox),
+        _leftover_sentence(exit_code, log_text) or _outcome_sentence(task, exit_code, inbox),
         f"Log: {task.log_rel}.",
     ]
     if task.operation == "release":
@@ -760,7 +791,11 @@ def _artifacts(task: ScriptedTask, exit_code: int) -> str:
     return "\n".join(lines)
 
 
-def _next_step(task: ScriptedTask, exit_code: int, inbox: str | None, contract: dict[str, str] | None) -> str:
+def _next_step(
+    task: ScriptedTask, exit_code: int, inbox: str | None, contract: dict[str, str] | None, leftover: str | None = None
+) -> str:
+    if leftover:
+        return f"Nothing is left to do for this task: {leftover} The open release ships from its own release task."
     if exit_code == 0 and task.operation == "open-rc":
         return f"{_target(task)} is open for {task.version}; the release's tasks may proceed."
     if exit_code == 0:
@@ -916,7 +951,8 @@ def record_outcome(task: ScriptedTask, exit_code: int) -> RecordResult:
         ]
     elif state == "DONE":
         fields = {"needs_human": "no", "blockers": "none"}
-    direct.append(("Next Recommended Step", _next_step(task, exit_code, inbox, contract), "Needs Human"))
+    leftover = _leftover_sentence(exit_code, log_text)
+    direct.append(("Next Recommended Step", _next_step(task, exit_code, inbox, contract, leftover), "Needs Human"))
     try:
         ts.write_task_status(
             task.status_file, state=state, summary=summary, project=task.project, key=task.task_id, **fields
@@ -1012,7 +1048,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         root = args.kanban_root or _env_kanban_root(args)
-        task = load_task(root, args.project, args.task_id, args.operation)
+        after_run = args.command in ("tokens", "record")
+        task = load_task(root, args.project, args.task_id, args.operation, after_run=after_run)
         if args.command == "commands":
             for command in build_commands(task):
                 print(command.line)

@@ -286,6 +286,6 @@ echo ""
 echo "Repository is ready for the chain's first release."
 echo "  Project:    $PROJECT_NAME"
 echo "  Dev tree:   $DEV_TREE"
-echo "  Next step:  cm/open-rc.sh --project $PROJECT_NAME <version>"
+echo "  Next step:  scripts/intake.sh --project $PROJECT_NAME vX.Y.Z-<name>.md   (discovery queues PM; the chain opens the RC)"
 echo ""
 exit 0

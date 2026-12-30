@@ -10,8 +10,9 @@
 #   1. Reads the flag with pp_verify_project (project_paths.sh), which reads
 #      projects/<name>/project.cfg [project] verify_project (or the bare key
 #      in a legacy PROJECT.cfg when that is the only config file): false
-#      reads false; absent, blank or any other value reads true, an
-#      unrecognized value with one warning clause.
+#      reads false; true, absent or blank reads true. Any other value reads
+#      true, and pp_verify_project's dual-channel refusal of it passes
+#      through to the sweep's stderr, never read as the flag.
 #   2. false: prints
 #        check-project-readme: [<name>] verified (verify_project = false)
 #      and returns. No Python is started and the README is not opened.
@@ -30,7 +31,6 @@
 #      logs no row for it. Setting the flag back to true by hand re-arms
 #      the check. The sweep line is
 #        check-project-readme: [<name>] <module line>[; inbox: <change>][; verify_project <set false|not written: ...>]
-#      with pp_verify_project's warning clause appended when it gave one.
 #      A README that fails (anything but "ok") appends one
 #      project-readme-unverified action-log row, the row's reason being the
 #      same line.
@@ -139,15 +139,14 @@ overwatch_check_project_readme() {
         return 0
     fi
 
-    # Line 1 is the flag; a line 2 is the warning clause for a value that
-    # is neither true nor false.
-    local flag_out="" flag="" warning=""
-    if ! flag_out="$(pp_verify_project "${OVERWATCH_PROJECT}" 2>&1)"; then
-        _cpr_fail "pp_verify_project could not read the flag${flag_out:+: $(tail -n 1 <<< "${flag_out}")}"
+    # Stdout alone is the flag; a refusal of the value, or the reason no
+    # flag could be read, goes to the sweep's stderr as pp_verify_project
+    # prints it.
+    local flag=""
+    if ! flag="$(pp_verify_project "${OVERWATCH_PROJECT}")"; then
+        _cpr_fail "pp_verify_project could not read the flag (its reason is on the line above)"
         return 0
     fi
-    flag="$(head -n 1 <<< "${flag_out}")"
-    warning="$(sed -n '2p' <<< "${flag_out}")"
     if [[ "${flag}" == "false" ]]; then
         echo "${_CPR_NAME}: [${OVERWATCH_PROJECT}] verified (verify_project = false)" >&2
         return 0
@@ -193,7 +192,6 @@ overwatch_check_project_readme() {
         [[ "${halt}" == "overwatch" ]] || held="HALT present at ${halt#halt }"
         line+="; ${held}: checked read-only, no inbox entry or flag written"
     fi
-    [[ -z "${warning}" ]] || line+="; ${warning}"
     echo "${_CPR_NAME}: ${line}" >&2
 
     if [[ "${summary}" != ok && "${summary}" != "ok;"* ]]; then

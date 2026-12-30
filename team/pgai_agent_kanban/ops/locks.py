@@ -1,7 +1,8 @@
 """
 locks.py — the advisory-lock operator verb: list every lock under the kanban
 root's ``locks/`` directory and each project's own ``projects/<name>/locks/``
-folder with its provenance, and release one named lock.
+folder, plus the scheduler's ``locks/scheduler/pseudocron.lock``
+(:func:`scheduler_lock_path`), with its provenance, and release one named lock.
 
 One implementation behind ``team/scripts/release-locks.sh`` (which reaches
 :func:`list_locks` and :func:`release_lock` through ``pp_run_ops``),
@@ -98,8 +99,8 @@ inode beside it -- two chains each believing they hold "the" lock.
   one, the pid has a descriptor open on the lock file. An unverified pid is
   refused (``release_locks.holder_unverified``, exit 5) and nobody is
   signalled. Then the record is re-read through a
-  descriptor opened on the lock file; if the file's inode or recorded pid
-  changed since the listing read it, the holder it named has already let go
+  descriptor opened on the lock file; if the file is gone, or its inode or
+  recorded pid changed since the listing read it, the holder it named has already let go
   (the next chain may hold the lock now) and nobody is signalled. Otherwise
   the holder pid is sent SIGTERM, whose own exit path releases the lock, and
   the call waits up to twice ``kill_grace_seconds`` plus
@@ -175,6 +176,7 @@ __all__ = [
     "LockListing",
     "LockProvenanceIncomplete",
     "LockRefusal",
+    "LIFETIME_HELD_WORDING",
     "LockRelease",
     "acquire_lock",
     "acquired_epoch",
@@ -206,6 +208,7 @@ __all__ = [
     "render_lock_listing",
     "repo_lock_path",
     "resolve_lock_name",
+    "scheduler_lock_path",
     "stale_age_threshold_seconds",
     "stale_lock_reap_periods",
     "wake_cfg_seconds",
@@ -222,6 +225,8 @@ HELD_ELSEWHERE = "held-elsewhere"
 HELD_ELSEWHERE_WORDING = "held by a process this host cannot see"
 #: The installed script that runs a command where the kanban runs.
 _CONTAINER_SHELL_SCRIPT = "container-shell.sh"
+#: How the listing qualifies the held verdict of a lock kept for its holder's whole life.
+LIFETIME_HELD_WORDING = "held for as long as the scheduler runs"
 #: The held-line wording for a record without a parseable acquired_at.
 NO_ACQUIRED_AT = "acquired_at not recorded (pre-upgrade lock)"
 
@@ -290,7 +295,9 @@ class LockEntry:
         held_verdict: ``live``, ``long (Nm past floor)`` or ``dead (pid N not
                       running)``, the first two followed by ``(held by a
                       process this host cannot see)`` for a
-                      ``held-elsewhere`` lock; None when acquired_at is not
+                      ``held-elsewhere`` lock; the scheduler's lock is never
+                      ``long`` and reads ``live (held for as long as the
+                      scheduler runs)``; None when acquired_at is not
                       recorded.
     """
 
@@ -587,12 +594,20 @@ def describe_held(record: str, now: int | None = None) -> str:
 
 
 def held_verdict(
-    record: str, threshold_seconds: int, now: int | None = None, *, liveness: str | None = None
+    record: str,
+    threshold_seconds: int,
+    now: int | None = None,
+    *,
+    liveness: str | None = None,
+    lifetime: bool = False,
 ) -> str | None:
     """``live``, ``long (Nm past floor)`` or ``dead (...)``; None without acquired_at.
 
     ``long`` when held longer than *threshold_seconds*, N the overage in
     whole minutes rounded up; ``dead`` when the recorded holder is gone.
+    With *lifetime* the lock is one its holder keeps for as long as it runs
+    (the scheduler's), so no age floor applies: a held lock reads ``live
+    (held for as long as the scheduler runs)``, never ``long``.
     *liveness* is the verdict to judge by (default: :func:`pid_liveness_verdict`
     of *record*; pass :func:`lock_file_verdict`'s to count the flock). A
     ``stale`` verdict whose pid still answers reads ``dead (leftover record:
@@ -610,9 +625,14 @@ def held_verdict(
         if _pid_answers(pid):
             return f"dead (leftover record: nothing holds the lock; pid {pid} is not its holder)"
         return f"dead (pid {pid} not running)"
-    word = f"long ({(secs - threshold_seconds + 59) // 60}m past floor)" if secs > threshold_seconds else "live"
+    if lifetime:
+        word = "live"
+    else:
+        word = f"long ({(secs - threshold_seconds + 59) // 60}m past floor)" if secs > threshold_seconds else "live"
     if verdict == HELD_ELSEWHERE:
         return f"{word} ({HELD_ELSEWHERE_WORDING})"
+    if lifetime:
+        return f"{word} ({LIFETIME_HELD_WORDING})"
     return word
 
 
@@ -854,6 +874,8 @@ def project_lock_files(locks_dir: str, project: str) -> list[str]:
 #: as ``_PGAI_LOCK_ACQUIRE_MAX_ATTEMPTS`` in lock_provenance.sh.
 ACQUIRE_MAX_ATTEMPTS = 4
 _REPO_LOCK_PREFIX = "repo-wake-"
+_SCHEDULER_LOCK_DIR = "scheduler"
+_SCHEDULER_LOCK_NAME = "pseudocron"
 _PROVENANCE_FIELDS = ("holder", "pid", "op", "task")
 
 
@@ -873,6 +895,19 @@ def repo_lock_path(kanban_root: os.PathLike | str, project: str) -> pathlib.Path
     exclude each other.
     """
     return pathlib.Path(kanban_root) / "locks" / f"{_REPO_LOCK_PREFIX}{_repo_id(project)}{_LOCK_SUFFIX}"
+
+
+def scheduler_lock_path(kanban_root: os.PathLike | str) -> pathlib.Path:
+    """Return ``<kanban_root>/locks/scheduler/pseudocron.lock``, the scheduler's single-instance lock.
+
+    ``pseudocron.py`` holds it for as long as it runs, so one scheduler runs
+    per kanban root; schedulers of other roots hold their own. It sits in a
+    folder of its own rather than directly in ``locks/``: the temp purge
+    skips its install-wide sweep while any ``*.lock`` directly in ``locks/``
+    is held, and this lock is held for the scheduler's whole life.
+    :func:`list_locks` lists it and judges it with no age floor.
+    """
+    return pathlib.Path(kanban_root) / "locks" / _SCHEDULER_LOCK_DIR / f"{_SCHEDULER_LOCK_NAME}{_LOCK_SUFFIX}"
 
 
 def project_locks_dir(kanban_root: os.PathLike | str, project: str) -> pathlib.Path:
@@ -1239,7 +1274,8 @@ def _lock_name(path: pathlib.Path) -> str:
 
 
 def _listed_lock_files(ctx: OpsContext) -> list[pathlib.Path]:
-    """Every lock the verb lists: ``<root>/locks/*.lock`` and each project's ``locks/*.lock``, in name order.
+    """Every lock the verb lists: ``<root>/locks/*.lock``, each project's ``locks/*.lock`` and the
+    scheduler's lock (:func:`scheduler_lock_path`) when it exists, in name order.
 
     Projects are the directories under ``<root>/projects/`` whose names are
     project names. A name both folders hold lists the root lock first.
@@ -1252,6 +1288,9 @@ def _listed_lock_files(ctx: OpsContext) -> list[pathlib.Path]:
         projects = []
     for project in projects:
         files.extend(_lock_files(project_locks_dir(ctx.kanban_root, project)))
+    scheduler = scheduler_lock_path(ctx.kanban_root)
+    if os.path.lexists(scheduler):
+        files.append(scheduler)
     return sorted(files, key=lambda path: path.name)
 
 
@@ -1271,6 +1310,7 @@ def list_locks(ctx: OpsContext, *, now: int | None = None) -> LockListing:
     current = int(time.time()) if now is None else now
     files = _listed_lock_files(ctx)
     threshold = stale_age_threshold_seconds(ctx)
+    scheduler = scheduler_lock_path(ctx.kanban_root)
     entries = []
     for path in files:
         record = read_provenance(path)
@@ -1289,7 +1329,7 @@ def list_locks(ctx: OpsContext, *, now: int | None = None) -> LockListing:
                 provenance=describe_provenance(record),
                 verdict=verdict,
                 held_line=describe_held(record, current),
-                held_verdict=held_verdict(record, threshold, current, liveness=verdict),
+                held_verdict=held_verdict(record, threshold, current, liveness=verdict, lifetime=path == scheduler),
             )
         )
     return LockListing(locks_dir, tuple(entries), threshold, current)
@@ -1878,18 +1918,24 @@ def _signal_live_holder(
     read from), or whose recorded pid is no longer *pid*, means that holder
     already let go and the lock may now belong to the next chain -- the call
     reports it let go and signals nobody (outcome ``holder_let_go``, no pid).
+    A lock file that is gone by then has changed too: its holder removed it on
+    letting go. A file that exists but cannot be opened is signalled through
+    the record already read, as before.
     """
     grace = force_wait_seconds(ctx, grace_seconds)
     # A descriptor of our own on the lock's current inode, opened before the
     # signal: the holder's exit path unlinks the file, and the only way left
     # to ask whether anything still holds the old inode's flock is through a
     # descriptor that already names it (see _holder_let_go).
+    holder_gone = False
     try:
         probe_fd: int | None = os.open(target, os.O_RDONLY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        probe_fd, holder_gone = None, True
     except OSError:
         probe_fd = None
     try:
-        if probe_fd is not None and _holder_changed(probe_fd, pid, read_inode):
+        if holder_gone or (probe_fd is not None and _holder_changed(probe_fd, pid, read_inode)):
             emit(
                 f"release-locks: the holder recorded for lock {name} let go of it before it could be "
                 "signalled; the lock may already belong to a new holder, so nobody was signalled. "

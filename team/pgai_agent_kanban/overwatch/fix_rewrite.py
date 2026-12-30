@@ -17,12 +17,9 @@ separate call site's responsibility and are not performed here.
 
 What ``rewrite_bug_fix_section()`` does, in order:
 
-  1. Confirms the target bug file exists and already carries a ``## Fix``
-     section — this step only ever rewrites an existing Fix section; it
-     never authors one from nothing (a bug with no Fix section is not
-     something Lane A's playbook can be reasoning about a "failed
-     approach" for, so this is a fail-loud precondition, not a silent
-     no-op).
+  1. Confirms the target bug file exists. A ``## Fix`` section is not
+     required: a bug filed from the shipped bug template has none, and the
+     appended block then leaves out the two sentences that point at it.
   2. Backs up the bug file via ``backup_bug_file()`` — OVERWATCH.md's
      always-backup-then-act rule — before any byte of the file changes,
      and records the backup in the project's OVERWATCH action log via
@@ -31,9 +28,9 @@ What ``rewrite_bug_fix_section()`` does, in order:
      shares; see that module's own docstring).
   3. Appends — never edits in place — a new, dated, OVERWATCH-attributed
      ``## Fix`` block to the END of the bug file. The original ``## Fix``
-     section, and every section after it, keep their exact bytes and
-     their exact position: this step only ever grows the file. The
-     appended block:
+     section, when there is one, and every other section keep their exact
+     bytes (line ends included) and their exact position: this step only
+     ever grows the file. The appended block:
        - names the approach that produced the regression as FORBIDDEN, in
          those words, so the next reader cannot re-derive the same wrong
          reading;
@@ -121,8 +118,8 @@ from pgai_agent_kanban.task_status import read_section  # noqa: E402
 
 class FixRewriteError(Exception):
     """Raised when the Fix-rewrite step cannot proceed safely — a missing
-    bug file, a missing ``## Fix`` section to rewrite, or missing/empty
-    required content (forbidden approach, ground-truth references). Every
+    bug file, or missing/empty required content (forbidden approach,
+    ground-truth references). Every
     case is fail-loud: this step never guesses a forbidden approach or a
     ground-truth reference on the caller's behalf.
     """
@@ -215,10 +212,12 @@ def backup_bug_file(
 def _write_bug_file(target: str, content: str) -> None:
     """Atomically replace *target* with *content* via the shared writer,
     creating its directory first. A crash mid-write never leaves the bug
-    file half-rewritten; a write failure propagates as OSError.
+    file half-rewritten; a write failure propagates as OSError. Text read
+    with ``surrogateescape`` is written back with it, so a byte that is not
+    UTF-8 stays as it was.
     """
     os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-    atomic_write(target, content, prefix=".fix_rewrite_tmp_")
+    atomic_write(target, content, prefix=".fix_rewrite_tmp_", errors="surrogateescape")
 
 
 # ---------------------------------------------------------------------------
@@ -261,12 +260,17 @@ def _build_rewrite_block(
     forbidden_approach: str,
     correct_direction: str,
     ground_truth_refs: Sequence[str],
+    has_fix_section: bool,
 ) -> str:
     """Build the appended ``## Fix`` block. Every field is reproduced
     exactly as the caller supplied it — this function formats, it never
     summarizes or truncates the forbidden-approach text, the correct-
-    direction text, or any ground-truth reference.
+    direction text, or any ground-truth reference. The two sentences that
+    point at the bug's original ``## Fix`` section are left out when
+    *has_fix_section* is False.
     """
+    rederive = " from the original Fix section below" if has_fix_section else ""
+    preserved = "The original `## Fix` section above is preserved unchanged; this " if has_fix_section else "This "
     return (
         "\n---\n\n"
         f"{REWRITE_BLOCK_HEADING}\n"
@@ -275,13 +279,13 @@ def _build_rewrite_block(
         f"**Forbidden approach — do not repeat:** {forbidden_approach}\n\n"
         "The approach named above was implemented in this RC and produced the "
         "regression that HALTed it. It is FORBIDDEN: the next reader must not "
-        "re-derive it from the original Fix section below.\n\n"
+        f"re-derive it{rederive}.\n\n"
         f"**Correct direction:** {correct_direction}\n\n"
         "**Ground truth (verbatim — sourced from the record, not paraphrased):**\n"
         f"{_format_ground_truth(ground_truth_refs)}\n\n"
         "*This section was appended by OVERWATCH per the Lane A recovery "
         'playbook (team/roles/OVERWATCH.md, "Autonomous Block Resolution"). '
-        "The original `## Fix` section above is preserved unchanged; this "
+        f"{preserved}"
         "rewrite is the single-reading direction the next fix must follow.*\n"
     )
 
@@ -317,7 +321,9 @@ def rewrite_bug_fix_section(
 
     Args:
         bug_path: Absolute path to the bug file to rewrite. Must already
-            exist and carry a ``## Fix`` section.
+            exist; a ``## Fix`` section is not required (a bug filed from
+            the bug template has none), and when there is one it is kept
+            unchanged above the appended block.
         forbidden_approach: Names, in enough detail to be unambiguous, the
             approach that was implemented and produced the regression.
             Required — a Lane A rewrite with no named forbidden approach
@@ -344,25 +350,27 @@ def rewrite_bug_fix_section(
         timestamp used, and the exact block appended.
 
     Raises:
-        FixRewriteError: *bug_path* does not exist, has no ``## Fix``
-            section, or *forbidden_approach* / *ground_truth_refs* is
-            empty.
+        FixRewriteError: *bug_path* does not exist, *forbidden_approach* or
+            *correct_direction* is empty or only blanks, or *ground_truth_refs*
+            is empty or holds a reference that is only blanks.
     """
     if not os.path.isfile(bug_path):
         raise FixRewriteError(f"bug file does not exist: {bug_path}")
 
-    original = open(bug_path, encoding="utf-8").read()
-    if not _has_fix_section(original):
-        raise FixRewriteError(
-            f"bug file has no '## Fix' section to rewrite: {bug_path} — this step "
-            "only rewrites an existing Fix section, it never authors one from nothing"
-        )
+    # Read with line ends as written, and a byte that is not UTF-8 as a lone
+    # surrogate, so every byte above the appended block stays as it was; the
+    # block takes the file's own line end.
+    with open(bug_path, encoding="utf-8", errors="surrogateescape", newline="") as handle:
+        original = handle.read()
+    newline = "\r\n" if "\r\n" in original else "\n"
     if not forbidden_approach or not forbidden_approach.strip():
         raise FixRewriteError(
             "forbidden_approach is required: the rewrite must name the failed "
             "approach so the next reader cannot re-derive it"
         )
-    if not ground_truth_refs:
+    if not correct_direction or not correct_direction.strip():
+        raise FixRewriteError("correct_direction is required: the rewrite must state the correct fix on its own terms")
+    if not ground_truth_refs or not all(ref and ref.strip() for ref in ground_truth_refs):
         raise FixRewriteError(
             "ground_truth_refs must carry at least one verbatim reference (a git "
             "ref or the exact shipped text) — the rewrite must never send the next "
@@ -390,8 +398,10 @@ def rewrite_bug_fix_section(
         forbidden_approach=forbidden_approach,
         correct_direction=correct_direction,
         ground_truth_refs=ground_truth_refs,
+        has_fix_section=_has_fix_section(original),
     )
-    new_content = original.rstrip("\n") + "\n" + block
+    separator = "" if original.endswith("\n") else newline
+    new_content = original + separator + block.replace("\n", newline)
     _write_bug_file(bug_path, new_content)
 
     return FixRewriteResult(

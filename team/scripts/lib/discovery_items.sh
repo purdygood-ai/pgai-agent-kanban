@@ -45,6 +45,12 @@
 #       operator-inbox question, inside the caller's write phase. Called by
 #       discovery_step_bugs and discovery_step_priority before the scan.
 #
+#   _disc_retire_stale_bundles <project_name> <type_slug> <step_name>
+#       Retires each bundle of <type_slug> left open at or below the last
+#       release (its running items back to open, then the bundle wont-do),
+#       inside the caller's write phase. Called by discovery_step_bugs and
+#       discovery_step_priority before the carried conversion and the scan.
+#
 # Other functions in this file (_disc_check_bug_id_collisions,
 # _disc_maybe_quarantine, _disc_settle_guard_active, _disc_write_settle_marker,
 # _disc_reset_item_status_to_open) are shared primitives, not private helpers
@@ -73,7 +79,8 @@
 # -----------------------------------------------------------------------
 #   team/scripts/lib/temp.sh — pgai_mktemp (used by _disc_find_unhandled_items
 #     for its quarantine-reason scratch file).
-#   team/scripts/lib/project_paths.sh — pp_rejected_dir (used by
+#   team/scripts/lib/project_paths.sh — pp_requirements_dir (used by
+#     _disc_retire_stale_bundles), pp_rejected_dir (used by
 #     _disc_maybe_quarantine when project_name is supplied).
 #   team/scripts/lib/discovery_state.sh — _disc_set_status_field (called by
 #     _disc_reset_item_status_to_open).
@@ -91,7 +98,9 @@
 #     pgai_agent_kanban.lib.bundle_items for the carried- and
 #     orphaned-item rules -- or into pgai_agent_kanban.discovery.carried
 #     (the carried-item conversion, which writes through the
-#     ops.write.set_needs_operator intake verb).
+#     ops.write.set_needs_operator intake verb) -- or into
+#     pgai_agent_kanban.discovery.stale_bundles (the stale-bundle
+#     retirement, which writes through ops.write.reset_item and close_item).
 #
 # python3 must be on PATH.
 
@@ -250,15 +259,19 @@ _disc_maybe_quarantine() {
     # Read current count for this filename (0 if absent).
     # State file format: <filename>\t<count>\t<timestamp>[\t<reason>]
     # 3-column rows are accepted; reason defaults to ''.
+    # The row is the first whose first tab field is the file name, compared
+    # as text: a name is never read as a pattern.
     local current_count=0
     if [[ -f "$state_file" ]]; then
-        local found_line
-        found_line="$(grep -P "^${filename}\t" "$state_file" 2>/dev/null | head -1 || true)"
-        if [[ -n "$found_line" ]]; then
-            current_count="$(echo "$found_line" | cut -f2)"
-            # Validate numeric
-            [[ "$current_count" =~ ^[0-9]+$ ]] || current_count=0
-        fi
+        local _row_name _row_count _row_rest
+        while IFS=$'\t' read -r _row_name _row_count _row_rest || [[ -n "$_row_name" ]]; do
+            if [[ "$_row_name" == "$filename" ]]; then
+                current_count="$_row_count"
+                break
+            fi
+        done < "$state_file"
+        # Validate numeric
+        [[ "$current_count" =~ ^[0-9]+$ ]] || current_count=0
     fi
 
     local new_count=$(( current_count + 1 ))
@@ -334,7 +347,7 @@ _disc_maybe_quarantine() {
         # Line 3 — recovery hint with an example name built from the naming
         # rule (pgai_agent_kanban.lib.ledger_filename_contract
         # suggest_valid_name): BUG- and PRIORITY- share the pattern
-        # ^{PREFIX}-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$, so the example
+        # ^{PREFIX}-([0-9]{4}|[1-9][0-9]{4,5})(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$, so the example
         # is a name the gate accepts, never the rejected name itself.
         local _ledger_prefix=""
         case "$filename" in
@@ -347,7 +360,7 @@ _disc_maybe_quarantine() {
                 "$filename" "$_ledger_prefix" "$parent_dir")" || _example_name=""
         fi
         if [[ -n "$_example_name" ]]; then
-            log "  Recovery: rename file to match pattern ^${_ledger_prefix}-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\\.md\$, e.g."
+            log "  Recovery: rename file to match pattern ^${_ledger_prefix}-([0-9]{4}|[1-9][0-9]{4,5})(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\\.md\$, e.g."
             log "    '${_example_name}', then move back to $(basename "${parent_dir}")/"
         else
             log "  Recovery: rename file to match the expected pattern, then move back to $(basename "${parent_dir}")/"
@@ -384,11 +397,13 @@ _disc_maybe_quarantine() {
 #   1. Match the canonical filename pattern for the given id_prefix,
 #      sourced from pgai_agent_kanban.lib.ledger_filename_contract (the scan
 #      itself is pgai_agent_kanban.discovery.items scan):
-#      BUG-      -> ^BUG-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$
-#      PRIORITY- -> ^PRIORITY-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$
+#      BUG-      -> ^BUG-([0-9]{4}|[1-9][0-9]{4,5})(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$
+#      PRIORITY- -> ^PRIORITY-([0-9]{4}|[1-9][0-9]{4,5})(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$
 #                  OR (TESTER Path C) ^v[0-9]+\.[0-9]+\.[0-9]+-bugfix-\S+\.md$
-#      The numeric field is exactly 4 digits; an 8-digit date segment is
-#      permitted only immediately AFTER the number (historical compatibility).
+#      The numeric field is the number written zero-padded to 4 digits: exactly
+#      4 digits below 10000, 5 or 6 with no leading zero up to 999999; an
+#      8-digit date segment is permitted only immediately AFTER the number
+#      (historical compatibility).
 #      BUG- and PRIORITY- must stay in sync — both consumers import the same
 #      module, so tightening one tightens the other automatically.
 #   2. Have ## Status: open (or no ## Status) in their header. A
@@ -396,7 +411,9 @@ _disc_maybe_quarantine() {
 #      is orphaned -- its bundle was archived, purged or deleted while it
 #      was unfinished -- and is re-offered too, with a "WARNING:
 #      re-offering <name>" line on stderr. needs-operator and closed items
-#      are skipped with a "skipping <name>" line on stderr.
+#      are skipped with a "skipping <name>" line on stderr, and so is an
+#      open item that an open requirement above the last release lists as a
+#      ride-along: that requirement's plan tickets it.
 # A carried item -- ## Status: running while every bundle in the sibling
 # requirements/ directory that lists it is closed, because a release
 # shipped it without a DONE task claiming its fix -- is never offered:
@@ -537,6 +554,37 @@ _disc_convert_carried_items() {
     fi
     pp_run_ops pgai_agent_kanban.discovery.carried convert "$intake_dir" >&2 \
         || log "${step_name}: WARNING: the carried-item conversion for ${intake_dir} exited non-zero; carried items stay 'running' and out of every bundle, and the next pass retries"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _disc_retire_stale_bundles <project_name> <type_slug> <step_name>
+#
+# Retires every <type_slug> bundle ("bugfix" or "priority") in the project's
+# requirements/ whose ## Status is open (or absent) and whose version is at
+# or below the last release: no pass would ever plan it, and it must not
+# hold the bundling slot. Each item it lists that reads running is set back
+# to open, then the bundle is closed wont-do with a close note naming its
+# version and the last release -- see the --help of
+# pgai_agent_kanban.discovery.stale_bundles, run through pp_run_ops. Reads
+# first (list); only when there is something to retire does it enter the
+# write phase as <step_name>. Runs before the item scan, so the items it
+# returns are bundled by the same pass. Each retirement narrates one stderr
+# line naming the bundle and the items returned; one that fails leaves the
+# bundle open, narrated with a WARNING line, and the next pass retries.
+# Always returns 0.
+# ---------------------------------------------------------------------------
+_disc_retire_stale_bundles() {
+    local project_name="$1" type_slug="$2" step_name="$3" requirements_dir planned
+    requirements_dir="$(pp_requirements_dir "$project_name")"
+    planned="$(pp_run_ops pgai_agent_kanban.discovery.stale_bundles list "$requirements_dir" "$type_slug")" || planned=""
+    [[ -n "$planned" ]] || return 0
+    if ! _disc_enter_write_phase "$project_name" "$step_name"; then
+        log "${step_name}: stale ${type_slug} bundle(s) left open until the next pass"
+        return 0
+    fi
+    pp_run_ops pgai_agent_kanban.discovery.stale_bundles retire "$requirements_dir" "$type_slug" >&2 \
+        || log "${step_name}: WARNING: the stale ${type_slug} bundle retirement exited non-zero; the next pass retries"
     return 0
 }
 

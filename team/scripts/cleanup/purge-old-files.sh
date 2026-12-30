@@ -193,7 +193,8 @@ OPTIONS:
 OUTPUT TAGS (greppable):
   [WOULD PURGE]      dry-run: item eligible for deletion
   [PURGED]           apply: item deleted
-  [SKIP]             item kept: too recent, wrong state, or active-RC guard
+  [SKIP]             item kept: too recent, wrong state, active-RC guard, or a prerequisite
+                     of an unfinished task
   [PURGED dir]       apply: empty tasks/ subdir removed after this run
   [WOULD PURGE dir]  dry-run: tasks/ subdir would be emptied and removed
 
@@ -674,9 +675,17 @@ _archive_stage_candidates() {
 
     while IFS= read -r line; do
         # Lines: [WOULD PURGE] /abs/path/to/item (optional detail)
+        # The path itself may hold ' (' (a hand-named file, or a kanban
+        # root under such a folder), so only a trailing '(detail)' is cut:
+        # from the last ' (' and only when the line ends with ')' and the
+        # whole text names no existing item. A line with no detail (the
+        # log-archive lines) is the path as it is, even when the name
+        # itself ends in '(1)'.
         local item_path
         item_path="${line#\[WOULD PURGE\] }"
-        item_path="${item_path%% (*}"
+        if [[ "${item_path}" == *")" && ! -e "${item_path}" ]]; then
+            item_path="${item_path% (*}"
+        fi
         item_path="${item_path%% }"
         [[ -z "${item_path}" ]] && continue
 
@@ -767,7 +776,11 @@ elif [[ "$ARCHIVE" == "true" ]]; then
     done
     unset project_root project_name
 
-    CANDIDATE_COUNT="$(grep -c '^\[WOULD PURGE\]' "$DRYRUN_LOG" 2>/dev/null || echo 0)"
+    # grep -c prints the count (0 included) and exits 1 when nothing matches,
+    # so a fallback echo would append a second line; only a missing file
+    # leaves the value empty.
+    CANDIDATE_COUNT="$(grep -c '^\[WOULD PURGE\]' "$DRYRUN_LOG" 2>/dev/null || true)"
+    CANDIDATE_COUNT="${CANDIDATE_COUNT:-0}"
     plog ""
     plog "Candidates found: ${CANDIDATE_COUNT}"
 

@@ -33,7 +33,8 @@ detector import it rather than restating it.  A draft reports the same
 defect as a live bug (status open, running or needs-operator) when its
 body cites that bug as the defect it reports, or when its slug differs
 from that bug's slug only by re-file markers at its start or end (a
-re-file word, an ordinal of two or more, or a trailing counter).  A
+re-file word, an ordinal of two or more, or a trailing counter; two
+slugs ending in two different counters name two defects).  A
 filer's own dedup key is checked first; this rule is the general one,
 consulted after the key finds nothing and before a slot is claimed
 (find_same_defect_for_draft).  The intake deposit path also refuses a
@@ -69,8 +70,9 @@ def read_status(text: str) -> str:
     "open" when no Status value is present -- a malformed bug file is
     treated as live (not silently excluded from dedup), never as a signal
     that its defect is resolved. The value is read by
-    task_status.section_value (first token, lowercased)."""
-    tokens = section_value(text, "Status").split()
+    task_status.section_value (first token, lowercased); a ``## Status``
+    inside a closed fenced code block is not the file's own."""
+    tokens = section_value(text, "Status", closed_fences=True).split()
     return tokens[0].lower() if tokens else "open"
 
 
@@ -181,8 +183,9 @@ REFILE_ORDINALS = frozenset(
 _NUMERIC_ORDINAL_RE = re.compile(r"^([0-9]+)(?:st|nd|rd|th)$")
 
 # A bare counter of one to three digits (the "-3" in "lock-leak-3"); a
-# re-file marker only as the last word of a slug, and at most one per slug.
-# A number anywhere else names the defect (an exit code, a column count).
+# re-file marker only as the last word of a slug, and at most one per slug,
+# and only against a slug without one: two slugs ending in two different
+# counters name two defects (an HTTP status).  A number anywhere else names the defect (an exit code, a column count).
 # An eight-digit date is not a counter; the filename's date field is
 # removed before slugs compare.
 _TRAILING_COUNTER_RE = re.compile(r"^[0-9]{1,3}$")
@@ -294,6 +297,29 @@ def _is_refile_marker(word: str) -> bool:
     return bool(match) and int(match.group(1)) >= 2
 
 
+def _split_slug(slug: str) -> tuple[tuple, int | None]:
+    """Return ``(core words, trailing counter)`` for *slug*.
+
+    The core is what slug_core returns; the counter is the bare number
+    slug_core removed from the end, as an int, or None when it removed none.
+    """
+    words = _slug_words(slug)
+    start, end = 0, len(words)
+    while start < end and _is_refile_marker(words[start]):
+        start += 1
+    counter = None
+    while end > start:
+        word = words[end - 1]
+        if _is_refile_marker(word):
+            end -= 1
+        elif counter is None and _TRAILING_COUNTER_RE.match(word):
+            counter = int(word)
+            end -= 1
+        else:
+            break
+    return tuple(words[start:end]), counter
+
+
 def slug_core(slug: str) -> tuple:
     """Return *slug*'s words with its re-file markers removed.
 
@@ -305,21 +331,7 @@ def slug_core(slug: str) -> tuple:
     split on any run of non-alphanumeric characters, so ``lock_leak--again``
     and ``lock-leak-again`` read alike.
     """
-    words = _slug_words(slug)
-    start, end = 0, len(words)
-    while start < end and _is_refile_marker(words[start]):
-        start += 1
-    counter_taken = False
-    while end > start:
-        word = words[end - 1]
-        if _is_refile_marker(word):
-            end -= 1
-        elif not counter_taken and _TRAILING_COUNTER_RE.match(word):
-            counter_taken = True
-            end -= 1
-        else:
-            break
-    return tuple(words[start:end])
+    return _split_slug(slug)[0]
 
 
 def slugs_differ_only_by_count_words(slug_a: str, slug_b: str) -> bool:
@@ -328,14 +340,19 @@ def slugs_differ_only_by_count_words(slug_a: str, slug_b: str) -> bool:
     ``lock-leak`` and ``lock-leak-again``, ``second-lock-leak`` and
     ``lock-leak-3`` match (slug_core says which words are markers).
     ``intake-exits-1-on-bad-name`` and ``intake-exits-2-on-bad-name`` do
-    not: a number mid-slug names the defect.  Identical slugs do not match
-    either: they do not differ, and two drafts filed under one name are
-    numbered apart by the claim, not refused.  Neither do slugs that are
-    nothing but markers.
+    not: a number mid-slug names the defect.  Neither do two slugs that both
+    end in a bare number and differ in it (``login-returns-404`` and
+    ``login-returns-500``, ``lock-leak-2`` and ``lock-leak-3``): a trailing
+    counter marks a re-file only against the slug without one.  Identical
+    slugs do not match either: they do not differ, and two drafts filed
+    under one name are numbered apart by the claim, not refused.  Neither
+    do slugs that are nothing but markers.
     """
     if _slug_words(slug_a) == _slug_words(slug_b):
         return False
-    core_a, core_b = slug_core(slug_a), slug_core(slug_b)
+    (core_a, counter_a), (core_b, counter_b) = _split_slug(slug_a), _split_slug(slug_b)
+    if counter_a is not None and counter_b is not None and counter_a != counter_b:
+        return False
     return bool(core_a) and core_a == core_b
 
 
@@ -372,7 +389,7 @@ def find_same_defect(bugs_dir: str, filename: str, text: str) -> SameDefect | No
       - its slug differs from that bug's slug only by re-file markers at
         its start or end (slugs_differ_only_by_count_words; REFILE_WORDS
         and REFILE_ORDINALS list the words, and a trailing counter such as
-        ``-3`` counts too).
+        ``-3`` counts too, unless both slugs end in different counters).
 
     A citation wins over a slug match, and the first cited live bug wins
     among citations; slug matches are taken in filename order.  Reads
@@ -472,7 +489,7 @@ def redraft_body(text: str) -> tuple[str, ...]:
     """
     for heading in PIPELINE_WRITTEN_SECTIONS:
         while True:
-            shorter = remove_section(text, heading)
+            shorter = remove_section(text, heading, closed_fences=True)
             if shorter == text:
                 break
             text = shorter
@@ -720,7 +737,7 @@ def find_existing_bug(bugs_dir: str, heading: str, key: str | tuple | frozenset)
     if isinstance(key, str):
 
         def recorded(text: str) -> bool:
-            return section_value(text, heading) == key
+            return section_value(text, heading, closed_fences=True) == key
 
     else:
         wanted = frozenset(key)
@@ -728,7 +745,7 @@ def find_existing_bug(bugs_dir: str, heading: str, key: str | tuple | frozenset)
             return None
 
         def recorded(text: str) -> bool:
-            return frozenset(section_lines(text, heading)) == wanted
+            return frozenset(section_lines(text, heading, closed_fences=True)) == wanted
 
     for bug in iter_live_bugs(bugs_dir):
         if recorded(bug.text):

@@ -51,7 +51,7 @@
 #       by wake_driver_prep.sh at dispatch and by recheck_waiting_tasks.
 #       Both sections are read by md_field.sh (## Prerequisites with
 #       read_md_field, every prerequisite's ## State together in one
-#       read_md_fields start): a body
+#       read_md_fields start, HTML comments left out): a body
 #       stops at the next "##" line, "###" included, so an empty
 #       ## Prerequisites means none and an empty prerequisite ## State
 #       prints as `<id>:` (unsatisfied), never as the next section's text.
@@ -398,7 +398,7 @@ _unsatisfied_prerequisites() {
   done <<< "$body"
 
   # The ## State of every prerequisite with a status.md, read in one start
-  # with the reading _prerequisite_section_body uses; a read that could not
+  # with the reading _prerequisite_section_body uses, HTML comments left out; a read that could not
   # run leaves every one of them UNPARSEABLE, as a failed single read does.
   # (state_at: each prerequisite's element in states, -1 with no status.md).
   local prereq_id status_file i
@@ -409,7 +409,7 @@ _unsatisfied_prerequisites() {
     [[ -f "$status_file" ]] || continue
     state_at[-1]=$((2 * ${#status_files[@]})); status_files+=("$status_file")
   done
-  [[ ${#status_files[@]} -eq 0 ]] || read_md_fields states --section=State --end-at-subheading \
+  [[ ${#status_files[@]} -eq 0 ]] || read_md_fields states --section=State --end-at-subheading --drop-comments \
     -- "${status_files[@]}" || states=()
 
   # Every live gate's standing under release.sh's per-cut rule, in one start.

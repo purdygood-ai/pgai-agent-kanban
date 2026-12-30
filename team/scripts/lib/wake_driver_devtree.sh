@@ -12,7 +12,9 @@
 #             branch, with no uncommitted change to a tracked file, is
 #             switched: onto the project's resting branch (<prefix>main), or
 #             to a detached HEAD at the same commit when that branch is
-#             missing or is the branch to free. Git refuses a task worktree
+#             missing, is the branch to free, or cannot be checked out
+#             without overwriting a file (an ignored file included: the
+#             checkout runs with --no-overwrite-ignore). Git refuses a task worktree
 #             (or the task's own merge) a branch the dev tree has checked
 #             out; that is the one reason to park.
 #   Alone     A dev tree with uncommitted changes, a detached HEAD, or a
@@ -32,7 +34,13 @@
 #             --ignore-other-worktrees. A branch that no longer exists (the
 #             task merged and deleted its feature branch) falls back to the
 #             source branch, then the resting branch, so the tree never ends
-#             on a detached HEAD the wake made.
+#             on a detached HEAD the wake made. Every restore checkout runs
+#             with --no-overwrite-ignore: a branch that would overwrite an
+#             ignored file is not checked out, the tree stays where it is
+#             parked, and the log says it could not return.
+#   Hooks     A checkout git made counts as made when only the repository's
+#             post-checkout hook failed (git_checkout, git_checkout.sh); the
+#             log has one line naming the hook and git's exit status.
 #
 # Public functions
 # ----------------
@@ -71,8 +79,13 @@
 #
 # Reads the caller's task_id, task_status, SUBAGENT, _task_source_branch,
 # _task_feature_branch, _sweep_canonical_tree, _CURRENT_PROJECT, KANBAN_ROOT,
-# TEAM_ROOT and log(); uses pgai_temp_dir (temp.sh), pp_run_ops, and
+# TEAM_ROOT and log(); uses pgai_temp_dir (temp.sh), pp_run_ops, git_checkout
+# (git_checkout.sh, sourced here when not yet defined), and
 # pp_prefix_branch and wf_load_plugin / wf_git_mode when defined.
+
+[[ "${BASH_SOURCE[0]}" == */* ]] && _WD_DEVTREE_LIB_DIR="${BASH_SOURCE[0]%/*}" || _WD_DEVTREE_LIB_DIR="."
+# shellcheck source=git_checkout.sh
+declare -F git_checkout >/dev/null || source "${_WD_DEVTREE_LIB_DIR}/git_checkout.sh"
 
 # What a parked tree is restored to. Globals, not process_one_task locals,
 # so the exit pre-hook reads them whatever frame a signal lands in.
@@ -168,12 +181,13 @@ wd_devtree_park() {
     return 0
   fi
   local _parked=""
-  if [[ "$_resting" != "$_head" ]] && git -C "$_tree" checkout -q "$_resting" >/dev/null 2>&1; then
+  if [[ "$_resting" != "$_head" ]] && git_checkout --silent "$_tree" -q --no-overwrite-ignore "$_resting" 2>/dev/null; then
     _parked="$_resting"
-  elif ! git -C "$_tree" checkout -q --detach >/dev/null 2>&1; then
+  elif ! git_checkout --silent "$_tree" -q --detach 2>/dev/null; then
     log "task ${_task}: WARNING: could not park dev tree ${_tree} off ${_head}; worktree creation or the task's merge may fail while ${_head} is checked out there"
     return 0
   fi
+  _wd_devtree_log_hook_note "$_task"
   _park_resting_branch="$_parked"
   _WD_DEVTREE_PATH="$_tree"; _WD_DEVTREE_RESTORE_BRANCH="$_head"; _WD_DEVTREE_TASK="$_task"
   _WD_DEVTREE_SOURCE="$_source"; _WD_DEVTREE_RESTING="$_resting"
@@ -182,11 +196,23 @@ wd_devtree_park() {
   return 0
 }
 
-# _wd_devtree_checkout <tree> <branch>: plain, then past another worktree holding it.
+# _wd_devtree_log_hook_note <task>: logs the line git_checkout left when only the
+# repository's post-checkout hook failed; nothing otherwise.
+_wd_devtree_log_hook_note() {
+  [[ -z "${GIT_CHECKOUT_HOOK_NOTE:-}" ]] || log "task ${1}: ${GIT_CHECKOUT_HOOK_NOTE}"
+  return 0
+}
+
+# _wd_devtree_checkout <tree> <branch> [task]: plain, then past another worktree holding it;
+# never over an ignored file the branch tracks (the checkout fails instead).
 _wd_devtree_checkout() {
   git -C "$1" show-ref -q --verify "refs/heads/$2" 2>/dev/null || return 1
-  git -C "$1" checkout -q "$2" >/dev/null 2>&1 && return 0
-  git -C "$1" checkout -q --ignore-other-worktrees "$2" >/dev/null 2>&1
+  if git_checkout --silent "$1" -q --no-overwrite-ignore "$2" 2>/dev/null \
+      || git_checkout --silent "$1" -q --no-overwrite-ignore --ignore-other-worktrees "$2" 2>/dev/null; then
+    _wd_devtree_log_hook_note "${3:-}"
+    return 0
+  fi
+  return 1
 }
 
 wd_devtree_restore() {
@@ -196,7 +222,7 @@ wd_devtree_restore() {
   local -a _fallbacks=("$_WD_DEVTREE_SOURCE" "$_WD_DEVTREE_RESTING")
   # Forgotten first: a signal landing mid-restore re-enters through the exit hook.
   _WD_DEVTREE_RESTORE_BRANCH=""
-  if _wd_devtree_checkout "$_tree" "$_want"; then
+  if _wd_devtree_checkout "$_tree" "$_want" "$_task"; then
     log "task ${_task}: canonical dev tree HEAD restored to ${_want} (${_label})"
     return 0
   fi
@@ -204,7 +230,7 @@ wd_devtree_restore() {
   git -C "$_tree" show-ref -q --verify "refs/heads/${_want}" 2>/dev/null || _why="it is no longer a branch (merged and deleted)"
   for _cand in "${_fallbacks[@]}"; do
     [[ -n "$_cand" && "$_cand" != "$_want" ]] || continue
-    if _wd_devtree_checkout "$_tree" "$_cand"; then
+    if _wd_devtree_checkout "$_tree" "$_cand" "$_task"; then
       log "task ${_task}: dev tree ${_tree} could not return to ${_want}: ${_why}; left on ${_cand} instead (${_label})"
       return 0
     fi
@@ -264,6 +290,21 @@ wd_pollution_new_lines() {
   return 0
 }
 
+# _wd_pollution_unquote_into <var> <path>: set <var> to <path> as it is on
+# disk. git status prints a name with a space, a byte outside ASCII or a
+# control character in double quotes with C-style escapes; those are undone
+# here (builtins only). The snapshots keep git's form, one line per entry,
+# so a name with a line break never splits in two.
+_wd_pollution_unquote_into() {
+  local _uq="$2"
+  if [[ ${#_uq} -ge 2 && "$_uq" == \"*\" ]]; then
+    _uq="${_uq:1:${#_uq}-2}"
+    _uq="${_uq//\\\"/\"}"
+    printf -v _uq '%b' "$_uq"
+  fi
+  printf -v "$1" '%s' "$_uq"
+}
+
 # wd_pollution_sweep: the post-task half of the pollution sweep. Compares
 # _sweep_canonical_tree's porcelain state against _pollution_pre_snapshot
 # (a no-op unless _pollution_snapshot_ok is true). New untracked files are
@@ -292,7 +333,8 @@ wd_pollution_sweep() {
         _pol_xy="${_pol_line:0:2}"
         _pol_path="${_pol_line:3}"
         case "$_pol_xy" in
-          "??") _new_untracked+=( "$_pol_path" ) ;;     # new untracked file/dir: quarantine candidate
+          "??") _wd_pollution_unquote_into _pol_path "$_pol_path"
+                _new_untracked+=( "$_pol_path" ) ;;     # new untracked file/dir: quarantine candidate
           *)    _modified_tracked+=( "$_pol_path" ) ;;  # tracked file with a new/changed status
         esac
       done < <(wd_pollution_new_lines "$_pollution_pre_snapshot" "$_pollution_post_snapshot")
@@ -314,6 +356,8 @@ wd_pollution_sweep() {
               mv "$_pol_abs_src" "$_pol_dst" 2>/dev/null && \
               _pol_moved+=( "$_pol_src" ) || \
               log "WARNING: pollution sweep: could not quarantine '${_pol_src}' for task ${task_id}"
+          else
+            log "WARNING: pollution sweep: could not quarantine '${_pol_src}' for task ${task_id}: git listed it, but it is not in the dev tree"
           fi
         done
         if [[ ${#_pol_moved[@]} -gt 0 ]]; then

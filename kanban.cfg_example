@@ -215,7 +215,9 @@ arm_timeout_seconds = 20
 # clock in the text) and main-window gathering (each of the main window's
 # header, queues and progress panes gathers its own data).
 # PGAI_DASHBOARD_REDRAW_ON_CHANGE, when set, wins over this value.
-# Values: true | false
+# Values: true | false; an empty value reads as true. Any other value
+# (on, yes, True) is refused at config load, and the wake stops until it
+# is fixed.
 # Default: true
 redraw_on_change = true
 
@@ -297,7 +299,9 @@ pm_mode = automatic
 dev_tree_path =
 
 # Base directory for all framework temp space. Override when /tmp is
-# constrained (small tmpfs, noexec, locked-down). Default: /tmp
+# constrained (small tmpfs, noexec, locked-down). ~ or ~/... is the home
+# directory; any other relative path is taken from this file's folder.
+# Default: /tmp
 tmp_root = /tmp
 # Framework's temp subdirectory under tmp_root. Full temp path is
 # ${tmp_root}/${tmp_subdir}. Default: pgai_kanban_tmp
@@ -383,9 +387,9 @@ ai_auth_mode = oauth
 #           on every dispatch and model preflight, and the wake log says
 #           so in one line.
 # true (or absent) leaves both providers' commands unchanged.
-# Accepted: true|false; any other value is checked once at config load:
-# one WARNING naming this key, one operator inbox entry, and the default
-# true is used.
+# Accepted: true|false; an empty value reads as true. Any other value
+# (on, yes, True) is refused at config load, and the wake stops until it
+# is fixed.
 # Default: true
 llm_thinking_enabled = true
 
@@ -394,9 +398,9 @@ llm_thinking_enabled = true
 # the role agent reads itself. false restores delivery of the prompt in
 # argv, with no prompt files and no session ids file. Set false if
 # dispatches misbehave after an upgrade.
-# Accepted: true|false; an empty value reads as true. Any other value logs
-# one WARNING per wake batch naming this key and the value, and the default
-# true is used.
+# Accepted: true|false; an empty value reads as true. Any other value
+# (on, yes, True) is refused at config load, and the wake stops until it
+# is fixed.
 # Default: true
 prompt_files = true
 
@@ -411,9 +415,9 @@ prompt_files = true
 # is missing, failed or for another CLI version logs one WARNING and
 # dispatches anyway. A CLI that refuses the flag is retried once without it,
 # and the rest of that wake batch runs as with false.
-# Accepted: true|false; an empty value reads as false. Any other value logs
-# one WARNING per wake batch naming this key and the value, and the default
-# false is used.
+# Accepted: true|false; an empty value reads as false. Any other value
+# (on, yes, True) is refused at config load, and the wake stops until it
+# is fixed.
 # Default: false
 stack_in_system_prompt = false
 
@@ -556,6 +560,8 @@ pause_between_tasks = 5
 #          independent task. Other projects are never affected.
 #   true:  the whole batch for that project -- nothing further is
 #          dispatched there this firing. Set true to restore that stop.
+# true or false only; any other value refuses at load time with error key
+# config_loader.wake.not_a_boolean.
 # Default: false
 stop_on_blocked = false
 
@@ -744,7 +750,8 @@ usage_limit_pause_seconds = 3600
 # retries of a specific, log-detected transient provider error, this counts
 # consecutive cycles where a task was found (or left) in WORKING with NO
 # forward motion at all: an orphaned task whose prior agent process died
-# with no live process to resume it (reconcile_stale_active), an agent
+# with no live process to resume it (reconcile_stale_active; a wake stopped
+# by SIGTERM, SIGINT or SIGHUP, or a host restart, is not counted), an agent
 # that exited without ever moving the task out of WORKING and without a
 # transient signature in its log (handle_working_after_exit's non-transient
 # fallback), or a watchdog stop at the remaining project or batch budget
@@ -823,6 +830,9 @@ systemic_block_reasons = invalid_effort_config,workflow_type_unparseable,plugin_
 # only.
 # Also read by cm/open-rc.sh run by hand: it waits this long for a repo
 # lock another process holds, then refuses (cm-open-rc.repo-lock-busy).
+# And by cm/release.sh, ship-rc.sh, cm/cancel-rc.sh and unwind-rc.sh: each
+# waits this long for the project's release lock
+# (locks/release-<project>.lock) another of them holds, then exits 1.
 # Override at invocation: LOCK_WAIT_SECONDS=<N> wake-batch.sh ...
 # Default: 120
 lock_wait_seconds = 120
@@ -919,6 +929,8 @@ fetch_every_pass = false
 #   3. The section's default key
 #   4. The provider CLI's own default — only when 2 and 3 are both empty; a
 #      warning is logged when this path is taken
+# summary is not a role: it is read only by project-summary.sh --llm, has no
+# environment override, and falls back to the section's default.
 # Each section ships a default model and leaves every per-role key empty, so
 # every role runs on the section default until you choose otherwise. A role
 # that needs deeper reasoning usually raises its effort through [providers]
@@ -946,6 +958,10 @@ writer =
 tester =
 cm =
 po =
+# summary: the model of each one-line summary project-summary.sh --llm
+#   makes. Default: empty, which means the default above; with both empty no
+#   model option is passed and the CLI chooses. A small model is enough.
+summary =
 
 [models.codex]
 # default: the model any role below left empty runs on.
@@ -960,6 +976,9 @@ writer =
 tester =
 cm =
 po =
+# summary: as in [models.claude]. Default: empty, which means the default
+#   above.
+summary =
 
 
 # ---------------------------------------------------------------------------
@@ -1078,22 +1097,22 @@ batch_log_keep = 20000
 # hand-pick a number.
 [governance]
 
-# CODER budget: 76KB — re-baselined against an assembled total of
+# CODER budget: 84KB — re-baselined against an assembled total of
 # 71143 bytes (previous 69632-byte budget was 1511 bytes over; see
 # headroom policy above).
 # Shipped value: 86016. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
 budget_bytes_coder = 86016
 
-# TESTER budget: 124KB — re-baselined against an assembled total of
-# 120131 bytes, measured after the SOP-core.md growth; the stack sat 1347
-# bytes over the previous 118784-byte budget, so the growth is carried
-# deliberately under the headroom policy above rather than trimmed.
+# TESTER budget: 140KB — re-baselined against an assembled total of
+# 135788 bytes; the stack sat 620 bytes over the previous 135168-byte
+# budget, so the growth is carried deliberately under the headroom policy
+# above rather than trimmed.
 # TESTER carries the largest role file in the catalog (verification
 # procedures), so its budget stays the largest of the seven.
-# Shipped value: 135168. No in-code default (absent = role reported
+# Shipped value: 143360. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
-budget_bytes_tester = 135168
+budget_bytes_tester = 143360
 
 # PO budget: 80KB — re-baselined against an assembled total of 74342
 # bytes (previous 73728-byte budget was 614 bytes over after SOP-core.md
@@ -1103,7 +1122,7 @@ budget_bytes_tester = 135168
 # unbudgeted; the lint never fails).
 budget_bytes_po = 81920
 
-# PM budget: 96KB — re-baselined against an assembled total of 90780
+# PM budget: 100KB — re-baselined against an assembled total of 90780
 # bytes (previous 90112-byte budget was 668 bytes over; see headroom
 # policy above).
 # Shipped value: 102400. No in-code default (absent = role reported
@@ -1117,19 +1136,19 @@ budget_bytes_pm = 102400
 # unbudgeted; the lint never fails).
 budget_bytes_writer = 86016
 
-# CM budget: 112KB — re-baselined against an assembled total of 106595
-# bytes, which sat 4195 bytes over the previous 102400-byte budget after
+# CM budget: 124KB — re-baselined against an assembled total of 118803
+# bytes, which sat 19 bytes over the previous 118784-byte budget after
 # CM's governance stack grew. The growth is carried deliberately under
 # the headroom policy above rather than trimmed, because CM's reading
 # list is governance procedure and those files take fact fixes only.
 # CM's role file is the release-operations procedure (branch/tag/ship
 # mechanics), the most procedurally dense of the six pipeline roles
 # after TESTER, so it keeps the largest margin of the non-TESTER roles.
-# Shipped value: 118784. No in-code default (absent = role reported
+# Shipped value: 126976. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
-budget_bytes_cm = 118784
+budget_bytes_cm = 126976
 
-# OVERWATCH budget: 96KB — re-baselined against an assembled total of
+# OVERWATCH budget: 100KB — re-baselined against an assembled total of
 # 92036 bytes (previous 90112-byte budget was 1924 bytes over; see
 # headroom policy above). OVERWATCH sits outside the six-agent pipeline
 # but is included in every read-order manifest and byte budget for
@@ -1158,7 +1177,7 @@ budget_bytes_overwatch = 102400
 # pp_max_rc_retries() (team/scripts/lib/project_paths.sh), the reader
 # OVERWATCH's resolution matcher and ceiling terminal path use to cap how
 # many times one bundle family (same cargo set, rebundled under a new patch
-# number) may be auto-resolved via cancel-and-rebundle before the block
+# number, or the same operator-authored requirements file) may be auto-resolved via cancel-and-rebundle before the block
 # escalates to HALT-hard with the full retry history. Per-project override
 # lives in each project's project.cfg under the same [release] section — see
 # project.cfg_example. The self-build project (pgai-agent-kanban) MUST set
@@ -1401,13 +1420,14 @@ hook_timeout_seconds = 900
 # scripted operation is a CM task whose ## Constraints names cm_operation
 # open-rc or release and whose ## Workflow Type is release or absent;
 # cancel-rc, open-doc, finalize and CM tasks of other workflow types are
-# never marked. While a HALT-AFTER file is present at project scope or at
-# the kanban root, no task is marked and the CM agent is dispatched as
-# usual. Kanban-wide only: read from kanban.cfg alone, so a scripted_cm line
-# in a project's project.cfg has no effect. Absent or empty reads as false;
-# any other value than true or false logs one warning per wake batch and
-# reads as false.
-# Accepted: true|false. Default: false
+# never marked. While the project's HALT-AFTER file is present, no task is
+# marked and the CM agent is dispatched as usual; a file at the kanban root
+# is ignored. Kanban-wide only: read from kanban.cfg alone, so a scripted_cm
+# line in a project's project.cfg has no effect. Absent or empty reads as
+# false. Any other value (True, on, yes) is refused once per wake batch, on
+# stderr and in the batch log, naming the value and the file, and reads as
+# false, so every CM task goes to the agent and the wake goes on.
+# Accepted: true|false, exactly. Default: false
 # scripted_cm = false
 
 
@@ -1745,11 +1765,12 @@ doc_list_budget_lines = 60
 # doc_links: whether a build reads the project's doc files and records
 # where each one names an indexed definition or file. false skips the doc
 # pass and leaves the doc tables empty; the graph itself is unchanged
-# either way. Case is ignored. Read by resolve_doc_links() (team/
+# either way. Read by resolve_doc_links() (team/
 # pgai_agent_kanban/codegraph/census.py), project.cfg first, then this
-# value, then true. Any other value uses the default, with one warning
-# naming this key and the file; the graph is still offered.
-# Accepted: true|false. Default: true
+# value, then true. Any other value (True, on, yes) is refused with one
+# warning naming this key, the value and the file, and the default (true)
+# stays in force; the graph is still offered.
+# Accepted: true|false, exactly. Default: true
 doc_links = true
 
 # doc_paths: which files are doc files, as comma-separated shell-style
@@ -1811,7 +1832,10 @@ host = 127.0.0.1
 #           name, and log a warning at start: the API has no
 #           authentication, so anyone who can reach the port can read the
 #           kanban and change its state.
-# Accepted: true | false.  Any other value reads as true, with a warning.
+# Accepted: true | false, exactly.  Any other value (True, yes, no, on,
+# off, 1, 0) is refused dual-channel on stderr naming the value and the
+# file, and the API stays on loopback (true) and starts; so no, off and 0
+# keep the API on loopback.
 # Default: true
 localhost_only = true
 
@@ -1833,6 +1857,7 @@ allowed_origins = localhost
 # integer; otherwise this value is used; when both are absent the port is
 # 8300.  scripts/api-server.sh start, status and stop resolve the port the
 # same way the server does, so they always probe the port it bound.
+# A value that is not an integer is ignored with a warning, and 8300 is used.
 # Default: 8300
 port = 8300
 
@@ -1924,7 +1949,8 @@ live_temp_check = warn
 # ---------------------------------------------------------------------------
 # Read by the crontab step of install.sh and upgrade.sh
 # (safe_overwrite_crontab in team/scripts/lib/safe_overwrite.sh, through
-# scripts/install-crontab.sh). Kanban-wide only.
+# scripts/install-crontab.sh), by scripts/install-pseudocron.sh and by
+# upgrade.sh's backup pruning. Kanban-wide only.
 [install]
 
 # crontab_backups_keep: how many crontab backups to keep in $HOME. Before
@@ -1937,3 +1963,28 @@ live_temp_check = warn
 # naming the sed edit that fixes it, and the crontab is left unchanged.
 # Accepted: a whole number of 1 or more. Default: 10
 crontab_backups_keep = 10
+
+# pseudocron_backups_keep: how many pseudocron.cfg backups to keep in
+# $HOME, counted apart from the crontab backups. Before
+# scripts/install-pseudocron.sh changes pseudocron.cfg it saves the old one
+# as $HOME/.pseudocron.cfg.before-install-YYYYMMDD-HHMMSS.bak; then only the
+# newest pseudocron_backups_keep of those files are kept and older ones are
+# deleted. Files you copied or renamed by hand are never deleted. A value
+# that is not a whole number of 1 or more is refused dual-channel, naming
+# the sed edit that fixes it, and pseudocron.cfg is left unchanged.
+# Accepted: a whole number of 1 or more. Default: 10
+pseudocron_backups_keep = 10
+
+# upgrade_backups_keep: how many pre-upgrade backup tarballs of this kanban
+# root to keep in $HOME. Every upgrade.sh run (without --no-backup) writes
+# $HOME/pgai-kanban-backup-YYYYMMDD-HHMMSS.tar.gz, mode 600 because it holds
+# the secrets file. Once an upgrade has stamped VERSION, only the newest
+# upgrade_backups_keep of those tarballs whose first entry is this root's
+# directory are kept and older ones are deleted; a failed upgrade prunes
+# none, and another root's tarballs and files you renamed by hand are never
+# deleted. A run that ends before its deposit starts removes the tarball it
+# made, since it changed nothing. A value that is not a whole number of 1 or more is refused
+# dual-channel, naming the sed edit that fixes it, no tarball is deleted
+# and the upgrade still finishes.
+# Accepted: a whole number of 1 or more. Default: 3
+upgrade_backups_keep = 3

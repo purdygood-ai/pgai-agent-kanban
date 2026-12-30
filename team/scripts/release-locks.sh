@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # team/scripts/release-locks.sh
 # CLI verb: list every advisory-flock lock file under the kanban root's
-# locks/ directory and each project's own projects/<name>/locks/ folder
-# (where the operator inbox lock lives) with its provenance and a
+# locks/ directory, each project's own projects/<name>/locks/ folder
+# (where the operator inbox lock lives) and the pseudocron scheduler's
+# locks/scheduler/pseudocron.lock with its provenance and a
 # held/held-elsewhere/stale/unparseable verdict, or release one named lock.
 #
 # Usage:
@@ -13,8 +14,11 @@
 #                                              from the recorded acquired_at,
 #                                              never the mtime), a held
 #                                              verdict against the stale
-#                                              threshold, its provenance,
-#                                              and its liveness verdict.
+#                                              threshold (none for the
+#                                              scheduler's lock, held for
+#                                              as long as it runs), its
+#                                              provenance, and its
+#                                              liveness verdict.
 #   release-locks.sh --release NAME           Release the named lock.
 #   release-locks.sh --release NAME --force   Signal the live holder (its
 #                                              recorded pid) so it releases
@@ -54,8 +58,8 @@
 #   Live holder: refused (release_locks.holder_alive, exit 4) naming the
 #   holder's holder, pid, op and task; the file is left in place. With
 #   --force the record is re-read first: if the lock changed hands since it
-#   was read (the holder let go and another chain took it), nobody is
-#   signalled. Otherwise the holder is sent SIGTERM and this waits up to
+#   was read (the holder let go and removed the file, or another chain took
+#   it), nobody is signalled. Otherwise the holder is sent SIGTERM and this waits up to
 #   twice kill_grace_seconds ([wake] in kanban.cfg, or the
 #   KILL_GRACE_SECONDS override; default 30) plus 10 seconds for its own
 #   exit path to release the lock -- a stopping wake first stops its
@@ -65,8 +69,8 @@
 #   descriptor keeps it held after the holder exits. A live holder's file is
 #   never replaced or removed.
 #
-# Read-only by default: with no --release flag, this script only reads $KANBAN_ROOT/locks/*.lock and
-# $KANBAN_ROOT/projects/*/locks/*.lock files.
+# Read-only by default: with no --release flag, this script only reads $KANBAN_ROOT/locks/*.lock,
+# $KANBAN_ROOT/projects/*/locks/*.lock and $KANBAN_ROOT/locks/scheduler/pseudocron.lock files.
 #
 # Exit codes:
 #   0  listing printed, or release succeeded (including a no-op re-release
@@ -173,9 +177,6 @@ if argparse_has help; then
     print_usage_and_exit 0 "$_USAGE_TEXT"
 fi
 
-# Reject any flag not in the declared vocabulary.
-operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
-
 # ---------------------------------------------------------------------------
 # release-locks is not project-scoped -- locks/ is a single kanban-root-wide
 # directory shared by every project's wake, repo, and OVERWATCH
@@ -201,6 +202,10 @@ if { argparse_missing release || argparse_has release; } && [[ -z "${_release_va
     # CENSUS-ANCHOR: release-locks-cli-release-required-01
     exit 1
 fi
+
+# Reject any flag not in the declared vocabulary.  The --release refusal
+# above runs first, so a bare --release keeps its own words and error key.
+operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
 
 # Exit codes pass through: 2 ambiguous, 3 not found, 4 live holder, 5 live
 # holder not released.

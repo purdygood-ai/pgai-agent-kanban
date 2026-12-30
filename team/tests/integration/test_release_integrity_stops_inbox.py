@@ -23,6 +23,12 @@ writes exactly one inbox entry, after the HALT. With the inbox write forced
 to fail (``operator-inbox.md`` is a directory) each stop keeps its exit
 status and HALT body and narrates the failed write.
 
+A failing pre-squash or pre-tag hook committed on the RC branch is named by
+its repository path, the RC branch and the dev tree in its remedy, its
+``Cause(s):`` line, its inbox entry and its HALT, never by the removed copy
+that ran; the printed checkout and commit, run around a fix, let the release
+ship.
+
 The kanban root is a sandbox: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH
 name it, PGAI_AGENT_KANBAN_TEMP_DIR is inside it, and PGAI_PROJECT_ROOT and
 PGAI_TASKS_DIR are cleared. Its scripts/ and pgai_agent_kanban/ link to this
@@ -234,8 +240,8 @@ def _unwrapped(text: str) -> str:
 
 
 def _without_timestamp(halt_body: str) -> str:
-    """The HALT body minus its first (timestamp) line."""
-    return "\n".join(halt_body.splitlines()[1:])
+    """The HALT body minus its first (timestamp) line, with each commit id a remedy names read as COMMIT."""
+    return re.sub(r"\b[0-9a-f]{12,40}\b", "COMMIT", "\n".join(halt_body.splitlines()[1:]))
 
 
 def _contract(output: str, key: str) -> tuple:
@@ -356,8 +362,9 @@ def test_integrity_stop_keeps_its_exit_and_halt_when_the_inbox_write_fails(tmp_p
     halt_ok, halt = lane_ok.halt_body(), lane.halt_body()
     assert (halt is None) == (halt_ok is None) == (not stop.halts), _out(result)
     if stop.halts:
-        # Same body apart from the timestamp line; the sandbox paths differ
-        # only by the ok/broken directory.
+        # Same body apart from the timestamp line and the commit ids (each
+        # lane makes its own commits); the sandbox paths differ only by the
+        # ok/broken directory.
         assert _without_timestamp(halt).replace("/broken/", "/ok/") == _without_timestamp(halt_ok), halt
         assert "## HALT Event" in lane.release_state()
     assert lane.git("tag", "--list") == ""
@@ -388,3 +395,70 @@ def test_integrity_stop_keeps_its_exit_and_halt_when_the_inbox_write_fails(tmp_p
         warning = result.stderr.index("WARNING: the operator inbox")
         assert result.stderr.index(f"error:   {stop.key}") < warning, _out(result)
         assert warning < result.stderr.index("HALT: scripts/cm/release.sh stopped."), _out(result)
+
+
+_UNHALT = _SCRIPTS / "unhalt.sh"
+
+
+@pytest.mark.parametrize(
+    ("phase", "key"),
+    [
+        pytest.param("pre-squash", "cm-release.trigger-4.pre-squash-hook-failed", id="pre-squash-hook"),
+        pytest.param("pre-tag", "cm-release.hook-failure.cm-release-pre-tag", id="pre-tag-hook"),
+    ],
+)
+def test_a_failed_hook_read_from_the_rc_branch_names_its_repository_path_and_ships_once_fixed_there(
+    tmp_path, phase, key
+):
+    lane = _Lane(tmp_path)
+    with (lane.proj / "project.cfg").open("a", encoding="utf-8") as cfg:
+        cfg.write("\n[hooks]\nallow_in_repo_hooks = true\n")
+    lane.open_rc_with_work()
+    in_repo = f".pgai/hooks/cm-release-{phase}.sh"
+    hook = lane.dev / in_repo
+    lane.git("checkout", "-q", _RC)
+    hook.parent.mkdir(parents=True)
+    hook.write_text("#!/bin/sh\necho 'hook check failed'\nexit 3\n", encoding="utf-8")
+    hook.chmod(0o755)
+    lane.git("add", "--", in_repo)
+    lane.git("commit", "-q", "-m", "add the hook")
+    lane.git("checkout", "-q", _MAIN)
+
+    result = lane.run(_RELEASE, "--project", _PROJECT)
+
+    assert result.returncode == 1, _out(result)
+    _, remedy = _contract(result.stderr, key)
+    lines = result.stderr.splitlines()
+    cause = lines[next(at for at, line in enumerate(lines) if line.endswith("Cause(s):")) + 1]
+    (entry,) = _inbox_entries(lane.inbox())
+    texts = [remedy, cause, _unwrapped(entry)]
+    halt = lane.halt_body()
+    assert (halt is not None) == (phase == "pre-squash"), halt
+    if halt is not None:
+        assert f"# remedy:  {remedy}\n" in halt, halt
+        texts.append(halt)
+    for text in texts:
+        for name in (in_repo, _RC, str(lane.dev), "committed"):
+            assert name in text, text
+        assert str(lane.root / "tmp") not in text and "cm-release-hook" not in text, text
+    assert not list((lane.root / "tmp").rglob("cm-release-hook*")), "the copy of the hook is removed"
+
+    # The printed steps, followed with the hook fixed, let the release ship.
+    if halt is not None:
+        unhalted = lane.run(_UNHALT, "--project", _PROJECT)
+        assert unhalted.returncode == 0, _out(unhalted)
+    for command in (r"git -C \S+ checkout \S+", r"git -C \S+ commit -m '[^']*' -- \S+"):
+        if "commit" in command:
+            hook.write_text("#!/bin/sh\necho 'hook check passed'\n", encoding="utf-8")
+        step = subprocess.run(
+            ["bash", "-c", re.search(command, remedy).group(0)],
+            capture_output=True,
+            text=True,
+            env=lane.env,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        assert step.returncode == 0, f"{step.stdout}\n{step.stderr}"
+    shipped = lane.run(_RELEASE, "--project", _PROJECT)
+    assert shipped.returncode == 0, _out(shipped)
+    assert lane.git("tag", "--list") == f"ai_{_VERSION}"

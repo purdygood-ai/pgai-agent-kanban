@@ -15,13 +15,20 @@
 #     recorded, deliberate exclusion (see that file's "Recorded exclusions"
 #     note) — every step it documents happens before an install exists.
 #
+# The shipped skills are not listed here: the lint reads every *.md page, at
+# any depth, of each skills/<provider>/<name>/ folder holding a SKILL.md,
+# because install.sh lays down every file of such a folder for an assistant,
+# which runs the commands they name.
+#
 # Folding this list into docs-manifest.txt would either break its
 # documented closure rule (root documents are not under docs/) or
 # contradict its own recorded exclusion (docker.md); this lint keeps its
 # own scan-set source instead of bending that file's stated purpose.
 #
-# These four are the documents a stranger reads first — the project's
-# public claim surface outside the install-manifest boundary.
+# These four are the documents a stranger reads first, outside the
+# install-manifest boundary. The skills name optional hook files a project
+# may add (`.../cm-release-pre-tag.sh`); those are written with a
+# placeholder path so the lint does not look for them in this tree.
 #
 # Format: one path per line, relative to the repository root (not docs/).
 # Blank lines and `#`-prefixed comments are ignored, same as

@@ -111,6 +111,7 @@ class ArchiveSandbox:
         self.project_root = self.root / "projects" / project
         for sub in ("bugs", "priority", "requirements", "tasks/queues", "logs/training"):
             (self.project_root / sub).mkdir(parents=True, exist_ok=True)
+        (self.root / "locks").mkdir(exist_ok=True)  # as install.sh makes it
         (self.project_root / "project.cfg").write_text(
             f"[project]\nproject_name = {project}\nworkflow_type = release\n", encoding="utf-8"
         )

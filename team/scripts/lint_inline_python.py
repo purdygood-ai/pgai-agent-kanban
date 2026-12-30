@@ -30,11 +30,12 @@ repository root; a default scan file that does not exist is skipped). A
 file is a test file, and is skipped, when any directory between the scan
 directory and the file is named ``tests`` or ``test``.
 
-Two shapes count as one inline-Python BLOCK each:
+Three shapes count as one inline-Python BLOCK each:
 
   1. A heredoc fed to a Python interpreter reading its program from stdin:
-     ``python3 - [args] <<'PY'``, ``python3 /dev/stdin [args] <<'PY'`` or
-     ``python3 <<'PY'``. The command may be
+     ``python3 - [args] <<'PY'``, ``python3 /dev/stdin [args] <<'PY'``,
+     ``python3 <<'PY'``, or a heredoc opened on a line whose pipe leads to
+     such an interpreter (``cat <<'PY' | python3 -``). The command may be
      spread across backslash-continued lines (``python3 - \\`` followed by
      argument lines and a ``<<'PY'`` line), and the interpreter may carry a
      path prefix or a version suffix (``/usr/bin/python3.11``). Its PYTHON
@@ -42,11 +43,20 @@ Two shapes count as one inline-Python BLOCK each:
      A heredoc fed to anything else (``cat > file.py <<'PY'``, a Python
      script given as a file argument reading data on stdin) is not counted,
      but its body is skipped so text inside it is never mistaken for code.
-  2. A ``python3 -c <program>`` invocation. Its PYTHON LINES are the lines
-     of the program string with leading and trailing blank lines removed,
-     minimum 1 (a one-liner, or a program passed in a variable, is 1 line).
+     A `<<` inside an arithmetic expression (``$(( 1 << bits ))``) or after
+     the `#` that starts a comment is not a heredoc opener.
+  2. A ``python3 -c <program>`` invocation, the ``c`` alone or ending an
+     option cluster (``-Ic``, ``-Bc``), the options possibly on continued
+     lines. Its PYTHON LINES are the lines of the program string with
+     leading and trailing blank lines removed, minimum 1 (a one-liner, or a
+     program passed in a variable, is 1 line).
+  3. A here-string fed to a Python interpreter (``python3 <<< '<program>'``),
+     its PYTHON LINES counted as for ``-c``.
 
 Comment-only lines (first non-blank character ``#``) are never scanned.
+
+A heredoc whose closing delimiter line never comes is reported as
+``unterminated-heredoc``: everything after its opener was read as its body.
 
 THE ALLOWLIST AND THE RATCHET RULE
 ----------------------------------
@@ -82,7 +92,8 @@ OUTPUT
 One narration line per finding, then a totals line:
 
     lint_inline_python: totals: <N> file(s) scanned, <B> block(s)
-    (<H> heredoc, <C> python3 -c), <L> python line(s); <F> finding(s)
+    (<H> heredoc, <C> python3 -c, <S> here-string), <L> python line(s);
+    <F> finding(s)
 
 ``--findings-file PATH`` writes the findings as a JSON array (one object per
 finding, keys ``lint``, ``severity``, ``kind``, ``file``, ``line``,
@@ -140,19 +151,48 @@ RUN_COMMAND = "python3 team/scripts/lint_inline_python.py"
 # from matching.
 _INTERP = r"(?<![\w.-])(?:[\w./${}-]*/)?python3?(?:\.\d+)?(?![\w.-])"
 
+# What separates the words of one command: blanks, or a backslash line
+# continuation (the -c search reads the raw text of a continued command).
+_SEP = r"(?:[ \t]|\\\n)+"
+
+# An interpreter option cluster that names neither -c nor -m (``-I``, ``-Bu``).
+_OPTS = r"(?:" + _SEP + r"-(?![A-Za-z]*[cm])[A-Za-z]+)*"
+
 # Interpreter reading its program from stdin: options other than -c/-m, then
 # a lone `-`, an explicit /dev/stdin or /dev/fd/0, or straight into a heredoc
 # opener.
 _STDIN_INVOCATION_RE = re.compile(
-    _INTERP + r"(?:[ \t]+-(?![cm](?:\s|$))[A-Za-z]+)*" + r"(?:[ \t]+(?:-|/dev/stdin|/dev/fd/0)(?=\s|$)|[ \t]*(?=<<))"
+    _INTERP + _OPTS + r"(?:[ \t]+(?:-|/dev/stdin|/dev/fd/0)(?=\s|$)|[ \t]*(?=<<))"
 )
 
-# Interpreter given its program inline with -c.
-_DASH_C_RE = re.compile(_INTERP + r"(?:[ \t]+-(?![cm](?:\s|$))[A-Za-z]+)*[ \t]+-c[ \t]+")
+# A pipe into an interpreter reading its program from stdin: what a heredoc
+# opened earlier on the line (``cat <<'PY' | python3 -``) feeds it.
+_PIPED_STDIN_RE = re.compile(
+    r"(?<!\|)\|(?!\|)[ \t]*"
+    + _INTERP
+    + _OPTS
+    + r"(?:[ \t]+(?:-|/dev/stdin|/dev/fd/0)(?=\s|$)|(?=[ \t]*(?:$|[;&|)<>])))"
+)
+
+# Interpreter given its program inline with -c, alone or ending an option
+# cluster (``-c``, ``-Ic``, ``-Bc``), the options possibly on continued lines.
+_DASH_C_RE = re.compile(_INTERP + _OPTS + _SEP + r"-[A-Zabd-ln-z]*c" + _SEP)
+
+# Interpreter given its program as a here-string: ``python3 <<< '...'``,
+# ``python3 - <<< "$prog"``.
+_HERE_STRING_RE = re.compile(_INTERP + _OPTS + r"(?:" + _SEP + r"-)?[ \t]*<<<[ \t]*")
 
 # Heredoc opener: `<<` or `<<-` (never the `<<<` here-string), then a
 # delimiter word that is bare, quoted, or backslash-escaped.
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([A-Za-z_][\w]*)|([A-Za-z_][\w]*))")
+
+# An arithmetic expression, ``(( ... ))`` or ``$(( ... ))``, with one level of
+# parentheses inside: a `<<` in it is a shift, not a heredoc.
+_ARITHMETIC_RE = re.compile(r"\(\((?:[^()]|\([^()]*\))*\)\)")
+
+# The characters that end a bash word: a `#` right after one of them, or at
+# the start of a line, starts a comment.
+_WORD_BREAK_CHARS = frozenset(" \t\n|&;()<>")
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +203,7 @@ _HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|
 class Block(NamedTuple):
     """One inline-Python block found in a file."""
 
-    kind: str  # "heredoc" or "dash-c"
+    kind: str  # "heredoc", "dash-c" or "here-string"
     line: int  # 1-based line of the invocation / opener
     python_lines: int
     unquoted_delimiter: bool = False
@@ -171,10 +211,11 @@ class Block(NamedTuple):
 
 
 class FileCounts(NamedTuple):
-    """Per-file totals."""
+    """Per-file totals, and the lines of any heredoc whose end was never found."""
 
     rel_path: str
     blocks: list[Block]
+    unterminated: tuple[int, ...] = ()
 
     @property
     def block_count(self) -> int:
@@ -273,9 +314,48 @@ def _program_line_count(program: str) -> int:
     return max(1, len(lines))
 
 
+def _blank_shifts_and_comments(logical: str) -> str:
+    """*logical* with arithmetic expressions and comments blanked (newlines kept).
+
+    A `<<` inside ``(( ))`` is a shift and one after a comment's `#` is
+    text; neither opens a heredoc. As in bash, a `#` outside quotes starts a
+    comment only at the start of a word.
+    """
+    chars = list(_ARITHMETIC_RE.sub(lambda m: " " * len(m.group(0)), logical))
+    quote = ""
+    i = 0
+    while i < len(chars):
+        c = chars[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c == "\\":
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or chars[i - 1] in _WORD_BREAK_CHARS):
+            while i < len(chars) and chars[i] != "\n":
+                chars[i] = " "
+                i += 1
+            continue
+        i += 1
+    return "".join(chars)
+
+
 def scan_text(text: str) -> list[Block]:
     """Return every inline-Python block in a bash script's *text*."""
+    return _scan(text)[0]
+
+
+def _scan(text: str) -> tuple[list[Block], list[int]]:
+    """Every inline-Python block in a bash script's *text*, and the 1-based
+    lines of the heredoc openers whose closing delimiter never comes."""
     blocks: list[Block] = []
+    unterminated: list[int] = []
     n = len(text)
     pos = 0
     while pos < n:
@@ -310,6 +390,22 @@ def scan_text(text: str) -> list[Block]:
             if c_end > end:
                 end = _line_end(text, c_end)
 
+        # A here-string hands the interpreter its program the same way.
+        for hs in _HERE_STRING_RE.finditer(text, pos, end):
+            if any(s <= hs.start() < e for s, e in program_spans):
+                continue
+            h_start, h_end = _find_program_end(text, hs.end())
+            blocks.append(
+                Block(
+                    kind="here-string",
+                    line=text.count("\n", 0, hs.start()) + 1,
+                    python_lines=_program_line_count(text[h_start:h_end]),
+                )
+            )
+            program_spans.append((h_start, h_end))
+            if h_end > end:
+                end = _line_end(text, h_end)
+
         # Masked logical command: program text blanked (newlines kept so
         # offsets still map to lines), continuation backslash-newlines joined.
         chars = list(text[pos:end])
@@ -318,15 +414,20 @@ def scan_text(text: str) -> list[Block]:
                 if chars[k - pos] != "\n":
                     chars[k - pos] = " "
         logical = "".join(chars)
-        logical_joined = re.sub(r"\\\n", "  ", logical)
+        logical_joined = _blank_shifts_and_comments(re.sub(r"\\\n", "  ", logical))
 
         body_pos = end + 1
         prev_opener_end = 0
-        for hm in _HEREDOC_RE.finditer(logical_joined):
+        openers = list(_HEREDOC_RE.finditer(logical_joined))
+        for index, hm in enumerate(openers):
             dash, sq, dq, esc, bare = hm.groups()
             delimiter = sq or dq or esc or bare
             quoted = bare is None
-            is_python = _STDIN_INVOCATION_RE.search(logical_joined, prev_opener_end, hm.start() + 2) is not None
+            next_opener = openers[index + 1].start() if index + 1 < len(openers) else len(logical_joined)
+            is_python = (
+                _STDIN_INVOCATION_RE.search(logical_joined, prev_opener_end, hm.start() + 2) is not None
+                or _PIPED_STDIN_RE.search(logical_joined, hm.end(), next_opener) is not None
+            )
             prev_opener_end = hm.end()
 
             # Walk the body to its closing delimiter line.
@@ -346,6 +447,7 @@ def scan_text(text: str) -> list[Block]:
                 cursor = lend + 1
             if not closed:
                 cursor = n
+                unterminated.append(text.count("\n", 0, pos + hm.start()) + 1)
             if is_python:
                 blocks.append(
                     Block(
@@ -360,7 +462,7 @@ def scan_text(text: str) -> list[Block]:
 
         pos = max(body_pos, end + 1)
     blocks.sort(key=lambda b: b.line)
-    return blocks
+    return blocks, unterminated
 
 
 def scan_file(path: Path) -> list[Block]:
@@ -406,7 +508,8 @@ def measure(
             seen.add(extra.resolve())
     for p in paths:
         rel = _rel(p, root)
-        counts = FileCounts(rel_path=rel, blocks=scan_file(p))
+        blocks, unterminated = _scan(p.read_text(encoding="utf-8", errors="replace"))
+        counts = FileCounts(rel_path=rel, blocks=blocks, unterminated=tuple(unterminated))
         if verbose:
             print(f"  [inline-python] {rel}: {counts.block_count} block(s), {counts.line_count} line(s)")
         results.append(counts)
@@ -538,6 +641,22 @@ def compare(
                         remedy=f"{RUN_COMMAND} --emit-allowlist",
                     )
                 )
+        for opener in r.unterminated:
+            findings.append(
+                Finding(
+                    kind="unterminated-heredoc",
+                    file=r.rel_path,
+                    line=opener,
+                    summary=(
+                        f"{r.rel_path}:{opener} opens a heredoc whose closing delimiter line never "
+                        "comes, so nothing after it in the file could be scanned"
+                    ),
+                    remedy=(
+                        f"end the heredoc opened at {r.rel_path}:{opener} with its delimiter alone on a "
+                        f"line, then re-run: {RUN_COMMAND}"
+                    ),
+                )
+            )
         for blk in r.blocks:
             if blk.unquoted_delimiter:
                 findings.append(
@@ -583,7 +702,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lint_inline_python",
         description=(
-            "Ratchet lint: count inline Python (python3 heredocs and python3 -c) "
+            "Ratchet lint: count inline Python (python3 heredocs, python3 -c and here-strings) "
             f"in non-test bash under {DEFAULT_SCAN_DIR} plus each scan file "
             f"(default {', '.join(DEFAULT_SCAN_FILES)}) and compare each file "
             "against the per-file allowlist. Quality class: always exits 0."
@@ -692,11 +811,12 @@ def main(argv: list[str] | None = None) -> int:
 
     heredocs = sum(1 for r in results for b in r.blocks if b.kind == "heredoc")
     dash_c = sum(1 for r in results for b in r.blocks if b.kind == "dash-c")
+    here_strings = sum(1 for r in results for b in r.blocks if b.kind == "here-string")
     total_lines = sum(r.line_count for r in results)
     print(
         f"lint_inline_python: totals: {len(results)} file(s) scanned, "
-        f"{heredocs + dash_c} block(s) ({heredocs} heredoc, {dash_c} python3 -c), "
-        f"{total_lines} python line(s); {len(findings)} finding(s)"
+        f"{heredocs + dash_c + here_strings} block(s) ({heredocs} heredoc, {dash_c} python3 -c, "
+        f"{here_strings} here-string), {total_lines} python line(s); {len(findings)} finding(s)"
     )
 
     if findings:

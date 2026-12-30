@@ -677,5 +677,54 @@
     "file": "docker/claude-abliterated/Dockerfile",
     "justification": "the image's own container user home: useradd --create-home gives the in-image kanban account its home under /home, and usermod must move a renamed account to that same path; it names no operator's host account",
     "line_hint": 109
+  },
+  {
+    "class": "provenance",
+    "content_hash": "c3806eda6d09",
+    "file": "team/tests/fixtures/chain_lane.py",
+    "justification": "usage example in a fixture docstring: the wake's queue reads only task IDs shaped ROLE-YYYYMMDD-NNN-slug, and the role prefix picks the queue and agent, so the example needs an ID of that shape to work; it is an illustrative value, not a citation",
+    "line_hint": 10
+  },
+  {
+    "class": "provenance",
+    "content_hash": "b6fe7308cee0",
+    "file": "team/tests/fixtures/coder_queue_lane.py",
+    "justification": "usage example in a fixture docstring: the wake's queue reads only task IDs shaped ROLE-YYYYMMDD-NNN-slug, and the role prefix picks the queue and agent, so the example needs an ID of that shape to work; it is an illustrative value, not a citation",
+    "line_hint": 9
+  },
+  {
+    "class": "provenance",
+    "content_hash": "fef8b9150d4e",
+    "file": "team/tests/fixtures/coder_queue_lane.py",
+    "justification": "usage example in a fixture docstring: the wake's queue reads only task IDs shaped ROLE-YYYYMMDD-NNN-slug, and the role prefix picks the queue and agent, so the example needs an ID of that shape to work; it is an illustrative value, not a citation",
+    "line_hint": 10
+  },
+  {
+    "class": "provenance",
+    "content_hash": "0e6099a6f93a",
+    "file": "team/tests/fixtures/dispatch_root.py",
+    "justification": "usage example in a fixture docstring: the wake's queue reads only task IDs shaped ROLE-YYYYMMDD-NNN-slug, and the role prefix picks the queue and agent, so the example needs an ID of that shape to work; it is an illustrative value, not a citation",
+    "line_hint": 10
+  },
+  {
+    "class": "provenance",
+    "content_hash": "eee3bbfa209a",
+    "file": "team/tests/fixtures/git_lane.py",
+    "justification": "usage example in a fixture docstring: the wake's queue reads only task IDs shaped ROLE-YYYYMMDD-NNN-slug, and the role prefix picks the queue and agent, so the example needs an ID of that shape to work; it is an illustrative value, not a citation",
+    "line_hint": 10
+  },
+  {
+    "class": "provenance",
+    "content_hash": "4808dbff8002",
+    "file": "team/tests/fixtures/git_lane.py",
+    "justification": "usage example in a fixture docstring: the wake's queue reads only task IDs shaped ROLE-YYYYMMDD-NNN-slug, and the role prefix picks the queue and agent, so the example needs an ID of that shape to work; it is an illustrative value, not a citation",
+    "line_hint": 11
+  },
+  {
+    "class": "provenance",
+    "content_hash": "4c7cb6ddc5b8",
+    "file": "team/tests/fixtures/git_lane.py",
+    "justification": "usage example in a fixture docstring: the wake's queue reads only task IDs shaped ROLE-YYYYMMDD-NNN-slug, and the role prefix picks the queue and agent, so the example needs an ID of that shape to work; it is an illustrative value, not a citation",
+    "line_hint": 12
   }
 ]

@@ -68,11 +68,13 @@ if [[ -z "${_project_raw}" ]]; then
     # BLOCK-WORTHY (docs/blocking-site-census.md): a version boundary names a
     # different release in every project's version space, so a campaign
     # without a named project has no target to resolve against -- an
-    # invariant-by-design stop, not a judgement call.
+    # invariant-by-design stop, not a judgement call. The remedy names the
+    # only registered project, else is --help: clearing writes.
+    source "${_UNDEFER_LIB_DIR}/project_paths.sh"
     pgai_emit_error_contract \
         "undefer.project_required" \
-        "undefer.sh: no project named -- a deferral campaign is always per-project." \
-        "Set \$PGAI_PROJECT_NAME to a project registered in projects.cfg, or pass --project directly, e.g. $(printf '%q' "${KANBAN_ROOT}/scripts/undefer.sh") --project pgai-agent-kanban."
+        "undefer.sh: no project named -- a deferral campaign is always per-project. Pass --project or set \$PGAI_PROJECT_NAME.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project writes "" "$(_pp_shell_quote "${KANBAN_ROOT}/scripts/undefer.sh")" --project '{project}')"
     # CENSUS-ANCHOR: undefer-project-required-01
     exit 1
 fi

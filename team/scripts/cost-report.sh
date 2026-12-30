@@ -47,9 +47,13 @@
 #
 # AUTO-AGGREGATION:
 #   If a roll-up the scope needs is missing, older than the newest task
-#   tokens.json it is built from, or still counts a task whose record has
-#   since moved to another day or release, the script invokes
-#   aggregate_tokens.py to rebuild it on demand, then produces the report.
+#   tokens.json it is built from, still counts a task whose record has
+#   since moved to another day or release, holds a task's row with a cost
+#   and no tokens while that task's tokens.json records tokens, or names in
+#   unpriced_models a model the pricing table, changed since the roll-up was
+#   written, now lists while a task's tokens.json still has tokens on that
+#   model priced from the table, the script invokes aggregate_tokens.py to
+#   rebuild it on demand, then produces the report.
 #   A roll-up is never rebuilt into less than it holds: a task it counts
 #   whose folder has since been purged is carried into the rebuild from the
 #   roll-up's own per-task figures. One that counts such a task without

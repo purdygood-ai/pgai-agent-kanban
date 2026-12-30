@@ -22,10 +22,12 @@
 # pytest lane as PGAI_CONTAINER_IMAGES.
 #
 # Exit codes:
-#   0  = every (engine, flavor) pair built successfully, or narrate-skipped
-#        for a documented environmental reason (engine absent, base-image
-#        registry unreachable) — never a silent pass; also SKIPPED (not
-#        authorized) and "no image selected", where nothing was built
+#   0  = every (engine, flavor) pair built successfully ("PASSED"), or some
+#        ("PARTIAL", naming how many were skipped) or all of them
+#        narrate-skipped for a documented environmental reason (engine
+#        absent, base-image registry unreachable) — never a silent pass;
+#        also SKIPPED (not authorized) and "no image selected", where
+#        nothing was built
 #   1  = a Dockerfile failed to build under a reachable base image -- a
 #        tree defect, not an environmental gap
 #   2  = pytest not installed
@@ -141,6 +143,9 @@ trap cleanup_on_exit EXIT
 # and the helper never affects this runner's own exit code.
 _rcb_release_basetemp_on_exit() {
   gated_runner_pytest_basetemp_cleanup "${_RCB_PYTEST_BASETEMP:-}"
+  # The copy of the pytest output the closing verdict was read from.
+  [[ -n "${_RCB_OUTPUT:-}" ]] && pgai_temp_cleanup "${_RCB_OUTPUT}" >/dev/null 2>&1
+  return 0
 }
 CLEANUP_ON_EXIT_PRE_HOOK=_rcb_release_basetemp_on_exit
 
@@ -163,6 +168,8 @@ source "$SCRIPT_DIR/lib/container_tier.sh"
 
 # shellcheck source=lib/cold_lane_pytest_args.sh
 source "$SCRIPT_DIR/lib/cold_lane_pytest_args.sh"
+# shellcheck source=lib/pp_run_ops.sh
+source "$SCRIPT_DIR/lib/pp_run_ops.sh"
 
 # --- Parse arguments (the container-tier flags --image and
 # --operator-approved are separated out by lib/container_tier.sh first) ---
@@ -235,9 +242,10 @@ Options:
   --help, -h           Show this help
 
 Exit codes:
-  0  = every (engine, flavor) pair built, or narrate-skipped for a
-       documented environmental reason (engine absent, registry unreachable);
-       also SKIPPED (not authorized) or no image selected (nothing built)
+  0  = every (engine, flavor) pair built (PASSED), or some (PARTIAL, with
+       the number skipped) or all of them narrate-skipped for a documented
+       environmental reason (engine absent, registry unreachable); also
+       SKIPPED (not authorized) or no image selected (nothing built)
   1  = a Dockerfile failed to build under a reachable base image
   2  = pytest not installed
   3  = refused: an image name neither declared nor a docker/<flavor>/Dockerfile
@@ -326,22 +334,41 @@ docker_use_session_begin "run-cold-build-tests.sh" "$(IFS=,; echo "${CONTAINER_T
 cd "$REPO_ROOT/team"
 echo "Running cold-build lane in $(pwd)/tests/cold/"
 _RCB_START_EPOCH=$(date +%s)
+# pytest's stdout is also kept in a file under the framework temp root, so
+# the closing line can say what was built; the exit hook removes the file.
+_RCB_OUTPUT="$(pgai_mktemp cold-lane-output)"
 set +e
 # stdin from /dev/null: with capture off, pytest no longer points the
 # tests' stdin there itself.
-python3 -m pytest "${PYTEST_ARGS[@]}" </dev/null
-PYTEST_EXIT=$?
+python3 -m pytest "${PYTEST_ARGS[@]}" </dev/null | tee "${_RCB_OUTPUT}"
+PYTEST_EXIT=${PIPESTATUS[0]}
 set -e
 _RCB_END_EPOCH=$(date +%s)
 echo "Cold-build lane wall-clock runtime: $(( _RCB_END_EPOCH - _RCB_START_EPOCH ))s"
 unset _RCB_START_EPOCH _RCB_END_EPOCH
 
-# Treat exit code 5 (no tests collected / all skipped) as success — every
-# engine absent on this host is a documented environmental condition, not
-# a lane failure, and every skip along the way was already narrated above.
+# A run that built no image is not a pass, and not a failure either: every
+# engine or base image unavailable on this host is a documented
+# environmental condition, and every skip along the way was already
+# narrated above. pytest exits 5 only when it collected nothing; the
+# engine-free cold tests make it exit 0 when every build test skipped, so
+# on exit 0 the deep-verify classifier reads the output: could-not-attempt
+# means no pair was built. Any other verdict's detail names the pairs built
+# and skipped, printed ahead of the closing line: PARTIAL with the number of
+# "[cold-build] SKIP" lines when any pair was skipped, else PASSED.
+_RCB_ALL_SKIPPED_LINE="Cold-build lane: all (engine, flavor) pairs skipped (see narration above) — exit 0"
 if [[ $PYTEST_EXIT -eq 5 ]]; then
-  echo "Cold-build lane: all (engine, flavor) pairs skipped (see narration above) — exit 0"
+  echo "${_RCB_ALL_SKIPPED_LINE}"
   exit 0
+fi
+if [[ $PYTEST_EXIT -eq 0 ]]; then
+  _rcb_verdict=()
+  mapfile -t _rcb_verdict < <(pp_run_ops pgai_agent_kanban.deep_verify.classify 0 "${_RCB_OUTPUT}" || true)
+  if [[ "${_rcb_verdict[0]:-}" == "could-not-attempt" ]]; then
+    echo "${_RCB_ALL_SKIPPED_LINE}"
+    exit 0
+  fi
+  [[ -n "${_rcb_verdict[1]:-}" ]] && echo "Cold-build lane: ${_rcb_verdict[0]}: ${_rcb_verdict[1]}"
 fi
 
 if [[ $PYTEST_EXIT -ne 0 ]]; then
@@ -361,5 +388,10 @@ if [[ $PYTEST_EXIT -ne 0 ]]; then
   exit 1
 fi
 
+_rcb_skipped="$(grep -c '^\[cold-build\] SKIP' "${_RCB_OUTPUT}" || true)"
+if [[ "${_rcb_skipped:-0}" =~ ^[0-9]+$ ]] && (( _rcb_skipped > 0 )); then
+  echo "Cold-build lane PARTIAL: ${_rcb_skipped} (engine, flavor) pair(s) skipped (see narration above) — exit 0"
+  exit 0
+fi
 echo "Cold-build lane PASSED"
 exit 0

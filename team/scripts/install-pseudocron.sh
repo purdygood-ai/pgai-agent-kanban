@@ -35,6 +35,19 @@
 #   jobs of the old tier are dropped, and each dropped line is listed with the
 #   backup path.
 #
+# NOTE on backups:
+#   Every path that writes a pseudocron.cfg backup (the tier-change merge and
+#   the prompted overwrite) then keeps only the newest [install]
+#   pseudocron_backups_keep (kanban.cfg; default 10) files named exactly
+#   $HOME/.pseudocron.cfg.before-install-YYYYMMDD-HHMMSS.bak and deletes the
+#   older ones, printing one line with the counts; copies renamed by hand are
+#   never touched. The count is read before anything is written: a value that
+#   is not a whole number of 1 or more is refused dual-channel
+#   (install_pseudocron.invalid_pseudocron_backups_keep), pseudocron.cfg is
+#   left unchanged, no backup is written or deleted, and the script exits 1.
+#   A write skipped because the content is identical, and --keep-existing,
+#   write and delete no backup.
+#
 # NOTE on pseudocron.env:
 #   pseudocron.env is written only if it does not already exist.  An existing
 #   pseudocron.env is NEVER overwritten — it may contain operator customizations.
@@ -160,6 +173,9 @@ Files written to the kanban root:
                    keeping the operator's lines -- an opt-in line they enabled stays
                    enabled, their own jobs and comments follow the template -- and
                    each old-tier line dropped is listed with the backup path.
+                   Backups are \$HOME/.pseudocron.cfg.before-install-<timestamp>.bak;
+                   only the newest [install] pseudocron_backups_keep (kanban.cfg,
+                   default 10) are kept.
   pseudocron.env   Pre-filled environment variable file consumed by pseudocron.py.
                    Written from team/scripts/pseudocron.env.example only if absent.
                    Existing pseudocron.env is NEVER overwritten (operator customizations).
@@ -348,6 +364,24 @@ _merge_tier_template() {
     --current "$PSEUDOCRON_CFG" --template "$TIER_TEMPLATE" "${_others[@]}" > "$1"
 }
 
+# _resolve_backups_keep
+# Read [install] pseudocron_backups_keep into _PSEUDOCRON_BACKUPS_KEEP before
+# anything is written. Returns 1, the refusal printed on stderr, for a value
+# that is not a whole number of 1 or more (see NOTE on backups).
+_PSEUDOCRON_BACKUPS_KEEP=""
+_resolve_backups_keep() {
+  _PSEUDOCRON_BACKUPS_KEEP="$(_safe_overwrite_pseudocron_backups_keep "$KANBAN_ROOT_ABS")" || return 1
+}
+
+# _prune_pseudocron_backups
+# Keep the newest _PSEUDOCRON_BACKUPS_KEEP pseudocron.cfg backups in $HOME.
+_prune_pseudocron_backups() {
+  local -a _all=()
+  mapfile -t _all < <(_safe_overwrite_pseudocron_backups)
+  _safe_overwrite_prune_backups "$_PSEUDOCRON_BACKUPS_KEEP" pseudocron.cfg pseudocron_backups_keep \
+    "${_all[@]+"${_all[@]}"}"
+}
+
 # _list_dropped_lines <before> <after> <backup>
 # List each job line of <before> that <after> no longer carries, naming <backup>.
 _list_dropped_lines() {
@@ -445,24 +479,42 @@ elif [[ -n "$WAKE_TIER_ARG" && -f "$PSEUDOCRON_CFG" ]]; then
   if cmp -s "$_merged" "$PSEUDOCRON_CFG"; then
     info "pseudocron.cfg already up to date (identical content) — skipping write."
   else
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an invalid [install]
+    # pseudocron_backups_keep, refused dual-channel by
+    # _safe_overwrite_pseudocron_backups_keep, stops the write before any
+    # backup is written or deleted; pseudocron.cfg is left unchanged.
+    # CENSUS-ANCHOR: install-pseudocron-backups-keep-01
+    _resolve_backups_keep || { rm -f -- "$_merged"; exit 1; }
     _bak="${HOME}/.pseudocron.cfg.before-install-$(date +%Y%m%d-%H%M%S).bak"
     cp "$PSEUDOCRON_CFG" "$_bak" || die "Failed to back up existing pseudocron.cfg to $_bak"
     pgai_atomic_write "$PSEUDOCRON_CFG" cat "$_merged" || die "Failed to write pseudocron.cfg; the backup is $_bak"
     ok "pseudocron.cfg updated (tier: $SELECTED_TIER, backup: $_bak)."
     info "Enabled opt-in lines and the operator's own lines are kept."
     _list_dropped_lines "$_bak" "$PSEUDOCRON_CFG" "$_bak"
+    _prune_pseudocron_backups
     unset _bak
   fi
   rm -f -- "$_merged"
   unset _merged
 else
   # No explicit tier (default small) or file does not exist yet:
-  # let safe_overwrite_file prompt the operator if content differs.
+  # let safe_overwrite_file prompt the operator if content differs. It backs
+  # up only an existing, differing file, so only then is the count read
+  # first and the backups pruned after.
+  _cfg_backs_up=false
+  if [[ -f "$PSEUDOCRON_CFG" ]] && ! cmp -s "$TIER_TEMPLATE" "$PSEUDOCRON_CFG"; then
+    _cfg_backs_up=true
+    # BLOCK-WORTHY (docs/blocking-site-census.md): as above, before the
+    # prompted overwrite can back the file up.
+    # CENSUS-ANCHOR: install-pseudocron-backups-keep-02
+    _resolve_backups_keep || exit 1
+  fi
   _cfg_result=0
   safe_overwrite_file "$TIER_TEMPLATE" "$PSEUDOCRON_CFG" || _cfg_result=$?
   case "$_cfg_result" in
     0)
       ok "pseudocron.cfg installed/updated (tier: $SELECTED_TIER)."
+      [[ "$_cfg_backs_up" == "true" ]] && _prune_pseudocron_backups
       ;;
     2)
       warn "pseudocron.cfg not installed (operator declined)."

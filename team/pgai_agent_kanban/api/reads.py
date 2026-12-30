@@ -546,6 +546,7 @@ def get_show(
         if outcome.ok:
             outcome.stderr += document.ambiguity_notice()
             outcome.stderr += document.archived_notice()
+            outcome.stderr += document.encoding_notice()
             outcome.stdout += document.text
         elif outcome.exit_code == 3:
             outcome.stderr += f"show.sh: key not found: {key}\n"
@@ -1157,7 +1158,7 @@ def get_rejected(
         return refused
 
     ctx = OpsContext(kanban_root=request.app.state.api_cfg.kanban_root)
-    result = _read_output_result(ops_read.render_rejected(ctx, project or None))
+    result = _read_output_result(ops_read.render_rejected(ctx, project or None, use_color=False))
     return _unknown_project_refusal(request, "rejected", project, result, warnings) or _make_envelope(
         result, warnings
     )
@@ -1659,7 +1660,10 @@ def get_verdicts(
 
       ``posture`` — ``{"halt_state": "normal"|"halted"|"draining",
       "halt_event": str (present only when halt_state is not "normal" and
-      an event was recorded), "deferred_bugs": {"value": str, "tier": str},
+      an event was recorded), "halt_after_event": str (present only when
+      halt_state is "halted" and the project's own HALT-AFTER is pending
+      beside the HALT: its token, "" when unreadable; it promotes once the
+      HALT is cleared), "deferred_bugs": {"value": str, "tier": str},
       "deferred_bug_level": {"value": str, "tier": str}, "defer_piggyback":
       {"value": str, "tier": str}, "until": {"value": str, "tier": str,
       "campaign_file": str (present only when tier is "campaign file")},
@@ -1715,7 +1719,8 @@ def get_verdicts(
             ``?project=``.
       500 — ``details=true`` and the project's deferral posture does not
             resolve (a malformed DEFER-LOW-BUGS campaign file or an invalid
-            ``[release]`` value): ``detail`` carries the resolver's
+            ``[release]`` value): the body is ``{"detail", "warnings"}``, and
+            ``detail`` carries the resolver's
             dual-channel error/message/remedy block, the refusal
             ``verdict-report.sh --details`` and ``why.sh --details`` print.
 
@@ -1758,9 +1763,12 @@ def get_verdicts(
 
     report = ops_verdict.resolve_verdicts(live_root, [project] if project else registered, details=bool(details))
     if report.details is not None and report.details.posture_error is not None:
-        raise HTTPException(
+        return JSONResponse(
+            content={
+                "detail": f"the deferral posture for '{project}' did not resolve:\n{report.details.posture_error}",
+                "warnings": warnings,
+            },
             status_code=HTTP_INTERNAL_SERVER_ERROR,
-            detail=f"the deferral posture for '{project}' did not resolve:\n{report.details.posture_error}",
         )
     return JSONResponse(content={**ops_verdict.verdicts_json(report), "warnings": warnings}, status_code=200)
 
@@ -1811,10 +1819,13 @@ def get_task_readme(
             — READMEs are task artifacts only, same refusal show-readme.sh
             applies), or the task directory has no README.md file.  The body
             carries ``{"error": "task readme not found", "project", "key",
-            "detail"}`` with show-readme.sh's stderr message in ``detail``.
+            "detail", "warnings"}`` with show-readme.sh's stderr message in
+            ``detail``.
     - 422 — ``project`` or ``key`` contains a path-traversal sequence (``..``,
             ``/``, ``\\\\``, or their URL-encoded forms).  Returned before any
-            path is built or any file is opened.
+            path is built or any file is opened; the body carries
+            ``{"error": "invalid path parameter", "detail", "project", "key",
+            "warnings"}``.
 
     Security — path confinement:
 
@@ -1837,6 +1848,7 @@ def get_task_readme(
                 ),
                 "project": project,
                 "key": key,
+                "warnings": warnings,
             },
             status_code=HTTP_UNPROCESSABLE_ENTITY,
         )
@@ -1871,6 +1883,7 @@ def get_task_readme(
             "project": project,
             "key": key,
             "detail": result.stderr.strip(),
+            "warnings": warnings,
         },
         status_code=404,
     )

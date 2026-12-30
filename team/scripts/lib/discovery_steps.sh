@@ -25,8 +25,10 @@
 #       declines (returns 1, narrating the holder's path) when a bug-type
 #       bundle already pending in requirements/ (## Status not yet a
 #       terminal value -- done or wont-do -- and neither superseded by an
-#       unwind nor stuck behind a finished PM task) would otherwise be
-#       joined by a second one; a stuck bundle is reported instead -- see
+#       unwind, stuck behind a finished PM task, nor stale at or below the
+#       last release -- discovery_items.sh's _disc_retire_stale_bundles
+#       retires a stale one first) would otherwise be joined by a second
+#       one; a stuck bundle is reported instead -- see
 #       _disc_pending_bundle_of_type below. Before declining, it marks
 #       running every item the pending bundle lists that is still open
 #       (_disc_mark_pending_bundle_items), completing a pass that was
@@ -53,7 +55,7 @@
 # functions, except those marked self-sourced)
 # -----------------------------------------------------------------------
 #   team/scripts/lib/project_paths.sh — pp_require_project_context,
-#     pp_last_released_version, pp_prefix_tag, pp_resolve_dev_tree,
+#     pp_last_released_version, pp_prefix_tag, pp_dev_tree_path,
 #     pp_requirements_dir, pp_tasks_dir, pp_bugs_dir, pp_priority_dir,
 #     pp_queue_path, pp_project_root,
 #     pp_max_priorities_per_run, pp_max_minor, pp_max_major, pp_max_patch,
@@ -63,7 +65,7 @@
 #     when _disc_git_tag_exists is undefined (discovery_compute_next_patch
 #     refuses, naming it, if it still is).
 #   team/scripts/lib/discovery_items.sh — _disc_check_bug_id_collisions,
-#     _disc_convert_carried_items, _disc_find_unhandled_items.
+#     _disc_convert_carried_items, _disc_retire_stale_bundles, _disc_find_unhandled_items.
 #   team/scripts/lib/discovery_defer.sh — _disc_bug_deferral_filter (the
 #     bug-step deferral gate discovery_step_bugs applies before bundling).
 #   team/scripts/lib/discovery_state.sh — _disc_write_bundle,
@@ -218,11 +220,14 @@ _disc_bundle_item_shape_ok() {
 #     "wont-do" are terminal and free the slot, and a legacy "superseded"
 #     reads as "wont-do". A bundle with no "## Status" reads as "open" and
 #     holds the slot. Never a backlog marker: those are derived caches.
-#   - A "running" bundle whose "## PM Task" reads DONE or WONT-DO and whose
-#     version is not the Active RC is stuck: nothing will ship it. It does
-#     not hold the slot; each one is reported through the shared emitter
+#   - A "running" bundle whose "## PM Task" reads DONE or WONT-DO, or has no
+#     task folder (deleted or archived: it plans nothing), and whose version
+#     is not the Active RC is stuck: nothing will ship it. It does not hold
+#     the slot; each one is reported through the shared emitter
 #     (discovery.bundle-stuck) with the close.sh command that retires it,
 #     which also lets discovery re-offer the items it left running.
+#   - An "open" bundle at or below Last Released is stale: no pass plans it,
+#     so it never holds the slot (_disc_retire_stale_bundles retires it).
 #
 # [project_name] names the project in the stuck report's remedy (default:
 # the directory holding <requirements_dir>); [tasks_dir] and
@@ -264,6 +269,9 @@ _disc_pending_bundle_of_type() {
             pending)
                 pending="$path"
                 ;;
+            stale)
+                echo "_disc_pending_bundle_of_type: ${path} (version ${pm_task}) is at or below the last release ${pm_state}; it does not hold the slot" >&2
+                ;;
             stuck)
                 stem="$(basename "$path" .md)"
                 # CONVERT (docs/blocking-site-census.md): a report, not a
@@ -275,7 +283,7 @@ _disc_pending_bundle_of_type() {
                 pgai_emit_error_contract \
                     "discovery.bundle-stuck" \
                     "the ${type_slug} bundle ${path} reads '## Status running', but its PM task ${pm_task} is ${pm_state^^} and its version ${version:-(none)} is not the Active RC, so nothing will ship it; discovery no longer counts it as pending, and the items it lists stay running until it is closed." \
-                    "${_DISC_CLOSE_SCRIPT} --project ${project_name} --key ${stem} --state wont-do --note 'PM task ${pm_task} ended ${pm_state^^} without shipping this bundle'" \
+                    "${_DISC_CLOSE_SCRIPT} --project ${project_name} --key ${stem} --state wont-do --note 'PM task ${pm_task} (${pm_state^^}) did not ship this bundle'" \
                     "${project_name}" || true
                 ;;
         esac
@@ -301,7 +309,8 @@ _disc_pending_bundle_of_type() {
 #      branch_prefix in front, e.g. ai_vX.Y.Z; bare vX.Y.Z with no prefix) --
 #      exact match in the project's own dev tree (_disc_git_tag_exists: local
 #      tags, then the project's git_remote_name unless PGAI_GIT_LOCAL_ONLY
-#      is set)
+#      is set). With no dev_tree_path of its own (a document project) no
+#      tag check runs: another repository's tags never take its slots.
 #
 # Last Released is read with --minting (fetches first in the wake's own pass); v0.0.0 starts at v0.0.1.
 #
@@ -329,15 +338,12 @@ discovery_compute_next_patch() {
 
     requirements_dir="$(pp_requirements_dir "$project_name")"
 
-    # Resolve the dev tree path from project.cfg (INI) or PROJECT.cfg (fallback)
-    # once and reuse for all bump-around tag-existence checks.  This ensures
-    # the same git worktree is used here as in pp_last_released_version, so
-    # bump-around works even when invoked from the live install (which has no
-    # .git/ directory).
-    # The documented dev_tree_path chain (pp_resolve_dev_tree): project.cfg
-    # (or PROJECT.cfg), then PGAI_DEV_TREE_PATH, then kanban.cfg [paths].
+    # The project's own dev tree (project.cfg dev_tree_path), resolved once
+    # for every tag check, so bump-around works from the live install (no
+    # .git/). Release tags live only in the project's own repository, so
+    # never the pp_resolve_dev_tree chain; empty means no tag check.
     local _dev_tree
-    _dev_tree="$(pp_resolve_dev_tree "$project_name" 2>/dev/null)" || _dev_tree=""
+    _dev_tree="$(pp_dev_tree_path "$project_name" 2>/dev/null)" || _dev_tree=""
 
     # Release tags carry the project's branch_prefix (pp_prefix_tag's rule).
     local _tag_prefix
@@ -378,8 +384,10 @@ discovery_compute_next_patch() {
         # works when the caller is the live install (no .git directory). The
         # tag is the project's release tag name (branch_prefix + version),
         # the same name release tags with, so a hybrid repo's bare tags from
-        # another lane never take this lane's slot.
-        if _disc_git_tag_exists "${_tag_prefix}${candidate}" "$_dev_tree" "$project_name"; then
+        # another lane never take this lane's slot. Skipped with no dev tree,
+        # where _disc_git_tag_exists would fall back to PGAI_DEV_TREE_PATH
+        # and the current folder's repository.
+        if [[ -n "$_dev_tree" ]] && _disc_git_tag_exists "${_tag_prefix}${candidate}" "$_dev_tree" "$project_name"; then
             continue
         fi
 
@@ -443,6 +451,9 @@ discovery_step_bugs() {
     # Re-file loop detector: collapse live same-defect bugs to one record
     # before the scan, so a closed duplicate is never bundled. Never a gate.
     _disc_close_refile_duplicates "$project_name" "$bugs_dir"
+    # A bug bundle left open at or below the last release is retired and its
+    # running bugs returned to open, before the carried conversion and the scan.
+    _disc_retire_stale_bundles "$project_name" "bugfix" "discovery_step_bugs"
     # Carried bugs: parked on an operator question, never bundled again.
     _disc_convert_carried_items "$project_name" "$bugs_dir" "discovery_step_bugs"
 
@@ -575,7 +586,7 @@ discovery_step_bugs() {
     # A refused write produced nothing: report it and return "nothing
     # bundled" rather than marking items running and logging success (same
     # CONVERT handling as discovery_step_priority's write below).
-    if ! _disc_write_bundle "$bundle_path" "$target_version" "release" "true" "Bug bundle" "$unhandled_files" "BUG"; then
+    if ! _disc_write_bundle "$bundle_path" "$target_version" "$(pp_workflow_type "$project_name")" "true" "Bug bundle" "$unhandled_files" "BUG"; then
         log "discovery_step_bugs: bundle write refused for ${bundle_path}; nothing was bundled and the items stay open"
         return 1
     fi
@@ -645,7 +656,8 @@ discovery_step_priority() {
     local state_dir
     state_dir="$(pp_project_root "$project_name")/.discovery-state"
 
-    # Carried priority items: same conversion as discovery_step_bugs.
+    # Stale priority bundles and carried priority items: as discovery_step_bugs.
+    _disc_retire_stale_bundles "$project_name" "priority" "discovery_step_priority"
     _disc_convert_carried_items "$project_name" "$priority_dir" "discovery_step_priority"
     local unhandled_files
     unhandled_files="$(_disc_find_unhandled_items "$priority_dir" "$priority_backlog" "PRIORITY-" "$state_dir" "$project_name")"
@@ -722,20 +734,12 @@ discovery_step_priority() {
         return 1
     fi
 
-    # Mint governor: refuse to mint a second priority-type bundle while one
-    # is already pending in requirements/. Same defence as
-    # discovery_step_bugs's own governor above, applied to this step's own
-    # category -- a priority item filed after this step already produced
-    # one bundle (still Status: open, not yet queued for PM) would
-    # otherwise mint a second bundle targeting a different patch slot
-    # before the first is even processed.
+    # Mint governor: discovery_step_bugs's own governor above, applied to
+    # priority-type bundles.
     #
-    # CONVERT (docs/blocking-site-census.md): a pass finding the slot
-    # already taken has behaved correctly -- the step declines to bundle
-    # this tick and returns non-zero to its own in-process caller, exactly
-    # as the emptiness/shape checks above already do -- it never creates a
-    # HALT flag, never alters task state, and the next wake retries once the
-    # pending bundle's own ## Status reaches "done".
+    # CONVERT (docs/blocking-site-census.md): the same classification and
+    # reasoning as discovery_step_bugs's governor -- a declined tick, no HALT,
+    # no task-state change; the next wake retries once the slot is free.
     local requirements_dir _pending_priority_bundle
     requirements_dir="$(pp_requirements_dir "$project_name")"
     if _pending_priority_bundle="$(_disc_pending_bundle_of_type "$requirements_dir" "priority" \
@@ -771,7 +775,7 @@ discovery_step_priority() {
     # marking items running and logging success. CONVERT: the refusal is
     # _disc_write_bundle's own; this step only stops claiming work it did
     # not do, and the next wake retries.
-    if ! _disc_write_bundle "$bundle_path" "$target_version" "release" "true" "Priority bundle" "$bundle_files" "PRIORITY"; then
+    if ! _disc_write_bundle "$bundle_path" "$target_version" "$(pp_workflow_type "$project_name")" "true" "Priority bundle" "$bundle_files" "PRIORITY"; then
         log "discovery_step_priority: bundle write refused for ${bundle_path}; nothing was bundled and the items stay open"
         return 1
     fi

@@ -543,8 +543,9 @@ def get_codegraph_callers(
 
     Each hit is a caller at its call site, with ``depth``, ``relation``,
     ``resolved`` and ``via``; ``complete`` is false when a file the graph does
-    not index could add a caller, and ``gap`` says which. Body as for
-    ``/where``.
+    not index could add a caller, and ``gap`` says which. A symbol no indexed
+    file defines answers ``not_indexed``, its known call sites in ``hits``.
+    Body as for ``/where``.
     """
     return _answer(
         request,
@@ -629,7 +630,8 @@ def get_codegraph_tests_for(
     """The REST twin of ``code-graph.sh --project NAME tests-for SYMBOL --json``, through ``query.tests_for``.
 
     Each hit is a ``test`` node that reaches the symbol within ``depth`` call
-    levels. Body as for ``/where``.
+    levels. A symbol no indexed file defines answers ``not_indexed``, the tests
+    known to reach it in ``hits``. Body as for ``/where``.
     """
     return _answer(
         request,

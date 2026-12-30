@@ -1,0 +1,40 @@
+{
+  "recommendation": "ship-with-serious-concerns",
+  "systemic_risk": "high",
+  "summary": "The tax table reload regressed. Findings use the older field set, with an\nIntegrity Damage line in place of Integrity.",
+  "findings": [
+    {
+      "number": 1,
+      "label": "1",
+      "title": "tax rates stay stale after a reload",
+      "heading": "Finding 1: tax rates stay stale after a reload",
+      "level": 3,
+      "body": "**Category:** bug\n**Severity:** high\n**Fix Effort:** small (1-2 CODER tasks)\n**Systemic Risk:** high\n**Regression:** yes\n**Integrity Damage:** yes\n**Filed As:** BUG-9109",
+      "filed_as": "BUG-9109",
+      "filed_by": null,
+      "severity": "high",
+      "category": "bug",
+      "regression": "yes",
+      "integrity": null,
+      "fix_effort": "small",
+      "systemic_risk": "high",
+      "extra": {
+        "integrity_damage": "yes"
+      },
+      "raw": {
+        "category": "bug",
+        "severity": "high",
+        "fix_effort": "small (1-2 CODER tasks)",
+        "systemic_risk": "high",
+        "regression": "yes",
+        "filed_as": "BUG-9109"
+      },
+      "sub_findings": []
+    }
+  ],
+  "raw": {
+    "recommendation": "SHIP-WITH-SERIOUS-CONCERNS",
+    "systemic_risk": "High"
+  },
+  "integration_tests": null
+}

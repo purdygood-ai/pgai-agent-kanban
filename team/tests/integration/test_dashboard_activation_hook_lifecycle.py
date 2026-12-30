@@ -168,7 +168,13 @@ def _private_tmux_server(tmp_path: pathlib.Path) -> Iterator[PrivateTmux]:
         wrapper.write_text(f'#!/usr/bin/env bash\nexec {shlex.quote(real_tmux)} -L {shlex.quote(socket_name)} "$@"\n')
         wrapper.chmod(0o755)
 
+        # A scratch home folder and no HISTFILE: the panes' interactive shells
+        # never read or write the caller's own history.
+        home = tmp_path / "home"
+        home.mkdir()
         env = os.environ.copy()
+        env.pop("HISTFILE", None)
+        env["HOME"] = str(home)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env[_SOCKET_MARKER_ENV] = socket_name
 

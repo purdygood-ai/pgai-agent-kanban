@@ -340,6 +340,41 @@ run_lint_capture() {
 }
 
 # ---------------------------------------------------------------------------
+# Helper: run a quality-class lint with --findings-file and count what it
+# found.  Such a lint exits 0 whatever it finds, so its exit status says only
+# whether it ran; the verdict is read from the findings file instead.  A lint
+# that exits non-zero (a traceback, a usage error) counts as at least one
+# finding, so a lint that could not run never reads as a clean pass.
+#
+# Usage: run_lint_findings VAR_OUT VAR_COUNT <name> <script_path> [args...]
+#
+# Sets VAR_OUT to the lint's combined output and VAR_COUNT to the number of
+# entries in its findings file.
+# ---------------------------------------------------------------------------
+run_lint_findings() {
+  local _out_var="$1"
+  local _count_var="$2"
+  local _name="$3"
+  local _script_path="$4"
+  shift 4
+  local _findings_file _lint_out _lint_exit _count
+  _findings_file="$(pgai_temp_dir)/lint/audit-${_name}-findings.json"
+  mkdir -p "$(dirname "$_findings_file")"
+  rm -f "$_findings_file"
+  run_lint_capture _lint_out _lint_exit "$_script_path" "$@" --findings-file "$_findings_file"
+  # The findings file holds a JSON array; a missing or unreadable one counts 0.
+  _count="$(pp_run_ops pgai_agent_kanban.lib.json_field --file --length "$_findings_file" 2>/dev/null)" \
+    || _count=0
+  [[ "$_count" =~ ^[0-9]+$ ]] || _count=0
+  if [[ "$_lint_exit" -ne 0 ]]; then
+    _lint_out+=$'\n'"$(basename "$_script_path") exited ${_lint_exit}, so it did not finish its check."
+    (( _count > 0 )) || _count=1
+  fi
+  printf -v "$_out_var" '%s' "$_lint_out"
+  printf -v "$_count_var" '%s' "$_count"
+}
+
+# ---------------------------------------------------------------------------
 # Begin writing the results file
 # ---------------------------------------------------------------------------
 cat > "$OUTPUT_FILE" <<HEADER
@@ -370,9 +405,9 @@ echo "  [D01] checking for duplicate function names (lint_lib_function_dedupe.py
 
 D01_BODY=""
 if [[ -f "${SCRIPTS_DIR}/lint_lib_function_dedupe.py" ]]; then
-  D01_OUT=""; D01_EXIT=0
-  run_lint_capture D01_OUT D01_EXIT "${SCRIPTS_DIR}/lint_lib_function_dedupe.py"
-  if [[ "$D01_EXIT" -ne 0 ]]; then
+  D01_OUT=""; D01_COUNT=0
+  run_lint_findings D01_OUT D01_COUNT d01-lib-function-dedupe "${SCRIPTS_DIR}/lint_lib_function_dedupe.py"
+  if [[ "$D01_COUNT" -gt 0 ]]; then
     D01_BODY="Automated check: lint_lib_function_dedupe.py found duplicate lib/ function names.
 
 ${D01_OUT}
@@ -479,9 +514,9 @@ D05_NOTES=()
 
 # Sub-check a: lint_env_bootstrap.py
 if [[ -f "${SCRIPTS_DIR}/lint_env_bootstrap.py" ]]; then
-  D05_BOOTSTRAP_OUT=""; D05_BOOTSTRAP_EXIT=0
-  run_lint_capture D05_BOOTSTRAP_OUT D05_BOOTSTRAP_EXIT "${SCRIPTS_DIR}/lint_env_bootstrap.py"
-  if [[ "$D05_BOOTSTRAP_EXIT" -ne 0 ]]; then
+  D05_BOOTSTRAP_OUT=""; D05_BOOTSTRAP_COUNT=0
+  run_lint_findings D05_BOOTSTRAP_OUT D05_BOOTSTRAP_COUNT d05-env-bootstrap "${SCRIPTS_DIR}/lint_env_bootstrap.py"
+  if [[ "$D05_BOOTSTRAP_COUNT" -gt 0 ]]; then
     D05_ISSUES+=("lint_env_bootstrap.py FINDINGS:")
     while IFS= read -r line; do
       D05_ISSUES+=("  ${line}")
@@ -522,7 +557,6 @@ done < <(
     | grep -v '<user>' \
     | grep -v 'BASH_SOURCE' \
     | grep -Pv '^\s*#' \
-    | head -20 \
     || true
 )
 
@@ -553,9 +587,9 @@ fi
 echo "  [D06] checking --help presence (lint_help_presence.py)..."
 
 if [[ -f "${SCRIPTS_DIR}/lint_help_presence.py" ]]; then
-  D06_OUT=""; D06_EXIT=0
-  run_lint_capture D06_OUT D06_EXIT "${SCRIPTS_DIR}/lint_help_presence.py"
-  if [[ "$D06_EXIT" -ne 0 ]]; then
+  D06_OUT=""; D06_COUNT=0
+  run_lint_findings D06_OUT D06_COUNT d06-help-presence "${SCRIPTS_DIR}/lint_help_presence.py"
+  if [[ "$D06_COUNT" -gt 0 ]]; then
     write_directive "D06" "Every script ships --help" "FINDINGS" "$D06_OUT"
   else
     write_directive "D06" "Every script ships --help" "PASS" "$D06_OUT"
@@ -617,24 +651,14 @@ fi
 # ===========================================================================
 # D08 — Comments describe behavior, never process history
 # ===========================================================================
-# Automated: lint_hygiene.py --classes provenance. The hygiene lint is a
-# quality-class scan that always exits 0 -- findings are reported, never a
-# reason to fail a build (see lint_hygiene.py's own "Exit codes" notes) --
-# so the verdict here is read from the --findings-file's finding count
-# rather than the process exit code, unlike the other run_lint_capture
-# call sites in this script that key off a coarse pass/fail exit.
+# Automated: lint_hygiene.py --classes provenance, read through its
+# findings file like every lint the audit runs (run_lint_findings).
 echo "  [D08] checking comment provenance (lint_hygiene.py --classes provenance)..."
 
 if [[ -f "${SCRIPTS_DIR}/lint_hygiene.py" ]]; then
-  D08_OUT=""; D08_EXIT=0
-  D08_FINDINGS_FILE="$(pgai_temp_dir)/lint/audit-d08-hygiene-findings.json"
-  mkdir -p "$(dirname "$D08_FINDINGS_FILE")"
-  run_lint_capture D08_OUT D08_EXIT "${SCRIPTS_DIR}/lint_hygiene.py" \
-    --classes provenance --findings-file "$D08_FINDINGS_FILE"
-  # The findings file holds a JSON array; a missing or unreadable one counts 0.
-  D08_FINDING_COUNT="$(pp_run_ops pgai_agent_kanban.lib.json_field --file --length "$D08_FINDINGS_FILE" 2>/dev/null)" \
-    || D08_FINDING_COUNT=0
-  if [[ "$D08_FINDING_COUNT" -gt 0 ]]; then
+  D08_OUT=""; D08_COUNT=0
+  run_lint_findings D08_OUT D08_COUNT d08-hygiene "${SCRIPTS_DIR}/lint_hygiene.py" --classes provenance
+  if [[ "$D08_COUNT" -gt 0 ]]; then
     write_directive "D08" "Comments describe behavior" "FINDINGS" "$D08_OUT"
   else
     write_directive "D08" "Comments describe behavior" "PASS" "$D08_OUT"
@@ -739,7 +763,7 @@ done < <(
        -o -name '*.rs' -o -name '*.java' -o -name '*.kt' \) \
     -not -path '*/node_modules/*' \
     -not -path '*/.git/*' \
-    2>/dev/null | head -20 || true
+    2>/dev/null || true
 )
 
 if [[ ${#NON_STANDARD[@]} -gt 0 ]]; then

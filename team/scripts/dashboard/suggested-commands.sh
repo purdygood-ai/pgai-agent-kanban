@@ -99,7 +99,7 @@ _row "scripts/wontdo.sh --project <proj> --key <key> --note '<reason>'" \
   "Retire a task as WONT-DO; --note records why in its status.md (## Close Note)."
 _row "scripts/reset.sh --project <proj> --key <key>" \
   "Return a task or intake item to a re-pickable state."
-_row "scripts/intake.sh <file>" \
+_row "scripts/intake.sh --project <proj> --file <file>" \
   "Drop a staged bug/priority/requirement file into a project."
 _row "scripts/why.sh --project <proj>" \
   "One verdict per project: cause, remedy, exit code."

@@ -172,6 +172,9 @@ Default: main
 
 Only relevant when Workflow Type = feature. Ignored for release workflows.
 
+Only the project's main branch is accepted. A feature plan naming another
+branch, here or in the plan, is stopped before any ticket is written.
+
 Leave blank or omit to accept the default (main). The prefixed main
 branch resolves per project.cfg branch_prefix.
 -->

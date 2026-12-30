@@ -83,7 +83,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from pgai_agent_kanban.codegraph import __main__ as cli
-from pgai_agent_kanban.codegraph import builder, census, dispatch, docs_for, query
+from pgai_agent_kanban.codegraph import builder, census, dispatch, docs_for, query, repomap
 from pgai_agent_kanban.codegraph import changes as git_changes
 from pgai_agent_kanban.lib.branch_prefix import branch_prefix_for_project_root
 
@@ -156,7 +156,10 @@ def doc_lines(mentions: Iterable[dict[str, Any]]) -> list[str]:
     for mention in mentions:
         places.setdefault(mention["doc"], set()).add((mention["line"], mention["token"]))
     ordered = sorted(places.items(), key=lambda item: (-len(item[1]), item[0]))
-    return [f"{doc}: " + ", ".join(f"{line} {token}" for line, token in sorted(found)) for doc, found in ordered]
+    return [
+        f"{repomap.one_line(doc)}: " + ", ".join(f"{line} {token}" for line, token in sorted(found))
+        for doc, found in ordered
+    ]
 
 
 def cut_line(docs: int, unresolved: int, budget: int, base: str) -> str:

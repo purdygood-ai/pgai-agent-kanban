@@ -193,11 +193,12 @@ case "${#ARGPARSE_POSITIONAL[@]}" in
         # named, there is nothing on disk this checker could report
         # against -- refusing here is the same "never render a plausible
         # result for an unresolved target" contract the resolver refusal
-        # below applies.
+        # below applies. The remedy names a project registered here.
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/project_paths.sh"
         pgai_emit_error_contract \
             "verify_rc_state.project_required" \
-            "verify-rc-state.sh: a project name is required." \
-            "Run ${_vrs_cmd} PROJECT, e.g. ${_vrs_cmd} pgai-agent-kanban."
+            "verify-rc-state.sh: a project name is required.$(pp_registered_projects_note)" \
+            "$(pp_remedy_project reads "" "${_vrs_cmd}" '{project}')"
         # CENSUS-ANCHOR: verify-rc-state-project-required-01
         echo "" >&2
         print_usage_and_exit 2 "$_USAGE_TEXT"
@@ -209,11 +210,12 @@ case "${#ARGPARSE_POSITIONAL[@]}" in
         # BLOCK-WORTHY (docs/blocking-site-census.md): this verb checks
         # exactly one project's state -- a second positional argument is
         # ambiguous input, and guessing which one the operator meant risks
-        # reporting on the wrong project.
+        # reporting on the wrong project. The remedy keeps the first name given.
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/project_paths.sh"
         pgai_emit_error_contract \
             "verify_rc_state.unexpected_positional_argument" \
-            "verify-rc-state.sh: unexpected positional argument: ${ARGPARSE_POSITIONAL[1]}." \
-            "Run ${_vrs_cmd} PROJECT with exactly one project name, e.g. ${_vrs_cmd} pgai-agent-kanban."
+            "verify-rc-state.sh: unexpected positional argument: ${ARGPARSE_POSITIONAL[1]}; it takes exactly one project name." \
+            "$(pp_remedy_project reads "${ARGPARSE_POSITIONAL[0]}" "${_vrs_cmd}" '{project}')"
         # CENSUS-ANCHOR: verify-rc-state-unexpected-positional-01
         echo "" >&2
         print_usage_and_exit 2 "$_USAGE_TEXT"

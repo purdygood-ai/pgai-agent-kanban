@@ -50,9 +50,12 @@
 #     ceiling check on a resolved auto-sentinel version).
 #   team/scripts/lib/discovery_state.sh — _disc_read_bundle_field,
 #     _disc_update_bundle_pm_queued, and the pp_run_ops / pgai_atomic_write
-#     pair it loads (the resolved Target Version write).
+#     pair it loads (the resolved Target Version write, and
+#     pgai_agent_kanban.lib.filename_contract's resolved-name for the name
+#     a resolved auto file takes).
 #   team/scripts/lib/error_contract.sh — pgai_emit_error_contract (the
-#     Target Version write refusal and the version-mismatch refusal);
+#     Target Version write refusal, the rename refusal and the
+#     version-mismatch refusal);
 #     self-sourced below when absent, as discovery_steps.sh does.
 #   team/scripts/lib/discovery.sh itself — the log() shim, and TEAM_ROOT
 #     for locating pm-agent.sh.
@@ -83,6 +86,10 @@ if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
     # shellcheck source=error_contract.sh
     source "${_DISC_STEP_REQ_LIB_DIR}/error_contract.sh"
 fi
+# The operator reset tool in this file's own tree, named by the
+# stuck-requirement report so the printed command runs as shown.
+path_abs_dir_into _DISC_RESET_SCRIPT "${_DISC_STEP_REQ_LIB_DIR}/../reset.sh"
+_DISC_RESET_SCRIPT+="/reset.sh"
 unset _DISC_STEP_REQ_LIB_DIR
 
 # ---------------------------------------------------------------------------
@@ -115,24 +122,64 @@ _disc_write_target_version() {
 }
 
 # ---------------------------------------------------------------------------
+# _disc_rename_requirements_file <project_name> <from> <to>
+#
+# Rename requirements file <from> to <to>, never over an existing file. The
+# caller holds the repo lock. Returns 0 when <to> now holds the file;
+# returns 1, nothing moved, when <to> already exists or the rename fails
+# (refused here, dual-channel).
+# ---------------------------------------------------------------------------
+_disc_rename_requirements_file() {
+    local project_name="$1" from="$2" to="$3" _why=""
+    if [[ -e "$to" ]]; then
+        _why="$(basename "$to") already exists"
+    elif ! mv -n -- "$from" "$to" 2>/dev/null || [[ -e "$from" || ! -e "$to" ]]; then
+        _why="the rename failed"
+    fi
+    if [[ -n "$_why" ]]; then
+        # BLOCK-WORTHY: state-corrupting -- renaming over another file would
+        # destroy a requirement, and a file left under a name that differs from
+        # its version is lost to every lookup by version; nothing was moved.
+        pgai_emit_error_contract \
+            "discovery.requirements-rename-failed" \
+            "discovery could not rename $(basename "$from") to $(basename "$to") in project '${project_name}' (${_why}), so PM was not queued; the file is unchanged" \
+            "Inspect both names and the folder's permissions: ls -ld $(printf '%q' "$(dirname "$from")") && ls -l $(printf '%q' "$from") $(printf '%q' "$to"); discovery retries on the next wake." \
+            "${project_name}"
+        # CENSUS-ANCHOR: discovery-step-requirements-rename-01
+        return 1
+    fi
+    log "discovery_step_requirements: renamed ${from} to ${to}"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # _disc_resolve_auto_target_version <project_name> <requirements_file>
 #
 # Resolve an auto ## Target Version (auto or next-patch; empty or absent
 # only on a file whose name carries no version) to the next free patch slot
 # through discovery_compute_next_patch (prefix-aware tags, the project's own
-# dev tree; <requirements_file> itself never takes a slot), check it against
-# the project's max_* ceilings with _disc_check_ceiling_and_log, and write
-# it into <requirements_file> (_disc_write_target_version). The caller holds
-# the repo lock.
+# dev tree; <requirements_file> itself never takes a slot) and check it
+# against the project's max_* ceilings with _disc_check_ceiling_and_log.
+# Then rename the file to the name that carries the resolved version
+# (filename_contract resolved-name: <version>-<slug>.md, or
+# <version>-<whole stem in lower case>.md for a name carrying no version; a
+# name already carrying it is kept) and write the version into its
+# ## Target Version (_disc_write_target_version). The rename comes first: a
+# stop between the two leaves an auto file named for the version, which the
+# next pass resolves to that same version. The caller holds the repo lock.
 #
-# Returns 0 when the file now carries the resolved version. Returns 1, the
-# file unchanged, when the version exceeds a ceiling (the ceiling rejection
-# log line and its dual-channel refusal come from
-# _disc_check_ceiling_and_log) or when the write fails.
+# Sets _DISC_AUTO_RESOLVED_FILE to the file's path from here on (its new
+# name, or <requirements_file> when it kept its name or nothing changed).
+# Returns 0 when the file now carries the resolved version in its name and
+# its section. Returns 1, the file unchanged, when the version exceeds a
+# ceiling (the ceiling rejection log line and its dual-channel refusal come
+# from _disc_check_ceiling_and_log), the rename is refused, or the write
+# fails.
 # ---------------------------------------------------------------------------
 _disc_resolve_auto_target_version() {
     local project_name="$1"
     local requirements_file="$2"
+    _DISC_AUTO_RESOLVED_FILE="$requirements_file"
     local _resolved_version
     _resolved_version="$(discovery_compute_next_patch "$project_name" "$requirements_file")" || _resolved_version=""
     log "discovery_step_requirements: auto-sentinel Target Version in ${requirements_file} resolved to ${_resolved_version:-(nothing)} via discovery_compute_next_patch"
@@ -142,7 +189,28 @@ _disc_resolve_auto_target_version() {
         return 1
     fi
 
-    _disc_write_target_version "$project_name" "$requirements_file" "$_resolved_version"
+    local _new_name _renamed_file
+    _new_name="$(pp_run_ops pgai_agent_kanban.lib.filename_contract resolved-name \
+        "$(basename "$requirements_file")" "$_resolved_version")" || _new_name=""
+    _renamed_file="$(dirname "$requirements_file")/${_new_name:-$(basename "$requirements_file")}"
+    if [[ -z "$_new_name" ]]; then
+        log "discovery_step_requirements: ERROR could not compute the ${_resolved_version} name for ${requirements_file}; skipping"
+        return 1
+    fi
+    if [[ "$_renamed_file" != "$requirements_file" ]]; then
+        if ! _disc_rename_requirements_file "$project_name" "$requirements_file" "$_renamed_file"; then
+            return 1
+        fi
+    fi
+
+    if ! _disc_write_target_version "$project_name" "$_renamed_file" "$_resolved_version"; then
+        if [[ "$_renamed_file" != "$requirements_file" ]]; then
+            _disc_rename_requirements_file "$project_name" "$_renamed_file" "$requirements_file" || true
+        fi
+        return 1
+    fi
+    _DISC_AUTO_RESOLVED_FILE="$_renamed_file"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -150,24 +218,71 @@ _disc_resolve_auto_target_version() {
 #
 # Refuse, dual-channel, a requirements file not yet handed to PM whose
 # ## Target Version names <section_version> while its file name carries
-# <name_version>. Nothing is written; the step moves on to the next file.
+# <name_version> (empty when it carries none). A <section_version> without
+# exactly three numbers (v0.4) names no version to rename to: the remedy
+# sets the section to <name_version>, or to auto when that is empty.
+# Nothing is written; the step moves on to the next file.
 # ---------------------------------------------------------------------------
 _disc_refuse_target_version_mismatch() {
     local project_name="$1" requirements_file="$2" section_version="$3" name_version="$4"
-    local _base _renamed
+    local _base _renamed _fix _digits _sed _to_name="" _message _remedy
     _base="$(basename "$requirements_file")"
-    _renamed="$(dirname "$requirements_file")/${section_version}-${_base#*-}"
-    log "discovery_step_requirements: version mismatch, not queueing ${requirements_file}: ## Target Version ${section_version} differs from the file name's ${name_version}"
+    if [[ "$section_version" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        _renamed="$(dirname "$requirements_file")/${section_version}-${_base#*-}"
+        log "discovery_step_requirements: version mismatch, not queueing ${requirements_file}: ## Target Version ${section_version} differs from the file name's ${name_version}"
+        _message="discovery: not queueing ${_base} for project '${project_name}': it asks for two versions: its ## Target Version is ${section_version} but its file name carries ${name_version}. The version in the file name is the target version; set ## Target Version to ${name_version} (or leave it empty, or write auto for the next patch), or rename the file to $(basename "$_renamed")."
+        _remedy="Rename the file to the version its ## Target Version names: mv $(printf '%q' "$requirements_file") $(printf '%q' "$_renamed")"
+    else
+        _fix="${name_version:-auto}"
+        [[ -n "$name_version" ]] && _to_name="the file name's version ${name_version}, to "
+        _digits="${section_version#[vV]}"
+        _digits="${_digits//./\\.}"
+        _sed="/^##[[:space:]]+Target[[:space:]]+Version/,/^##[[:space:]]/ s/^([[:space:]]*)[vV]?${_digits}([[:space:]].*)?\$/\\1${_fix}/"
+        log "discovery_step_requirements: version mismatch, not queueing ${requirements_file}: ## Target Version ${section_version} is not a version of three numbers"
+        _message="discovery: not queueing ${_base} for project '${project_name}': its ## Target Version ${section_version} is not a version of three numbers (vX.Y.Z), and its file name carries ${name_version:-none}; set ## Target Version to ${_to_name}a version of three numbers, or to auto for the next patch."
+        _remedy="Set its ## Target Version to ${_fix}: sed -i -E $(printf '%q' "$_sed") $(printf '%q' "$requirements_file")"
+    fi
     # BLOCK-WORTHY: approval/invariant-by-design -- the file asks for two
-    # versions; planning either one releases the other's work under a
-    # version the operator did not name. Nothing is queued or written.
+    # versions, or for one no version can be planned from; planning the
+    # name's releases the work under a version the operator did not name.
+    # Nothing is queued or written.
     pgai_emit_error_contract \
         "requirements.target_version_mismatch" \
-        "discovery: not queueing ${_base} for project '${project_name}': it asks for two versions: its ## Target Version is ${section_version} but its file name carries ${name_version}. The version in the file name is the target version; set ## Target Version to ${name_version} (or leave it empty, or write auto for the next patch), or rename the file to $(basename "$_renamed")." \
-        "Rename the file to the version its ## Target Version names: mv $(printf '%q' "$requirements_file") $(printf '%q' "$_renamed")" \
+        "$_message" \
+        "$_remedy" \
         "${project_name}"
     # CENSUS-ANCHOR: discovery-step-requirements-version-mismatch-01
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# _disc_report_stuck_requirement <project_name> <requirements_file> <pm_task_id>
+#
+# Report, dual-channel (discovery.requirement-stuck), a requirements file at
+# '## Status running' whose PM task ended or no longer exists: nothing will
+# ship it. Names the file, the PM task, that task's state (DELETED when the
+# project has no task folder of that name) and the reset.sh command that has
+# it planned again. Writes nothing; the caller goes on with the scan.
+# ---------------------------------------------------------------------------
+_disc_report_stuck_requirement() {
+    local project_name="$1" requirements_file="$2" pm_task_id="$3"
+    local _stem="${requirements_file##*/}" _state="deleted" _task_dir
+    _stem="${_stem%.md}"
+    _task_dir="$(pp_tasks_dir "$project_name")/${pm_task_id}"
+    if [[ -e "$_task_dir" ]]; then
+        _state="$(_disc_read_bundle_field "${_task_dir}/status.md" "State" 2>/dev/null)" || _state="unknown"
+        _state="${_state%%[[:space:]]*}"
+    fi
+    # CONVERT (docs/blocking-site-census.md): a report, not a refusal -- the
+    # scan passes over the file and plans the next requirement; nothing
+    # halts and no file changes. The file stays running until the operator
+    # resets it (the remedy) or closes it.
+    # CENSUS-ANCHOR: discovery-step-requirements-stuck-01
+    pgai_emit_error_contract \
+        "discovery.requirement-stuck" \
+        "the requirements file ${requirements_file} reads '## Status running', but its PM task ${pm_task_id} is ${_state^^} and no release is open for it, so nothing will ship it; discovery passes over it, and it stays running until it is reset or closed." \
+        "${_DISC_RESET_SCRIPT} --project ${project_name} --key ${_stem}" \
+        "${project_name}" || true
 }
 
 # ---------------------------------------------------------------------------
@@ -181,7 +296,19 @@ _disc_refuse_target_version_mismatch() {
 #   - ## Status done: skip it and continue to the next file — this is a
 #     historical record, not an obstacle.
 #   - ## Status running: look up the exact ## PM Task ID in pm_backlog. Marked
-#     [x]: skip it and continue. Present but not [x], or ## PM Task absent or
+#     [x] (finished), with no line at all (deleted, or moved to the archive),
+#     or with a line whose task folder does not exist (left by a delete that
+#     stopped half way, _disc_pm_task_folder_gone) -- a missing PM task plans
+#     nothing, so a line without a task folder does not hold the scan: skip
+#     it with a log line naming the PM task and the reset.sh command that
+#     has it planned again, and continue. The scan runs only
+#     on an idle chain with no Active RC and lists only versions above the
+#     last release, so nothing will ship such a file: the first one of the
+#     pass that is not a generated bundle is reported once
+#     (_disc_report_stuck_requirement, discovery.requirement-stuck); a
+#     generated bundle is reported by the bundling steps instead
+#     (discovery.bundle-stuck). Present but not [x] with its task folder
+#     there (whatever that task's status.md reads), or ## PM Task absent or
 #     'none': exit with a 'PM in flight' (or stuck-state) log line. Only one
 #     PM task is allowed at a time.
 #   - ## Status open, absent or unrecognised: queue a PM ticket and return 0.
@@ -197,16 +324,19 @@ _disc_refuse_target_version_mismatch() {
 #   Files with Target Version set to 'auto' or 'next-patch' (or no version
 #   anywhere, as on a BUG-/PRIORITY- named bundle) are auto-sentinel files.
 #   Their effective version is computed via discovery_compute_next_patch at
-#   pickup time, under the repo lock, checked against the project ceiling,
-#   and written into the file's ## Target Version before pm-agent.sh runs
-#   (_disc_resolve_auto_target_version); a log line records the computed
-#   version and the source file path. An auto file whose resolved version
-#   exceeds the ceiling is skipped with the ceiling rejection log line; one
-#   whose PM launch fails gets its sentinel back for the retry.
+#   pickup time, under the repo lock, and checked against the project
+#   ceiling; the file is renamed to <version>-<slug>.md and the version
+#   written into its ## Target Version before pm-agent.sh runs on the new
+#   path (_disc_resolve_auto_target_version); a log line records the
+#   computed version and the source file path. An auto file whose resolved
+#   version exceeds the ceiling is skipped with the ceiling rejection log
+#   line; one whose PM launch fails gets its first name and its sentinel
+#   back for the retry.
 #   Auto-sentinel files are sorted AFTER all explicit-version files.
 #
 #   Version mismatch: a file not yet handed to PM whose ## Target Version
-#   names a dotted version other than its file name's is listed
+#   names a dotted version other than its file name's, or is written as a
+#   version without exactly three numbers (v0.4), is listed
 #   ":version-mismatch:<section>:<name>", refused dual-channel
 #   (requirements.target_version_mismatch) and never queued.
 #
@@ -304,8 +434,10 @@ discovery_step_requirements() {
     fi
 
     # pm_backlog for in-flight checks (used only when bundle ## Status is "running").
-    local pm_backlog_file
+    # The PM task folders sit beside queues/ (<tasks dir>/queues/pm_backlog.md).
+    local pm_backlog_file pm_tasks_dir _stuck_reported=0
     pm_backlog_file="$(pp_queue_path "$project_name" "pm")"
+    pm_tasks_dir="${pm_backlog_file%/*/*}"
 
     # Iterate all eligible files in order (semver ascending or filename-lexical
     # ascending, depending on version_semantics; ordered by the Python caller).
@@ -379,11 +511,12 @@ discovery_step_requirements() {
         #             lookup to distinguish in-flight from done
         #   done    — RC shipped; skip forever
         #
-        # Bundles that lack a ## Status field are treated as 'open'.
+        # Bundles that lack a ## Status field are treated as 'open'.  The
+        # status is the first word of the line, so 'running (PM queued)' is
+        # running.
         # -------------------------------------------------------------------
         local _bundle_status
-        _bundle_status="$(_disc_read_bundle_field "$chosen_file" "Status" 2>/dev/null || echo "open")"
-        _bundle_status="${_bundle_status,,}"  # lowercase
+        _bundle_status="$(_disc_read_status_word "$chosen_file")"
 
         if [[ "$_bundle_status" == "done" ]]; then
             log "discovery_step_requirements: PM already done for ${chosen_file} (bundle ## Status: done), skipping"
@@ -398,16 +531,32 @@ discovery_step_requirements() {
 
             if [[ -n "$_pm_task_id" && "$_pm_task_id" != "none" && -f "$pm_backlog_file" ]]; then
                 # Exact task-ID match: look for a line containing the task ID token.
-                local _pm_marker_line
+                local _pm_marker_line _req_stem="${chosen_file##*/}" _pm_gone_why="no pm_backlog line"
+                _req_stem="${_req_stem%.md}"
                 _pm_marker_line="$(grep -F "${_pm_task_id}" "$pm_backlog_file" | head -n1 || true)"
-                if [[ -n "$_pm_marker_line" ]] && grep -qE '^\s*-\s+\[x\]' <<< "$_pm_marker_line"; then
-                    # PM task is marked [x] — PM is done.
-                    # The bundle status will be promoted to 'done' when the RC ships
-                    # (cm/release.sh Step 16b).  Until then, skip this bundle.
-                    log "discovery_step_requirements: PM already done for ${chosen_file} (pm_backlog [x] for ${_pm_task_id}), skipping"
+                # A line not [x] whose task folder is gone is read as no line.
+                if _disc_pm_task_folder_gone "$_pm_marker_line" "${pm_tasks_dir}/${_pm_task_id}"; then
+                    _pm_marker_line=""
+                    _pm_gone_why="its pm_backlog line names no task folder"
+                fi
+                if [[ -z "$_pm_marker_line" ]] || grep -qE '^\s*-\s+\[x\]' <<< "$_pm_marker_line"; then
+                    # PM task is marked [x] (finished), has no line (deleted
+                    # or archived) or a line without its folder. This scan
+                    # runs only with no Active RC and no unfinished task, so
+                    # no release will close the file:
+                    # pass over it, report the first one, and go on.
+                    if [[ -z "$_pm_marker_line" ]]; then
+                        log "discovery_step_requirements: PM task ${_pm_task_id} of ${chosen_file} no longer exists (${_pm_gone_why}), so it plans nothing; skipping. To have it planned again: ${_DISC_RESET_SCRIPT} --project ${project_name} --key ${_req_stem}"
+                    else
+                        log "discovery_step_requirements: PM already done for ${chosen_file} (pm_backlog [x] for ${_pm_task_id}), skipping. To have it planned again: ${_DISC_RESET_SCRIPT} --project ${project_name} --key ${_req_stem}"
+                    fi
+                    if [[ $_stuck_reported -eq 0 && "$_req_stem" != *-bundle-* ]]; then
+                        _disc_report_stuck_requirement "$project_name" "$chosen_file" "$_pm_task_id"
+                        _stuck_reported=1
+                    fi
                     continue
                 else
-                    # PM task present but not [x] — in flight.
+                    # PM task present, its folder there, and not [x] — in flight.
                     log "discovery_step_requirements: PM in flight for ${chosen_file} (${_pm_task_id} not [x] in pm_backlog), aborting scan"
                     return 1
                 fi
@@ -447,20 +596,25 @@ discovery_step_requirements() {
         fi
 
         # Auto-sentinel: resolve the version here, once, under the repo lock,
-        # and write it into the file so pm-agent.sh, PM and the materializer
-        # only ever see an explicit ## Target Version (the materializer
-        # refuses a sentinel). The ceiling check the explicit-version files
-        # got in the eligibility scan applies to the resolved value too.
+        # rename the file to carry it and write it into the file, so
+        # pm-agent.sh, PM and the materializer only ever see an explicit
+        # ## Target Version (the materializer refuses a sentinel) that its
+        # name agrees with, and every later lookup by <version>-*.md finds it.
+        # The ceiling check the explicit-version files got in the eligibility
+        # scan applies to the resolved value too.
         # A file whose section names no version takes the one in its file
         # name, written the same way, and so is a dotted section written
         # without the v (0.2.0 -> v0.2.0). An auto file whose PM launch fails gets
-        # its sentinel back, so the retry is not read as a version mismatch.
-        local _auto_value=""
+        # its first name and its sentinel back, so the retry starts from the
+        # file as the operator wrote it.
+        local _auto_value="" _auto_first_file=""
         if [[ "$_auto_sentinel" -eq 1 ]]; then
             _auto_value="$(_disc_read_bundle_field "$chosen_file" "Target Version" 2>/dev/null)" || _auto_value=""
             if ! _disc_resolve_auto_target_version "$project_name" "$chosen_file"; then
                 continue
             fi
+            _auto_first_file="$chosen_file"
+            chosen_file="$_DISC_AUTO_RESOLVED_FILE"
         elif [[ -n "$_name_version" ]]; then
             log "discovery_step_requirements: Target Version in ${chosen_file} names no version; taking ${_name_version} from its file name"
             if ! _disc_write_target_version "$project_name" "$chosen_file" "$_name_version"; then
@@ -491,10 +645,7 @@ discovery_step_requirements() {
         # creates the PM task folder and pm_backlog entry under the correct
         # project's tasks/ directory.
         local _pm_output _pm_exit _queued_task_id
-        # --target-as-written: the ## Target Version is the one this step
-        # chose and wrote; an auto file's resolved patch may differ from the
-        # version in its name, which pm-agent.sh would otherwise refuse.
-        _pm_output="$(PGAI_PROJECT_NAME="$project_name" "$pm_agent_script" "$chosen_file" --target-as-written 2>&1)" || _pm_exit=$?
+        _pm_output="$(PGAI_PROJECT_NAME="$project_name" "$pm_agent_script" "$chosen_file" 2>&1)" || _pm_exit=$?
         _pm_exit="${_pm_exit:-0}"
         echo "$_pm_output" >&2  # re-emit so it appears in caller's log
 
@@ -517,14 +668,22 @@ discovery_step_requirements() {
 
         if [[ "$_pm_exit" -eq 0 && -n "$_queued_task_id" && "$_pm_backlog_entry_present" -eq 1 ]]; then
             # Verified success: task ID obtained and pm_backlog entry confirmed present.
-            _disc_update_bundle_pm_queued "$chosen_file" "$_queued_task_id"
-            log "discovery_step_requirements: bundle marked running (PM task: ${_queued_task_id})"
+            if _disc_update_bundle_pm_queued "$chosen_file" "$_queued_task_id"; then
+                log "discovery_step_requirements: bundle marked running (PM task: ${_queued_task_id})"
+            else
+                log "discovery_step_requirements: WARNING PM ticket ${_queued_task_id} is queued, but ${chosen_file} could not be marked running; set its ## Status to running and its ## PM Task to ${_queued_task_id}"
+            fi
         else
             # pm-agent failed or produced no verifiable output — leave ## Status
             # unchanged so the next tick retries this bundle.
             log "discovery_step_requirements: ERROR pm-agent failed for ${chosen_file} (exit ${_pm_exit}) — leaving status 'open' for retry"
-            if [[ -n "$_auto_value" ]]; then
-                _disc_write_target_version "$project_name" "$chosen_file" "$_auto_value" || true
+            if [[ -n "$_auto_first_file" ]]; then
+                if [[ -n "$_auto_value" ]]; then
+                    _disc_write_target_version "$project_name" "$chosen_file" "$_auto_value" || true
+                fi
+                if [[ "$chosen_file" != "$_auto_first_file" ]]; then
+                    _disc_rename_requirements_file "$project_name" "$chosen_file" "$_auto_first_file" || true
+                fi
             fi
         fi
 

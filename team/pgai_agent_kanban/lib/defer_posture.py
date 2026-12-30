@@ -54,6 +54,14 @@ Public API
 ``is_well_formed_until(value) -> bool``
     Whether *value* is ``vX.Y.Z`` -- the one shape a campaign target takes.
 
+``scope_summaries(kanban_root, projects) -> list[ScopeSummary]``
+    The dashboard's one-line summary of the kanban root's posture and of
+    each named project's, all resolved in one process: mode, level, until,
+    the file a refusal names, and whether a project's own settings put
+    deferral in force. ``python3 -m pgai_agent_kanban.lib.defer_posture
+    scopes KANBAN_ROOT [PROJECT...]`` prints them for the dashboard's bash
+    (``dashboard_defer_scopes``, dashboard/lib/defer_scope.sh).
+
 ``posture_mode(posture) -> str``
     The dashboard's three-word summary: ``"on"``, ``"off"``, or
     ``"malformed"`` (pass ``None`` for a posture that refused to resolve).
@@ -69,14 +77,29 @@ This module only reads. Arming and clearing the campaign file are
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import os
 import pathlib
 import re
+import sys
+from collections.abc import Iterable
 from typing import Union
 
-from pgai_agent_kanban.lib.error_contract import format_error_contract
-from pgai_agent_kanban.lib.project_cfg import resolve_tiered_cfg_value
+# Run by file path (``python3 .../defer_posture.py``) or loaded from a file
+# outside its package, this module has no parent package and the interpreter
+# puts only its own directory on sys.path, so the package imports below would
+# not resolve. Put this file's own package root -- the directory holding the
+# pgai_agent_kanban/ this file sits in -- at the front of sys.path so the
+# imports resolve from the same tree, never another. Imported as a package
+# member, sys.path is left untouched.
+if not __package__:
+    _OWN_PACKAGE_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+    if _OWN_PACKAGE_ROOT not in sys.path:
+        sys.path.insert(0, _OWN_PACKAGE_ROOT)
+
+from pgai_agent_kanban.lib.error_contract import format_error_contract  # noqa: E402
+from pgai_agent_kanban.lib.project_cfg import resolve_tiered_cfg_value  # noqa: E402
 
 __all__ = [
     "ACCEPTED_BUNDLE_MIXING",
@@ -90,6 +113,7 @@ __all__ = [
     "MODE_ON",
     "PostureValue",
     "SEVERITY_VOCABULARY",
+    "ScopeSummary",
     "TIER_CAMPAIGN_FILE",
     "TIER_DEFAULT",
     "TIER_KANBAN_CFG",
@@ -101,6 +125,7 @@ __all__ = [
     "posture_mode",
     "read_campaign_until",
     "resolve_defer_posture",
+    "scope_summaries",
     "severity_defer_decision",
     "severity_rank",
 ]
@@ -498,3 +523,109 @@ def severity_defer_decision(severity: str, level: str) -> str:
     if level_rank is None:
         return "unparseable"
     return "deferred" if rank <= level_rank else "kept"
+
+
+# ---------------------------------------------------------------------------
+# Dashboard scope summaries
+# ---------------------------------------------------------------------------
+
+#: Field separator of the ``scopes`` CLI's lines (DFS_SEP in the dashboard's
+#: defer_scope.sh): not whitespace, so bash ``read`` keeps empty fields.
+SCOPE_FIELD_SEP = "\x1f"
+
+#: ``ScopeSummary.owner`` when a project's own settings put deferral in force.
+OWNER_PROJECT = "project"
+#: ``ScopeSummary.owner`` when deferral comes from the kanban root or the default.
+OWNER_ROOT = "root"
+
+
+@dataclasses.dataclass(frozen=True)
+class ScopeSummary:
+    """One deferral scope as the dashboard renders it.
+
+    Attributes:
+        scope:      The project name, or ``""`` for the kanban root (root-only).
+        mode:       ``"on"``, ``"off"`` or ``"malformed"``.
+        level:      The resolved ``deferred_bug_level`` (``"on"`` only).
+        until:      The campaign's ``until=`` target (``"on"`` only; may be ``""``).
+        error_file: The file a refusal names (``"malformed"`` only): the
+                    refusing file, else the kanban root's campaign file.
+        owner:      ``"project"`` when the project's own campaign file or its
+                    project.cfg ``deferred_bugs`` / ``deferred_bug_level``
+                    puts deferral in force, else ``"root"`` (``"on"`` only).
+    """
+
+    scope: str
+    mode: str
+    level: str = ""
+    until: str = ""
+    error_file: str = ""
+    owner: str = ""
+
+    def line(self) -> str:
+        """``scope<SEP>mode<SEP>level<SEP>until<SEP>error_file<SEP>owner``."""
+        fields = (self.scope, self.mode, self.level, self.until, self.error_file, self.owner)
+        return SCOPE_FIELD_SEP.join(fields)
+
+
+def _scope_summary(root: str, project: str) -> ScopeSummary:
+    """The :class:`ScopeSummary` of *project* (``""``: the kanban root)."""
+    try:
+        posture = resolve_defer_posture(root, project)
+    except DeferPostureError as exc:
+        return ScopeSummary(project, MODE_MALFORMED, error_file=exc.file or os.fspath(campaign_file_path(root)))
+    if not posture.deferring:
+        return ScopeSummary(project, MODE_OFF)
+    owner = OWNER_ROOT
+    if project and (
+        posture.campaign_file.value == f"{root}/projects/{project}/{CAMPAIGN_FILE_NAME}"
+        or posture.deferred_bugs.tier == TIER_PROJECT_CFG
+        or posture.deferred_bug_level.tier == TIER_PROJECT_CFG
+    ):
+        owner = OWNER_PROJECT
+    return ScopeSummary(project, MODE_ON, posture.deferred_bug_level.value, posture.until.value, "", owner)
+
+
+def scope_summaries(kanban_root: PathLike, projects: Iterable[str]) -> list[ScopeSummary]:
+    """Return the kanban root's posture summary, then each of *projects*' in order.
+
+    The root resolves root-only (kanban.cfg and the root campaign file);
+    each project resolves its own posture. A scope whose posture refuses is
+    ``"malformed"`` naming the file -- never a fallback answer -- and the
+    other scopes still resolve.
+    """
+    root = os.fspath(kanban_root)
+    return [_scope_summary(root, "")] + [_scope_summary(root, name) for name in projects if name]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the dashboard's deferral scope summaries, one 0x1F-separated line each.
+
+    ``scopes KANBAN_ROOT [PROJECT ...]``: the kanban root first (empty scope
+    field), then each PROJECT in the order given. Exit codes: 0 printed;
+    2 usage error (argparse).
+    """
+    parser = argparse.ArgumentParser(
+        prog="defer_posture.py",
+        description="Resolve the deferral posture of the kanban root and of each named project in one call.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    scopes = sub.add_parser(
+        "scopes",
+        help="print scope<SEP>mode<SEP>level<SEP>until<SEP>error_file<SEP>owner per scope",
+        description=(
+            "Print one line per scope, fields joined by the 0x1F unit separator: "
+            "scope, mode (on|off|malformed), level, until, error_file, owner (project|root). "
+            "The kanban root comes first, with an empty scope field, then each PROJECT."
+        ),
+    )
+    scopes.add_argument("kanban_root", metavar="KANBAN_ROOT", help="the kanban root")
+    scopes.add_argument("projects", metavar="PROJECT", nargs="*", help="a registered project, in display order")
+    args = parser.parse_args(argv)
+    for summary in scope_summaries(args.kanban_root, args.projects):
+        print(summary.line())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

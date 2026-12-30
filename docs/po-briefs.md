@@ -28,7 +28,7 @@ every operator script lives in
 3. Preview what would happen (no writes):
 
    ```bash
-   scripts/po-agent.sh /tmp/my-brief.md --dry-run
+   scripts/po-agent.sh /tmp/my-brief.md --project my-app --dry-run
    ```
 
 4. Produce a reviewable draft without touching the pipeline:
@@ -139,19 +139,19 @@ flags are present.
 
 | Mode | Command shape | Writes a file? | Creates a PM ticket? | Touches `projects/`? | When to use it |
 |---|---|---|---|---|---|
-| **Preview** (`--dry-run`) | `po-agent.sh <brief> --dry-run` | no | no | no | Sanity-check the brief metadata (Target Version, computed PM task ID). The LLM never runs. |
+| **Preview** (`--dry-run`) | `po-agent.sh <brief> --project <name> --dry-run` | no | no | no | Sanity-check the brief metadata (Target Version, computed PM task ID). The LLM never runs. |
 | **Draft** (`--output`) | `po-agent.sh <brief> --output <dir>` | yes, to `<dir>/` | no | **no** | Batch-draft requirements over time, review them in an editor, then intake the ones you keep. |
 | **Full** (default) | `po-agent.sh <brief> --project <name>` | yes, to `projects/<name>/requirements/` | yes | yes | Land the brief in the pipeline immediately. PM picks up on the next wake. |
 
 ### Preview mode (`--dry-run`)
 
 ```bash
-scripts/po-agent.sh /tmp/webhook-support.md --dry-run
+scripts/po-agent.sh /tmp/webhook-support.md --project my-app --dry-run
 ```
 
-Prints the resolved brief file, target version, computed PM task ID, and
-the exact `claude` invocation that would run. Writes nothing. Invokes no
-subagent. Use it to confirm the Target Version parses and the PM ticket
+Prints the resolved brief file, target version, project, computed PM task
+ID, and the active provider with the model and effort the session would
+run with. Writes nothing. Invokes no subagent. Use it to confirm the Target Version parses and the PM ticket
 ID looks right before you commit real writes.
 
 ### Draft mode (`--output <dir>`)
@@ -219,7 +219,8 @@ Runs the full PO expansion and writes:
   the next PM wake picks it up.
 
 `--project` is required in full mode (also accepted via
-`$PGAI_PROJECT_NAME`). Full mode does everything draft mode does, plus
+`$PGAI_PROJECT_NAME`); a name no project is registered under in
+`projects.cfg` is refused before anything is written. Full mode does everything draft mode does, plus
 the pipeline handoff.
 
 ---

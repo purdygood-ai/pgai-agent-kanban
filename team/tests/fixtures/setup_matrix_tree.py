@@ -23,6 +23,12 @@ way and makes the copy's operator verb ``script`` (relative to ``team/``) exit
 0 before it does anything, so under the ``old-python`` cell's 3.9 python3 it
 refuses nothing and that cell fails naming the verb.
 
+``copy_tree_with_printed_contracts(dest, seeds)`` copies the checkout the
+same way and makes each seeded operator verb script print the error contracts
+it is given, in order, to stderr and exit 1 before it does anything: a verb
+printing ``python_version_guard.too_old`` followed by another key, or the
+refusal twice, fails the ``old-python`` cell naming that verb.
+
 ``copy_tree_with_disagreeing_setting(dest)`` copies the checkout the same way
 and appends to the copy's ``kanban.cfg_example`` a section whose one key line,
 ``seeded:key = 1``, the bash reader reads as key ``seeded:key`` and the Python
@@ -54,6 +60,7 @@ import dataclasses
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 
@@ -147,6 +154,30 @@ def copy_tree_with_unguarded_verb(dest: pathlib.Path, script: str) -> pathlib.Pa
         raise AssertionError(f"{path} does not start with a #! line to add the early exit after")
     lines.insert(1, "exit 0  # seeded: runs nothing, so it refuses nothing\n")
     path.write_text("".join(lines), encoding="utf-8")
+    return dest / _HARNESS
+
+
+def copy_tree_with_printed_contracts(dest: pathlib.Path, seeds: dict[str, tuple[str, ...]]) -> pathlib.Path:
+    """Copy the checkout to *dest* with each seeded script printing error contracts and exiting 1 first.
+
+    *seeds* maps a script path (relative to ``team/``) to the error keys it
+    prints, each as a three-line ``error:`` / ``message:`` / ``remedy:``
+    block on stderr, on a line right after the script's ``#!`` line. Returns
+    the copy's setup-matrix harness.
+    """
+    _copy_checkout(dest)
+    for script, keys in seeds.items():
+        path = dest / "team" / script
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if not lines or not lines[0].startswith("#!"):
+            raise AssertionError(f"{path} does not start with a #! line to add the printed contracts after")
+        words = " ".join(shlex.quote(key) for key in keys)
+        lines.insert(
+            1,
+            f"printf 'error:   %s\\nmessage: seeded\\nremedy:  seeded\\n' {words} >&2; exit 1"
+            "  # seeded: prints these error contracts and stops\n",
+        )
+        path.write_text("".join(lines), encoding="utf-8")
     return dest / _HARNESS
 
 

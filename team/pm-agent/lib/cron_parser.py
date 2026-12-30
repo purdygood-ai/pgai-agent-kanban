@@ -6,7 +6,7 @@ cleanup.sh and computes how many seconds until the next firing for each agent.
 Public API
 ----------
     next_firings(crontab_text, now=None) -> dict[str, int | str]
-    lines_for_root(crontab_text, kanban_root, environ=None) -> str
+    lines_for_root(crontab_text, kanban_root) -> str
 
 Returns a mapping of agent name (or special keys like 'cleanup') to either:
   - int: seconds until next work-start (cron fire delta + --sleep=N offset)
@@ -22,17 +22,29 @@ Note: seconds precision allows the dashboard to display MM:SS countdowns
 that change on every dashboard pane refresh.
 
 A script path may be written bare (/x/root/scripts/wake-batch.sh), quoted
-('/x/my root'/scripts/wake-batch.sh) or escaped (/x/my\\ root/scripts/...):
+('/x/my root'/scripts/wake-batch.sh), escaped (/x/my\\ root/scripts/...) or
+relative after a change of folder (cd /x/root && bash scripts/wake-batch.sh):
 each command is also read as shell words, so a root holding a space is
 recognised. ``lines_for_root`` drops the kanban job lines of every other
 install from a crontab, so one install's dashboard never shows another's
-schedule.
+schedule; which lines are a root's is the rule of
+``pgai_agent_kanban.container.lifecycle.crontab_job_lines``, the one every
+crontab reader of the kanban uses.
 """
 
-import os
+import pathlib
 import re
 import shlex
+import sys
 from datetime import datetime, timedelta
+
+# The pgai_agent_kanban package sits beside pm-agent/ in the same tree
+# (team/pm-agent/lib -> team/); each tree finds its own copy. Loaded by file
+# path, this module has no package, so the tree is put on sys.path for the
+# import lines_for_root makes.
+_TEAM_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+if _TEAM_ROOT not in sys.path:
+    sys.path.insert(0, _TEAM_ROOT)
 
 # ---------------------------------------------------------------------------
 # Regex patterns
@@ -41,6 +53,11 @@ from datetime import datetime, timedelta
 # Match variable-substituted paths like $KANBAN_ROOT, ${KANBAN_ROOT}, $HOME
 _VAR_RE = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?")
 
+# Where a script path starts: a $VAR, ~ or absolute prefix ending in a
+# folder, or nothing at all -- a relative scripts/... or ./scripts/... at the
+# start of a shell word, which a "cd <root> &&" before it makes the root's.
+_SCRIPT_DIR_PREFIX = r"(?:(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|[/~][^\s]*)/|(?<![^\s;&|(])(?:\./)?)"
+
 # Match a wake script invocation with an agent name.
 #
 # Supports two invocation styles:
@@ -48,15 +65,15 @@ _VAR_RE = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?")
 #   Positional form: .../scripts/wake-batch.sh NAME
 #   Provider subdir: .../scripts/wake/claude.sh --agent=NAME
 #                    .../scripts/wake/claude.sh NAME
+#   Relative:        cd ROOT && bash scripts/wake-batch.sh --agent=NAME
 #
 # Captures the agent name from either the --agent=NAME flag form or the
 # positional argument form. The flag form is the cron template default.
 # Positional form is accepted for operators who have hand-edited crontabs.
 _WAKE_SCRIPT_RE = re.compile(
-    # The path prefix: $VAR or absolute path, then /scripts/, then one of the
+    # The path prefix (_SCRIPT_DIR_PREFIX), then scripts/, then one of the
     # known wake script names:
-    r"(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|[/~][^\s]*)/"
-    r"scripts/"
+    _SCRIPT_DIR_PREFIX + r"scripts/"
     r"(?:"
     r"wake-batch\.sh|"  # batch dispatcher
     r"wake/(?:claude|codex|gemini)\.sh"  # provider subdir layout
@@ -83,35 +100,25 @@ _SLEEP_RE = re.compile(
 
 # Match a cleanup.sh invocation.
 # Recognizes both scripts/cleanup/cleanup.sh and scripts/cleanup.sh layouts.
-_CLEANUP_RE = re.compile(
-    r"(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|[/~][^\s]*)/" r"scripts/(?:cleanup/)?cleanup\.sh",
-    re.IGNORECASE,
-)
+_CLEANUP_RE = re.compile(_SCRIPT_DIR_PREFIX + r"scripts/(?:cleanup/)?cleanup\.sh", re.IGNORECASE)
 
 # The wake or cleanup script a job runs, matched against one shell word with
 # its quotes and escapes removed (see _command_words): the same scripts the
-# two patterns above find, under a $VAR, ~ or absolute prefix.
-_PATH_PREFIX = r"(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|[/~])"
+# two patterns above find, under a $VAR, ~ or absolute prefix, or relative.
+_PATH_PREFIX = r"(?:(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|[/~]).*/|(?:\./)?)"
 _WAKE_PATH_RE = re.compile(
-    _PATH_PREFIX + r".*/scripts/(?:wake-batch\.sh|wake/(?:claude|codex|gemini)\.sh)$", re.IGNORECASE | re.DOTALL
+    _PATH_PREFIX + r"scripts/(?:wake-batch\.sh|wake/(?:claude|codex|gemini)\.sh)$", re.IGNORECASE | re.DOTALL
 )
-_CLEANUP_PATH_RE = re.compile(_PATH_PREFIX + r".*/scripts/(?:cleanup/)?cleanup\.sh$", re.IGNORECASE | re.DOTALL)
+_CLEANUP_PATH_RE = re.compile(_PATH_PREFIX + r"scripts/(?:cleanup/)?cleanup\.sh$", re.IGNORECASE | re.DOTALL)
+
+#: The scripts, relative to a root's scripts/, the two pairs of patterns above
+#: read as kanban jobs: the set lines_for_root asks the shared rule about.
+_KANBAN_JOB_SCRIPTS = frozenset(
+    {"wake-batch.sh", "wake/claude.sh", "wake/codex.sh", "wake/gemini.sh", "cleanup.sh", "cleanup/cleanup.sh"}
+)
 
 # The agent argument after a wake script: --agent=NAME, or a positional NAME.
 _AGENT_ARG_RE = re.compile(r"(?:--agent=([A-Za-z0-9_-]+)|([A-Za-z0-9_-]+))")
-
-# A crontab environment assignment: NAME=value (cron allows spaces around =).
-_ASSIGNMENT_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
-
-# A variable reference inside a path: $NAME or ${NAME}.
-_PATH_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
-
-# The markers install-crontab.sh writes around one install's lines:
-#   # BEGIN pgai-agent-kanban managed block: <root>
-#   # END pgai-agent-kanban managed block: <root>
-_BLOCK_MARKER_RE = re.compile(
-    r"^\s*#\s*(BEGIN|END)\s+pgai-agent-kanban\s+managed\s+block\s*(?::\s*(.*?))?\s*$", re.IGNORECASE
-)
 
 # Match a cron line: 5 fields followed by the command
 # Allow any whitespace between fields
@@ -292,6 +299,20 @@ def _weekly_sentinel(minute_vals: list, hour_vals: list, dow_vals: list) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _keep_soonest(result: dict, key: str, value: int | str) -> None:
+    """Store *value* under *key* unless the stored value fires sooner.
+
+    An int is seconds until firing; a str is a weekly sentinel, which fires
+    later than any int (a non-weekly line fires at least daily). Between two
+    ints the smaller wins; between two sentinels the stored one stays.
+    """
+    current = result.get(key)
+    if current is None:
+        result[key] = value
+    elif isinstance(value, int) and (isinstance(current, str) or value < current):
+        result[key] = value
+
+
 def next_firings(crontab_text: str, now: datetime | None = None) -> dict:
     """Parse crontab text and return next firing times for kanban agent entries.
 
@@ -308,6 +329,10 @@ def next_firings(crontab_text: str, now: datetime | None = None) -> dict:
     -------
     dict mapping agent name -> seconds until next firing (int), or a sentinel
     display string (str) for infrequent (weekly) schedules.
+
+    When several lines name one agent (or ``cleanup``), the soonest firing
+    wins: the smaller number of seconds, a number of seconds over a weekly
+    sentinel, and between two weekly sentinels the first line's.
 
     Returning seconds (rather than whole minutes) lets the dashboard display
     MM:SS countdowns that change on every dashboard pane refresh.
@@ -368,11 +393,11 @@ def next_firings(crontab_text: str, now: datetime | None = None) -> dict:
         if _is_cleanup(command):
             key = "cleanup"
             if _is_weekly(dow_field, dom_field, month_field):
-                result[key] = _weekly_sentinel(minute_vals, hour_vals, dow_vals)
+                _keep_soonest(result, key, _weekly_sentinel(minute_vals, hour_vals, dow_vals))
             else:
                 secs = _next_seconds_from_fields(minute_vals, hour_vals, dow_vals, now)
                 if secs is not None:
-                    result[key] = secs
+                    _keep_soonest(result, key, secs)
             continue
 
         # Detect wake script entries (any of: wake-batch.sh, wake/claude.sh,
@@ -381,7 +406,7 @@ def next_firings(crontab_text: str, now: datetime | None = None) -> dict:
         agent = _wake_agent(command)
         if agent:
             if _is_weekly(dow_field, dom_field, month_field):
-                result[agent] = _weekly_sentinel(minute_vals, hour_vals, dow_vals)
+                _keep_soonest(result, agent, _weekly_sentinel(minute_vals, hour_vals, dow_vals))
             else:
                 stagger = _sleep_seconds(command)
                 if stagger > 0 and _is_every_minute(minute_vals, hour_vals, dow_vals):
@@ -401,58 +426,48 @@ def next_firings(crontab_text: str, now: datetime | None = None) -> dict:
                         # Current-minute slot is upcoming (or firing right now).
                         # int() truncates fractional remainder so the result is
                         # always in [0, 59].
-                        result[agent] = int(stagger - pos)
+                        _keep_soonest(result, agent, int(stagger - pos))
                     else:
                         # Current-minute slot has passed; use next minute's slot.
                         # Result is in [1, 59] since pos > stagger means pos > 0.
-                        result[agent] = int((60 - pos) + stagger)
+                        _keep_soonest(result, agent, int((60 - pos) + stagger))
                 else:
                     secs = _next_seconds_from_fields(minute_vals, hour_vals, dow_vals, now)
                     if secs is not None:
                         # Add the --sleep=N stagger offset so the value reflects
                         # when the agent starts work, not just when cron fires.
                         # Agents without --sleep get +0 (unchanged behaviour).
-                        result[agent] = secs + stagger
+                        _keep_soonest(result, agent, secs + stagger)
 
     return result
 
 
-def lines_for_root(crontab_text: str, kanban_root, environ=None) -> str:
+def lines_for_root(crontab_text: str, kanban_root) -> str:
     """Return *crontab_text* without the kanban job lines of other installs.
 
     A kanban job line (a five-field line running a wake script or
-    cleanup.sh, as :func:`next_firings` reads it) is kept when its script
-    path is under ``<kanban_root>/scripts/`` -- bare, quoted or escaped, a
-    ``$VAR`` or ``~`` prefix expanded from the crontab's own assignments,
-    then *environ* (default: the process environment) -- or when it sits in
-    this root's managed block. Any other kanban job line is dropped. Every
-    other line (comments, assignments, the operator's own jobs) is kept
-    as written, so an install that owns the crontab reads it unchanged.
+    cleanup.sh, as :func:`next_firings` reads it) is kept when it is one of
+    *kanban_root*'s by the rule of
+    ``pgai_agent_kanban.container.lifecycle.crontab_job_lines``: its script
+    lies under ``<kanban_root>/scripts/``, the root written out, quoted,
+    escaped, through ``$HOME``, ``~`` or a variable the crontab sets above
+    the line, or changed into first (``cd <root> && bash
+    scripts/wake-batch.sh``). Any other kanban job line is dropped -- another
+    root's, a relative ``scripts/...`` with no ``cd`` before it, or a ``cd``
+    into another root. Every other line (comments, assignments, the
+    operator's own jobs) is kept as written, so an install that owns the
+    crontab reads it unchanged.
     """
     if not crontab_text:
         return crontab_text or ""
-    roots = _root_forms(kanban_root)
-    env = dict(os.environ if environ is None else environ)
+    from pgai_agent_kanban.container.lifecycle import crontab_job_line_numbers
+
+    own = set(crontab_job_line_numbers(crontab_text, kanban_root, scripts=_KANBAN_JOB_SCRIPTS))
     kept = []
-    in_own_block = False
-    for raw_line in crontab_text.splitlines(keepends=True):
-        line = raw_line.strip()
-        marker = _BLOCK_MARKER_RE.match(line)
-        if marker:
-            if _same_root(marker.group(2) or "", roots):
-                in_own_block = marker.group(1).upper() == "BEGIN"
-            kept.append(raw_line)
+    for number, raw_line in enumerate(crontab_text.splitlines(keepends=True), start=1):
+        command = _job_command(raw_line.strip())
+        if command is not None and number not in own and (_is_cleanup(command) or _wake_agent(command)):
             continue
-        assignment = _ASSIGNMENT_RE.match(line)
-        if assignment and not line.startswith("#"):
-            env[assignment.group(1)] = _strip_matching_quotes(assignment.group(2))
-            kept.append(raw_line)
-            continue
-        command = _job_command(line)
-        if command is not None and not in_own_block and (_is_cleanup(command) or _wake_agent(command)):
-            path = _script_path(command)
-            if path is None or not _path_under_root(path, roots, env):
-                continue
         kept.append(raw_line)
     return "".join(kept)
 
@@ -494,14 +509,6 @@ def _wake_agent(command: str) -> str | None:
     return None
 
 
-def _script_path(command: str) -> str | None:
-    """The unquoted path of the wake or cleanup script *command* runs."""
-    for word in _command_words(command):
-        if _WAKE_PATH_RE.match(word) or _CLEANUP_PATH_RE.match(word):
-            return word
-    return None
-
-
 def _job_command(line: str) -> str | None:
     """The command of a five-field crontab job line, or ``None``."""
     if not line or line.startswith("#"):
@@ -511,52 +518,6 @@ def _job_command(line: str) -> str | None:
         line = line[:comment_pos].rstrip()
     m = _CRON_LINE_RE.match(line)
     return m.group(6) if m else None
-
-
-def _strip_matching_quotes(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        return value[1:-1]
-    return value
-
-
-def _root_forms(kanban_root) -> tuple:
-    """*kanban_root* as given and resolved through symlinks, normalised."""
-    given = os.path.normpath(os.fspath(kanban_root))
-    return tuple(dict.fromkeys((given, os.path.realpath(given))))
-
-
-def _same_root(text: str, roots: tuple) -> bool:
-    """True when a managed-block marker's root names one of *roots*."""
-    text = _strip_matching_quotes(text.strip())
-    if not text:
-        return False
-    return os.path.normpath(text) in roots
-
-
-def _path_under_root(path: str, roots: tuple, env: dict) -> bool:
-    """True when *path*, its ``~`` and ``$VAR`` prefixes expanded from *env*,
-    lies under ``<root>/scripts/`` for one of *roots*. A variable *env* does
-    not define leaves the path unproven, so it is not this root's."""
-    if path.startswith("~"):
-        home = env.get("HOME")
-        if not home or not (path == "~" or path.startswith("~/")):
-            return False
-        path = home + path[1:]
-    unresolved = []
-
-    def _expand(m):
-        name = m.group(1) or m.group(2)
-        if name not in env:
-            unresolved.append(name)
-            return ""
-        return env[name]
-
-    path = _PATH_VAR_RE.sub(_expand, path)
-    if unresolved:
-        return False
-    candidates = {os.path.normpath(path), os.path.realpath(path)}
-    prefixes = tuple(root.rstrip("/") + "/scripts/" for root in roots)
-    return any(c.startswith(prefixes) for c in candidates)
 
 
 def _sleep_seconds(command: str) -> int:

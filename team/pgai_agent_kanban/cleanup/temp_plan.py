@@ -285,8 +285,8 @@ def task_state(status_file: str | os.PathLike[str]) -> str:
     value = read_state(status_file)
     if not value:
         try:
-            text = pathlib.Path(status_file).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            text = pathlib.Path(status_file).read_text(encoding="utf-8", errors="replace")
+        except OSError:
             return ""
         body = read_section(text, "State", free_spacing=True, end_at_subheading=True)
         value = first_value_line(body or "").upper()

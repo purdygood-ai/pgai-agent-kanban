@@ -5,7 +5,17 @@
 # is invoked.
 #
 # This is a one-shot human-initiated tool. You run it when you want to queue
-# a project spec for decomposition into kanban tickets.
+# a project spec for decomposition into kanban tickets. A requirements file in
+# the project's requirements/ folder is recorded as queued once its ticket is
+# in pm_backlog: its ## Status becomes running and its ## PM Task names the
+# ticket (a done or wont-do file keeps its status), so the release that ships
+# it marks it done. A running file whose PM task still has its task folder
+# and a pm_backlog line that is not [x] is already queued: the script names
+# that ticket, queues nothing and exits 0 (a line whose task folder is gone,
+# as a delete that stopped half way leaves it, holds nothing). So is a running
+# file, or one outside requirements/, whose ## Target Version has tickets in
+# work (a task of that version not DONE or WONT-DO with a queue line): the
+# script names the version, queues nothing and exits 0.
 # It does NOT start execution — that's a separate decision (run wake-batch.sh --agent=pm
 # after reviewing the queue).
 #
@@ -20,6 +30,7 @@
 #   pm-agent.sh --auto                                     # run discovery pipeline until idle or blocked
 #                                                          # (scans bugs/, priority/, and requirements/
 #                                                          #  looping until no more work or Active RC guard)
+#   pm-agent.sh --auto --project <name>                    # the same for that one project alone
 #
 # Configuration:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
@@ -66,6 +77,25 @@ _PM_SCRIPT_DIR_TMP="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pw
 # shellcheck source=lib/dev_tree.sh
 source "${_PM_SCRIPT_DIR_TMP}/lib/dev_tree.sh"
 unset _PM_SCRIPT_DIR_TMP
+# --- The python3 check, on its own ahead of the first Python step (the
+#     dev-tree lookup below, whose subshell would print the guard's refusal
+#     and forget it): a python3 older than 3.12 gets the guard's
+#     python_version_guard.too_old refusal as the only error. --help and -h
+#     run no Python step this check guards, so they skip it. ---
+# shellcheck source=lib/pp_run_ops.sh
+declare -F pp_python_check >/dev/null 2>&1 || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/pp_run_ops.sh"
+case " $* " in
+  *" --help "* | *" -h "*) ;;
+  *)
+    if ! pp_python_check pgai_agent_kanban.lib.dev_tree; then
+      # BLOCK-WORTHY (docs/blocking-site-census.md): the decomposition runs in
+      # package Python this python3 cannot run; the guard printed its
+      # dual-channel refusal and nothing was read or written.
+      # CENSUS-ANCHOR: pm-agent-python-too-old-01
+      exit 1
+    fi
+    ;;
+esac
 export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
 # Classification (a): pm-agent only reads/writes $KANBAN_ROOT task queue files;
 # no dev tree access required. Global require_dev_tree removed (D5).
@@ -118,7 +148,7 @@ TARGET_AS_WRITTEN=false
 _pm_print_usage() {
   cat <<EOF
 Usage: pm-agent.sh <requirements.md> [options]
-       pm-agent.sh --auto
+       pm-agent.sh --auto [--project <name>]
 
 Three operating modes:
   1. Manual:       pm-agent.sh <requirements.md>
@@ -134,6 +164,13 @@ Three operating modes:
                    and so are auto and next-patch (exit 1, nothing written),
                    because only the discovery pipeline (--auto) resolves the
                    next patch, writing it into the doc before it queues PM.
+                   A doc in the project's requirements/ folder then reads
+                   ## Status running with its ## PM Task naming the ticket
+                   (a done or wont-do doc keeps its status); a running doc
+                   whose PM ticket is still queued is not queued again, and
+                   neither is a running doc, or one outside requirements/,
+                   whose version has tickets in work (a task of that version
+                   not DONE or WONT-DO with a queue line).
   2. One-shot:     pm-agent.sh --auto
                    Run the discovery pipeline until idle or blocked. Loops
                    through bugs/, priority/, and requirements/ in order,
@@ -152,7 +189,8 @@ Three operating modes:
                    running one iteration per cron firing over time.
 
 Options:
-  --auto               Run discovery pipeline until idle or blocked (no requirements file needed)
+  --auto               Run discovery pipeline until idle or blocked (no requirements file needed);
+                       every registered project, or only the one --project names
   --dry-run            Preview the ticket that would be created without writing anything
                        (manual mode only — has no effect with --auto)
   --max-tasks N        Task ceiling written into the PM ticket's Constraints (default: 15);
@@ -166,11 +204,13 @@ Options:
                        default 13, 0 or 21, and only 'none' lifts a cap), or whose project
                        has an unreadable ceiling value, causes the script to exit non-zero
                        without creating any task folder or backlog entry.
-  --target-as-written  Take a dotted ## Target Version as written even when it differs
-                       from the version in the file name, instead of refusing it. The
-                       discovery pipeline passes it: an auto file's resolved next patch
-                       may differ from its name's version.
-  --project <name>     Project name (required when PGAI_PROJECT_NAME is not set)
+  --target-as-written  Take a ## Target Version vX.Y.Z as written even when it differs
+                       from the version in the file name, instead of refusing it.
+  --project <name>     Project name (required when PGAI_PROJECT_NAME is not set in manual
+                       mode). With --auto it limits the run, and the PM wake it starts, to
+                       that one project; PGAI_PROJECT_NAME does not. Resolved as an exact
+                       name, then an unambiguous prefix; an unregistered name is refused
+                       (project_resolve.not_found, exit 1)
   --help, -h           Show this help
 
 The PM agent does NOT start execution. After queueing, run:
@@ -246,7 +286,11 @@ if [[ "$AUTO" == "true" ]]; then
   # pipeline's single-iteration semantics.
   #
   # Multi-project iteration:
-  # Loops over all projects registered in projects.cfg via projects_cfg_list.
+  # Loops over all projects registered in projects.cfg via projects_cfg_list,
+  # or over the one project --project names (resolved as manual mode resolves
+  # it: exact name, then an unambiguous prefix; a name no project is
+  # registered under is refused, project_resolve.not_found, exit 1, before
+  # anything is read or written). PGAI_PROJECT_NAME does not limit the run.
   # For each
   # project:
   #   - projects.cfg enabled=false (projects_cfg_enabled) skips that project.
@@ -265,6 +309,10 @@ if [[ "$AUTO" == "true" ]]; then
   # it before returning (see lib/discovery.sh, "Repo-lock scope"). It is
   # free again by the time the post-discovery wake-batch.sh call below
   # takes it for the PM dispatch.
+
+  if [[ -n "$_PM_PROJECT_ARG" ]]; then
+    _PM_PROJECT_ARG="$(pp_resolve_project_name "$_PM_PROJECT_ARG")" || exit 1
+  fi
 
   if [[ -f "$_SCRIPT_DIR/lib/discovery.sh" ]]; then
     # shellcheck source=lib/discovery.sh
@@ -375,7 +423,9 @@ if [[ "$AUTO" == "true" ]]; then
                 # --max-tasks 1: process exactly one task (the freshly-queued PM task).
                 # STOP_REASON in that invocation will be "reached MAX_TASKS_PER_WAKE"
                 # (not "no more BACKLOG tasks"), so discovery does NOT re-fire inside it.
-                "$_wake_script" --agent=pm --max-tasks 1
+                # With --project the wake starts a batch for that project alone
+                # (PGAI_WAKE_BATCH_PROJECT); without it, one for every project.
+                PGAI_WAKE_BATCH_PROJECT="$_PM_PROJECT_ARG" "$_wake_script" --agent=pm --max-tasks 1
               else
                 echo "--- WARNING: wake-batch.sh not executable at ${_wake_script}; PM task queued but not processed in this firing ---" >&2
               fi
@@ -391,7 +441,11 @@ if [[ "$AUTO" == "true" ]]; then
           _pm_auto_done[$_pm_proj]=1
           ;;
       esac
-    done < <(projects_cfg_list 2>/dev/null)
+    done < <(if [[ -n "$_PM_PROJECT_ARG" ]]; then
+               printf '%s\n' "$_PM_PROJECT_ARG"
+             else
+               projects_cfg_list 2>/dev/null
+             fi)
 
     # Exit if every project is done (all produced nothing or all halted/capped).
     if [[ "$_round_all_done" == "true" || "$_round_any_produced" == "false" ]]; then
@@ -432,7 +486,7 @@ if ! declare -F read_md_field >/dev/null 2>&1; then
     # shellcheck source=lib/md_field.sh
     source "${_SCRIPT_DIR}/lib/md_field.sh"
 fi
-_RAW_TARGET_VERSION="$(read_md_field --end-at-subheading "$REQUIREMENTS_FILE" "Target Version" 2>/dev/null)" || _RAW_TARGET_VERSION=""
+_RAW_TARGET_VERSION="$(read_md_field --end-at-subheading --closed-fences "$REQUIREMENTS_FILE" "Target Version" 2>/dev/null)" || _RAW_TARGET_VERSION=""
 _RAW_TARGET_VERSION="${_RAW_TARGET_VERSION%%$'\n'*}"
 _RAW_TARGET_VERSION="${_RAW_TARGET_VERSION%"${_RAW_TARGET_VERSION##*[![:space:]]}"}"
 if [[ "$_RAW_TARGET_VERSION" =~ ^\*\*(.+)\*\*$ || "$_RAW_TARGET_VERSION" =~ ^__(.+)__$ ]]; then
@@ -453,11 +507,15 @@ fi
 #   3. FAIL — no silent default to the first registered project.
 # Absent an explicit project, the PM agent cannot determine where to write the
 # task folder, the pm_backlog marker, or the materializer --team-root.
+# The name is then resolved against projects.cfg (exact name, then an
+# unambiguous prefix): a name no project is registered under is refused
+# (project_resolve.not_found) before anything is written.
 _PM_EFFECTIVE_PROJECT="${_PM_PROJECT_ARG:-${PGAI_PROJECT_NAME:-}}"
 _TARGET_PROJECT="$(pp_require_project_context "$_PM_EFFECTIVE_PROJECT")" || {
     echo "ERROR: no project specified; pass --project <name> or set PGAI_PROJECT_NAME" >&2
     exit 1
 }
+_TARGET_PROJECT="$(pp_resolve_project_name "$_TARGET_PROJECT")" || exit 1
 
 # --- Version semantics (sentinel and ceiling checks below) ---
 # Ceiling checks and the auto-sentinel refusal are semver consumption
@@ -492,8 +550,10 @@ fi
 # The chosen vX.Y.Z goes into the ticket's ## Release Version and, when the
 # section does not already read it, into the section (below, once nothing
 # else can refuse) -- as discovery writes it before it runs this script.
-# --target-as-written (discovery's own call) takes a dotted section as
-# written even when it differs from the name: an auto file's resolved patch.
+# --target-as-written takes a dotted section as written even when it
+# differs from the name; a section written as a version without exactly
+# three numbers (v0.4) is refused with or without it. Discovery does not pass it: it renames an auto file
+# to the version it resolved before it runs this script.
 _PM_TARGET_WRITE=""
 if [[ "$_pm_version_semantics" == "semver" ]]; then
     declare -F pp_run_ops >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/pp_run_ops.sh"
@@ -505,7 +565,10 @@ if [[ "$_pm_version_semantics" == "semver" ]]; then
         IFS= read -r _pm_mismatch_reason || true
     } < <(pp_run_ops pgai_agent_kanban.lib.filename_contract target \
             "$(basename "$REQUIREMENTS_FILE")" "$_PM_TARGET_SECTION")
-    if [[ "$_pm_target_kind" == "mismatch" && "$TARGET_AS_WRITTEN" == "true" ]]; then
+    # A section without exactly three numbers (v0.4) names no version to
+    # take as written: it stays a mismatch.
+    if [[ "$_pm_target_kind" == "mismatch" && "$TARGET_AS_WRITTEN" == "true" \
+        && "$_pm_target_chosen" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         _pm_target_kind="explicit"
     fi
     case "$_pm_target_kind" in
@@ -518,14 +581,29 @@ if [[ "$_pm_version_semantics" == "semver" ]]; then
             ;;
         mismatch)
             _pm_req_base="$(basename "$REQUIREMENTS_FILE")"
-            _pm_renamed="$(dirname "$REQUIREMENTS_FILE")/${_pm_target_chosen}-${_pm_req_base#*-}"
+            if [[ "$_pm_target_chosen" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                _pm_renamed="$(dirname "$REQUIREMENTS_FILE")/${_pm_target_chosen}-${_pm_req_base#*-}"
+                _pm_mismatch_remedy="Rename the file to the version its ## Target Version names, then re-run: mv $(printf '%q' "$REQUIREMENTS_FILE") $(printf '%q' "$_pm_renamed") && $(printf '%q' "${_SCRIPT_DIR}/pm-agent.sh") $(printf '%q' "$_pm_renamed") --project $(printf '%q' "$_TARGET_PROJECT")"
+            else
+                # A section without exactly three numbers (v0.4): set it to
+                # the name's version, or to auto (resolved by --auto) when
+                # the name carries none.
+                _pm_fix="${_pm_name_version:-auto}"
+                _pm_digits="${_pm_target_chosen#[vV]}"
+                _pm_digits="${_pm_digits//./\\.}"
+                _pm_sed="/^##[[:space:]]+Target[[:space:]]+Version/,/^##[[:space:]]/ s/^([[:space:]]*)[vV]?${_pm_digits}([[:space:]].*)?\$/\\1${_pm_fix}/"
+                _pm_rerun="$(printf '%q' "$REQUIREMENTS_FILE")"
+                [[ -z "$_pm_name_version" ]] && _pm_rerun="--auto"
+                _pm_mismatch_remedy="Set its ## Target Version to ${_pm_fix}, then re-run: sed -i -E $(printf '%q' "$_pm_sed") $(printf '%q' "$REQUIREMENTS_FILE") && $(printf '%q' "${_SCRIPT_DIR}/pm-agent.sh") ${_pm_rerun} --project $(printf '%q' "$_TARGET_PROJECT")"
+            fi
             # BLOCK-WORTHY: approval/invariant-by-design -- the file asks for
-            # two versions; planning either one releases the work under a
-            # version the operator did not name. Nothing has been written.
+            # two versions, or for one no version can be planned from;
+            # planning the name's releases the work under a version the
+            # operator did not name. Nothing has been written.
             pgai_emit_error_contract \
                 "requirements.target_version_mismatch" \
                 "pm-agent.sh: refusing ${_pm_req_base}: ${_pm_mismatch_reason}. Nothing was written." \
-                "Rename the file to the version its ## Target Version names, then re-run: mv $(printf '%q' "$REQUIREMENTS_FILE") $(printf '%q' "$_pm_renamed") && $(printf '%q' "${_SCRIPT_DIR}/pm-agent.sh") $(printf '%q' "$_pm_renamed") --project $(printf '%q' "$_TARGET_PROJECT")" \
+                "$_pm_mismatch_remedy" \
                 "${_TARGET_PROJECT}"
             # CENSUS-ANCHOR: pm-agent-target-version-mismatch-01
             exit 1
@@ -635,6 +713,53 @@ fi
 # --- Validate dependencies ---
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found"; exit 1; }
 
+# --- A requirement already queued for PM is not queued twice ---
+# Only a file in the project's own requirements/ folder is recorded as queued
+# (after the ticket is in pm_backlog, below), so only such a file is checked
+# here: ## Status running with a ## PM Task whose pm_backlog line is not [x] is
+# a ticket still on its way while its task folder is there, whatever its
+# status.md reads; a line whose folder is gone names a task that plans nothing
+# (_disc_pm_task_folder_gone). A PM task marked [x] has usually planned the
+# tickets now being worked, so the next test asks about those tickets.
+_PM_REQ_DIR="$(pp_requirements_dir "$_TARGET_PROJECT")"
+_PM_RECORDS_STATUS=false
+_pm_req_status=""
+if [[ -d "$_PM_REQ_DIR" && "$(cd "$(dirname "$REQUIREMENTS_FILE")" && pwd -P)" == "$(cd "$_PM_REQ_DIR" && pwd -P)" ]]; then
+    _PM_RECORDS_STATUS=true
+    # shellcheck source=lib/discovery_state.sh
+    declare -F _disc_update_bundle_pm_queued >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/discovery_state.sh"
+    _pm_req_status="$(_disc_read_status_word "$REQUIREMENTS_FILE")"
+    if [[ "$_pm_req_status" == "running" ]]; then
+        _pm_queued_task="$(_disc_read_bundle_field "$REQUIREMENTS_FILE" "PM Task" 2>/dev/null)" || _pm_queued_task=""
+        _pm_queued_task="${_pm_queued_task%%[[:space:]]*}"
+        _pm_queued_backlog="$(pp_queue_path "$_TARGET_PROJECT" "pm")"
+        if [[ -n "$_pm_queued_task" && "$_pm_queued_task" != "none" && -f "$_pm_queued_backlog" ]]; then
+            _pm_queued_line="$(grep -F -- "$_pm_queued_task" "$_pm_queued_backlog" | head -n1 || true)"
+            if [[ -n "$_pm_queued_line" ]] && ! grep -qE '^\s*-\s+\[x\]' <<< "$_pm_queued_line" \
+                && ! _disc_pm_task_folder_gone "$_pm_queued_line" "$(pp_tasks_dir "$_TARGET_PROJECT")/${_pm_queued_task}"; then
+                echo "PM ticket already queued for ${REQUIREMENTS_FILE}: ${_pm_queued_task} (its pm_backlog line is not [x]); nothing queued."
+                exit 0
+            fi
+        fi
+    fi
+fi
+
+# --- A version with tickets in work is not planned again ---
+# A file that reads running, or one outside requirements/ (which records no
+# status), is not queued while a task of its ## Target Version is unfinished
+# and has a queue line: the PM ticket or a ticket it planned is still in work,
+# and a second plan would be refused. Tickets all DONE or WONT-DO, a ticket
+# folder a stopped plan left without a queue line, or a file that reads open
+# (as after reset.sh) get a new ticket.
+if [[ "$_PM_RECORDS_STATUS" != "true" || "$_pm_req_status" == "running" ]]; then
+    declare -F get_state >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/wake_task_state.sh"
+    declare -F _wd_pm_version_has_tasks >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/wake_pm_materialize.sh"
+    if _wd_pm_version_has_tasks "$(pp_tasks_dir "$_TARGET_PROJECT")" "$REQUIREMENTS_FILE" "" queued; then
+        echo "${TARGET_VERSION} already has tickets in work (an unfinished task of that version has a queue line); nothing queued for ${REQUIREMENTS_FILE}."
+        exit 0
+    fi
+fi
+
 # --- Generate ticket ID ---
 # Format: PM-YYYYMMDD-NNN-decompose-<short-name>  (new format, no PARTICIPANT prefix)
 # short-name is derived from the requirements filename (no extension, kebab-case).
@@ -647,8 +772,8 @@ SHORT_NAME="$(echo "$REQ_NOEXT" | tr '[:upper:]' '[:lower:]' | tr '_' '-' | tr -
 # Find next available sequence number using the shared task-ID helper.
 # The helper scans the <ROLE>-<date>-* folders (here PM-<date>-*) so that
 # consecutive PM tasks on the same date receive distinct sequence numbers.
+# A missing tasks/ folder numbers 001; only the real run below creates it.
 TASKS_DIR="$(pp_tasks_dir "$_TARGET_PROJECT")"
-mkdir -p "$TASKS_DIR"
 TASK_ID="$(kanban_task_id "$TASKS_DIR" "PM" "$DATE_STAMP" "decompose-${SHORT_NAME}")"
 TASK_DIR="${TASKS_DIR}/${TASK_ID}"
 PM_BACKLOG="$(pp_queue_path "$_TARGET_PROJECT" "pm")"
@@ -760,6 +885,7 @@ EOF
   echo "To queue the ticket: run pm-agent.sh without --dry-run"
   exit 0
 fi
+mkdir -p "$TASKS_DIR"
 
 # --- Write the chosen Target Version into the requirements file ---
 # Every later reader (PM, the materializer, the release close) then sees the
@@ -904,8 +1030,29 @@ Tasks for the pm subagent (project decomposition).
 EOF
 fi
 
-# Append the task ID to the pm_backlog
-echo "- [ ] ${TASK_ID}" >> "$PM_BACKLOG"
+# Append the task ID to the pm_backlog, holding the queue lock from the read
+# to the atomic write so a marker another writer sets at the same moment is
+# kept (ops append_queue_lines; a line already present is not added twice).
+declare -F pp_run_ops >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/pp_run_ops.sh"
+pp_run_ops pgai_agent_kanban.ops append_queue_lines "$PM_BACKLOG" "- [ ] ${TASK_ID}"
+
+# --- Record the requirement as queued ---
+# The ticket is queued, so the file reads running with its ## PM Task, as
+# after a discovery pass (discovery writes the same two values again). A done
+# or wont-do file keeps its status. A failed write is a warning: the ticket is
+# queued, and an error exit would have discovery queue a second one.
+if [[ "$_PM_RECORDS_STATUS" == "true" ]]; then
+    case "$_pm_req_status" in
+        done|wont-do|duplicate|superseded) ;;
+        *)
+            if _disc_update_bundle_pm_queued "$REQUIREMENTS_FILE" "$TASK_ID"; then
+                echo "Requirements file marked running (PM task: ${TASK_ID})" >&2
+            else
+                echo "WARNING: PM ticket ${TASK_ID} is queued, but ${REQUIREMENTS_FILE} could not be marked running; set its ## Status to running and its ## PM Task to ${TASK_ID} (ls -ld $(printf '%q' "$(dirname "$REQUIREMENTS_FILE")"))" >&2
+            fi
+            ;;
+    esac
+fi
 
 echo "PM ticket created:"
 echo "  Folder  : $TASK_DIR"

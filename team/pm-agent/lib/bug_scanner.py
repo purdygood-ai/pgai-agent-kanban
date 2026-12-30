@@ -15,10 +15,12 @@ Public API
                                             -> tuple[str, Path, Path]
     release_bug_id_claim(lock_path)         -> None
     detect_duplicate_bug_ids(bugs_dir)      -> list[int]
+    BugNumbersExhausted                     the claim's refusal past BUG-NNNN 999999
 """
 
 import os
 import re
+import shlex
 import sys
 import warnings
 from datetime import datetime, UTC
@@ -50,18 +52,19 @@ _CLAIM_LOCK_RE = re.compile(r"^\.claim-(\d{4,})\.lock$")
 # The claim's "taken" rule is _BUG_TAKEN_RE below, imported from the same
 # contract module (ledger_taken_re) so the claim and discovery's remedy text
 # agree on the next free number: every entry in the bugs directory whose
-# name starts with BUG- followed by exactly four digits occupies that
-# number, whether or not the rest of the name passes the contract (a slug
-# with dots, uppercase letters or no .md suffix still holds its number), so
+# name starts with BUG- followed by a number field (four zero-padded digits,
+# or five or six digits with no leading zero) occupies that number, whether
+# or not the rest of the name passes the contract (a slug with dots,
+# uppercase letters or no .md suffix still holds its number), so
 # the claim never hands out a number a visible file already carries.  The
 # entries that count are those of every directory ledger_taken_dirs names:
 # the live bugs directory and, for <root>/projects/<project>/bugs, the
 # project's archive bugs directory, so a number an archived bug holds is
 # never handed out either.
-# Exactly four digits keeps malformed shapes from poisoning the next-number
-# arithmetic: a date-first name (e.g. BUG-20260803-001-slug.md) has a fifth
-# digit after the first four, and an under-padded name (e.g. BUG-37-slug.md)
-# has fewer than four, so neither contributes a number.
+# The number field keeps malformed shapes from poisoning the next-number
+# arithmetic: a date-first name (e.g. BUG-20260803-001-slug.md) has eight
+# digits, more than the field's six, and an under-padded name (e.g.
+# BUG-37-slug.md, an example) has fewer than four, so neither contributes a number.
 # _BUG_FILE_RE above stays loose on purpose: it drives backlog cache
 # enumeration, a separate concern from filing-time numbering safety.
 # ---------------------------------------------------------------------------
@@ -99,7 +102,9 @@ else:
     # Fallback definition when the package is not importable (e.g. a test
     # environment without a full install).  Kept byte-identical to
     # ledger_filename_contract.py's canonical BUG pattern.
-    _BUG_GATE_RE = re.compile(r"^BUG-[0-9]{4}(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$", re.IGNORECASE)
+    _BUG_GATE_RE = re.compile(
+        r"^BUG-(?:[0-9]{4}|[1-9][0-9]{4,5})(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$", re.IGNORECASE
+    )
 
 # The closed states every reader shares (done, wont-do, duplicate; the
 # retired "superseded" reads as wont-do) and the needs-operator state. The
@@ -111,8 +116,13 @@ from pgai_agent_kanban.lib.terminal_states import (  # noqa: E402
 )
 
 # Which names occupy a BUG number — the shared ledger "taken" rule (see the
-# block above _resolve_ledger_filename_re).  Group 1 is the four-digit number.
-from pgai_agent_kanban.lib.ledger_filename_contract import ledger_taken_dirs, ledger_taken_re  # noqa: E402
+# block above _resolve_ledger_filename_re).  Group 1 is the number field.
+from pgai_agent_kanban.lib.ledger_filename_contract import (  # noqa: E402
+    NUMBER_MAX as _BUG_NUMBER_MAX,
+    ledger_taken_dirs,
+    ledger_taken_re,
+)
+from pgai_agent_kanban.ops.errors import ContractError  # noqa: E402
 
 # The one markdown section reader, and the shared bug-file Status reader
 # built on it (first token of the value, lowercased; "open" when absent).
@@ -128,6 +138,20 @@ _EXCLUDED_NAMES = {"BUG-TEMPLATE.md", "README.md"}
 
 # Maximum retry attempts for claim_next_bug_id before giving up.
 _CLAIM_MAX_RETRIES = 256
+
+#: Machine key of the claim's refusal when the next number would pass
+#: BUG-NNNN 999999, the highest number the ledger filename contract accepts.
+BUG_NUMBERS_EXHAUSTED = "bug_claim.numbers_exhausted"
+
+
+class BugNumbersExhausted(ContractError, RuntimeError):
+    """The claim refused: the next BUG number would pass ``NUMBER_MAX``.
+
+    A ``ContractError``: ``str()`` of the exception is the three-line
+    dual-channel block and ``error``, ``message`` and ``remedy`` hold its
+    fields.  Also a ``RuntimeError``, so every caller that already handles a
+    failed claim handles this one too.
+    """
 
 # Durable per-bugs-dir provenance ledger claim_next_bug_id appends to on every
 # successful claim -- see _record_bug_claim below. A dotfile sitting beside
@@ -508,21 +532,22 @@ def _scan_highest_bug_num(bugs_dir: Path) -> int:
     is still visible.  Archived bug files count because a number an archived
     bug holds is not free; the archive holds no claim locks.
 
-    A name takes a number when it starts with ``BUG-`` followed by exactly
-    four digits and then a non-digit (_BUG_TAKEN_RE, the shared
+    A name takes a number when it starts with ``BUG-`` followed by a number
+    field (four zero-padded digits, or five or six digits with no leading
+    zero) and then a non-digit (_BUG_TAKEN_RE, the shared
     ``ledger_taken_re`` rule from ledger_filename_contract).  The rest of the name
     does not matter: a name that fails the strict ledger filename contract,
     such as ``BUG-0002-v1.2.3-notes-count.md`` (e.g.), still occupies 0002,
     so the claim never returns a number a file in the directory already
-    starts with.  Names without exactly four digits contribute nothing: a
+    starts with.  Names without a valid number field contribute nothing: a
     date-first ``BUG-20260803-001-*.md`` (e.g.) must never poison the
     high-water mark with its 8-digit date, and an under-padded
-    ``BUG-37-*.md`` (e.g.) carries no four-digit number at all.  The 4-digit field
+    ``BUG-37-*.md`` (e.g.) carries no number field at all.  The number field
     is always parsed with ``int()`` (never compared as a string).
     """
     highest = 0
     for entry in bugs_dir.iterdir():
-        # Names starting BUG-NNNN (exactly four digits) take their number.
+        # Names starting BUG-<number field> take their number.
         m = _BUG_TAKEN_RE.match(entry.name)
         if m:
             n = int(m.group(1))
@@ -612,6 +637,21 @@ def _record_bug_claim(bugs_path: Path, bug_id: str, claimed_by: str) -> None:
         pass
 
 
+def _refuse_numbers_exhausted(bugs_dir: str) -> None:
+    """Raise :class:`BugNumbersExhausted` for *bugs_dir*; nothing is written."""
+    message = (
+        f"claim_next_bug_id: the highest BUG number taken in {bugs_dir} (live or archived) is "
+        f"BUG-{_BUG_NUMBER_MAX}, the highest number the ledger filename contract accepts, so no "
+        "next number can be handed out and nothing was claimed"
+    )
+    remedy = f"ls -1 -- {shlex.quote(str(bugs_dir))} | sort -V | tail -n 5"
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
+    # a number past BUG-NNNN 999999 fails the ledger filename contract, so filing
+    # under it would quarantine or overwrite a bug.  Refused before any lock.
+    # CENSUS-ANCHOR: bug-scanner-numbers-exhausted-01
+    raise BugNumbersExhausted(BUG_NUMBERS_EXHAUSTED, message, remedy)
+
+
 def claim_next_bug_id(bugs_dir: str, slug: str, claimed_by: str = None, preferred_num: int = None) -> tuple:
     """Atomically claim a free BUG-NNNN slot and return the claimed bug file
     path along with a lock path that the caller must release.
@@ -674,7 +714,7 @@ def claim_next_bug_id(bugs_dir: str, slug: str, claimed_by: str = None, preferre
         fixed identity here explicitly rather than relying on the fallback.
     preferred_num:
         The number to claim when it is free, e.g. ``10`` for ``BUG-0010``
-        (an integer from 1 to 9999).  ``None`` (the default) claims the
+        (an integer from 1 to 999999).  ``None`` (the default) claims the
         next number above the highest taken, live or archived.
 
     Returns
@@ -692,7 +732,11 @@ def claim_next_bug_id(bugs_dir: str, slug: str, claimed_by: str = None, preferre
     FileNotFoundError
         If ``bugs_dir`` does not exist.
     ValueError
-        If ``preferred_num`` is not an integer from 1 to 9999.
+        If ``preferred_num`` is not an integer from 1 to 999999.
+    BugNumbersExhausted
+        If the next number above the highest taken would pass BUG-NNNN 999999,
+        the highest number the ledger filename contract accepts.  No lock
+        is written.
     RuntimeError
         If no free slot is found within ``_CLAIM_MAX_RETRIES`` attempts
         (indicates a serious filesystem or concurrency anomaly).
@@ -701,10 +745,12 @@ def claim_next_bug_id(bugs_dir: str, slug: str, claimed_by: str = None, preferre
     if not bugs_path.is_dir():
         raise FileNotFoundError(f"claim_next_bug_id: bugs directory does not exist: {bugs_dir!r}")
     if preferred_num is not None and (
-        isinstance(preferred_num, bool) or not isinstance(preferred_num, int) or not 1 <= preferred_num <= 9999
+        isinstance(preferred_num, bool)
+        or not isinstance(preferred_num, int)
+        or not 1 <= preferred_num <= _BUG_NUMBER_MAX
     ):
         raise ValueError(
-            f"claim_next_bug_id: preferred_num must be an integer from 1 to 9999 "
+            f"claim_next_bug_id: preferred_num must be an integer from 1 to {_BUG_NUMBER_MAX} "
             f"(the NNNN of BUG-NNNN), got {preferred_num!r}"
         )
 
@@ -721,6 +767,8 @@ def claim_next_bug_id(bugs_dir: str, slug: str, claimed_by: str = None, preferre
             # We re-scan on every attempt so that we see files written by
             # racing callers since the previous attempt.
             candidate_num = _scan_highest_bug_num(bugs_path) + 1
+            if candidate_num > _BUG_NUMBER_MAX:
+                _refuse_numbers_exhausted(bugs_dir)
             lock_path = _try_claim_num(bugs_path, candidate_num)
             if lock_path is not None:
                 claimed_num = candidate_num

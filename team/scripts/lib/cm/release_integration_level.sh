@@ -27,9 +27,10 @@
 #   3. Neither: the level is "not reported".
 # The TESTER task is the one Step 4d's ship decision read (_TESTER_TASK_ID,
 # which the close marker keeps for a resumed close; "none" means there was
-# none). With _TESTER_TASK_ID unset -- a caller that never ran Step 4d -- it
-# is located the way Step 4d locates it, through
-# read_ship_policy_tester_lookup (release_ship_policy_report.sh).
+# none); its folder is the live one, else the archived one a delete moved it
+# to (read_ship_policy_tester_task_dir). With _TESTER_TASK_ID unset -- a
+# caller that never ran Step 4d -- it is located the way Step 4d locates it,
+# through read_ship_policy_tester_lookup (release_ship_policy_report.sh).
 #
 # Public entry points
 # -------------------
@@ -56,8 +57,9 @@
 # Globals read: KANBAN_ROOT, PROJECT_NAME, ACTIVE_RC, _CM_PROJECT_ROOT (else
 # $KANBAN_ROOT/projects/$PROJECT_NAME), RELEASE_STATE (optional, scopes the
 # lookup to the RC's current open), _TESTER_TASK_ID (optional).
-# Dependencies: python3; pp_run_ops and read_ship_policy_tester_lookup, both
-# through release_ship_policy_report.sh, sourced below. No inline Python.
+# Dependencies: python3; pp_run_ops, read_ship_policy_tester_lookup and
+# read_ship_policy_tester_task_dir, through release_ship_policy_report.sh,
+# sourced below. No inline Python.
 
 # Guard against double-sourcing.
 if declare -F cm_release_integration_level_read >/dev/null 2>&1; then
@@ -88,7 +90,7 @@ _cm_release_integration_level_record() {
 _cm_release_integration_tester_dir() {
   local tasks_dir="${_CM_PROJECT_ROOT:-${KANBAN_ROOT}/projects/${PROJECT_NAME}}/tasks" line
   if [[ -n "${_TESTER_TASK_ID:-}" ]]; then
-    [[ "$_TESTER_TASK_ID" == "none" ]] || printf '%s\n' "${tasks_dir}/${_TESTER_TASK_ID}"
+    [[ "$_TESTER_TASK_ID" == "none" ]] || read_ship_policy_tester_task_dir "$tasks_dir" "$_TESTER_TASK_ID"
     return 0
   fi
   while IFS= read -r line; do

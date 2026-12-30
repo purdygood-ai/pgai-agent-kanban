@@ -11,7 +11,9 @@ live install. ``cm/read_state_field.py`` reads every section through
 (``lib/md_sections.py``, ``lib/atomic_write.py``, ``lib/error_contract.py``,
 ``lib/markdown_fence.py``). ``lib/semver.py`` comes too: the release's
 release-state write (``cm/write_rc_state.py release-state
---raise-last-released``) compares versions through it. A sandbox that copies
+--raise-last-released``) compares versions through it. So do
+``overwatch/ledger.py`` and the ``lib/dataclass_records.py`` it imports:
+``cm/write_rc_state.py`` imports the ledger at load. A sandbox that copies
 or links the whole package needs none of this.
 
 This list is the one copy: the flow harnesses
@@ -42,7 +44,8 @@ import sys
 _PACKAGE_DIR = pathlib.Path(__file__).resolve().parents[2] / "pgai_agent_kanban"
 
 # Package-relative paths of the section reader and the modules it imports,
-# plus the version comparison the release-state write imports.
+# plus the version comparison and the outcome ledger (with its record helper)
+# the release-state write imports.
 SECTION_READER_MODULES = (
     "task_status.py",
     "lib/md_sections.py",
@@ -50,6 +53,8 @@ SECTION_READER_MODULES = (
     "lib/error_contract.py",
     "lib/markdown_fence.py",
     "lib/semver.py",
+    "overwatch/ledger.py",
+    "lib/dataclass_records.py",
 )
 
 

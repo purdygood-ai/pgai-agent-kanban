@@ -46,15 +46,20 @@ Supported verbs (see ops/write.py _cli_main for the full list):
     remove_marker   QUEUE_FILE KEY [IGNORE_CASE]
     render_marker   QUEUE_FILE KEY MARKER [IGNORE_CASE]
     render_ensure_marker QUEUE_FILE KEY MARKER
+    commit_marker   QUEUE_FILE KEY MARKER [IGNORE_CASE]
+    commit_ensure_marker QUEUE_FILE KEY MARKER
+    append_queue_lines QUEUE_FILE LINE...
     get_markers     QUEUE_FILE KEY [IGNORE_CASE]
     scan_queue      QUEUE_FILE TASKS_ROOT ID_PATTERN LIMIT RULE...
     unmerged_branch_commits DEV_TREE BRANCH
+    keep_detached_commits WORKTREE BRANCH
 
 Project registry verbs (see ops/projects.py; options, not positionals):
     create_project  --kanban-root=ROOT --project=NAME [--scripts-dir=DIR] [...]
     add_project     --kanban-root=ROOT --project=NAME [--scripts-dir=DIR]
                     [--priority=P] [--color=C] [--no-migrate] [--dry-run]
     remove_project  --kanban-root=ROOT --project=NAME [--force] [--dry-run]
+    base_branch_step --project-cfg=FILE --project=NAME [--remote=TEXT]
 
 Seeded-template refresh (see ops/seeded_templates.py; run by install.sh and
 upgrade.sh):
@@ -103,7 +108,9 @@ VERB_MODULES: dict[str, str] = {
         ),
         "pgai_agent_kanban.ops.read",
     ),
-    **dict.fromkeys(("create_project", "add_project", "remove_project"), "pgai_agent_kanban.ops.projects"),
+    **dict.fromkeys(
+        ("create_project", "add_project", "remove_project", "base_branch_step"), "pgai_agent_kanban.ops.projects"
+    ),
     "refresh_seeded_templates": "pgai_agent_kanban.ops.seeded_templates",
     "check_project_readme": "pgai_agent_kanban.ops.project_readme",
     **dict.fromkeys(("list_locks", "release_lock"), "pgai_agent_kanban.ops.locks"),
@@ -131,8 +138,12 @@ VERB_MODULES: dict[str, str] = {
             "remove_marker",
             "render_marker",
             "render_ensure_marker",
+            "commit_marker",
+            "commit_ensure_marker",
+            "append_queue_lines",
             "get_markers",
             "unmerged_branch_commits",
+            "keep_detached_commits",
         ),
         _WRITE,
     ),

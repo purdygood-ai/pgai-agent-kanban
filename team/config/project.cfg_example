@@ -33,7 +33,7 @@
 project_name =
 
 # workflow_type: the workflow plugin that drives this project.
-# Accepted: any ready workflow plugin (release, document, testing-only).
+# Accepted: any ready workflow plugin (release, document, testing-only, feature).
 # Default: release
 workflow_type = release
 
@@ -55,8 +55,10 @@ git_remote_name = origin
 # feature branch (and puts it back after), and files that appear in a tree
 # the wake watches are moved to <temp root>/pollution/. A tree on a branch
 # the kanban did not create, or with uncommitted changes, is left alone, but
-# CM's release steps still check out branches in it. Do your own work in a
-# separate clone.
+# CM's release steps still check out branches in it: a release sets
+# uncommitted changes to tracked files aside in a git stash and puts them
+# back when it exits (a stash that no longer applies is kept and named in an
+# operator inbox entry). Do your own work in a separate clone.
 # Accepted: an absolute path; no ~ or $VARIABLES.
 # Example: /srv/checkouts/<project_name>
 # Default: empty. Where project.cfg leaves it empty the PGAI_DEV_TREE_PATH
@@ -81,7 +83,8 @@ git_repo_url =
 #   init-project-git-repo.sh --project <project_name>
 # For push_to_remote = false, create the branch locally instead (the init
 # script ALWAYS pushes — wrong for local-only mode):
-#   git branch <prefix>main main
+#   git -C <dev_tree_path> branch <prefix>main
+# (it starts from the branch checked out there, whatever its name).
 
 # branch_prefix: prefix put in front of every branch and tag the chain
 # creates (<prefix>main, <prefix>rc/vX.Y.Z, tag <prefix>vX.Y.Z). Useful when
@@ -93,19 +96,23 @@ git_repo_url =
 branch_prefix = ai_
 
 # push_to_remote: whether CM pushes the release (main branch and version tag)
-# to git_remote_name when it ships. Only the exact value false keeps
-# releases local: the operator then pushes by hand when they choose. Any
-# other value, or no value, pushes. Pushing also needs dev_tree_path set.
+# to git_remote_name when it ships. false keeps releases local: the operator
+# then pushes by hand when they choose. true, or no value, pushes. Pushing
+# also needs dev_tree_path set. Any other value (True, on, yes) is refused
+# on stderr and nothing is pushed. The scheduled push-lag check pushes only
+# for the exact value true.
 # Accepted: true|false
 # Default: true
 push_to_remote = true
 
 # temp_dir: this project's scratch directory, relative to the framework temp
 # root (PGAI_AGENT_KANBAN_TEMP_DIR, default /tmp/pgai_kanban_tmp); agents and
-# scripts route this project's transient files there.
+# scripts route this project's transient files there. The default folder
+# still holds the project's task worktrees and is swept by the temp purge too.
 # Accepted: a relative name or path under that root; no leading /, no ~ or
 # $VARIABLES.
-# Default: projects/<project_name>
+# Default: projects/<project_name> (projects/<project_name>@<hash> when
+# another install sharing the temp root owns projects/<project_name>)
 # temp_dir = projects/<project_name>
 
 # verify_project: whether OVERWATCH checks this project's README.md on each
@@ -113,9 +120,10 @@ push_to_remote = true
 # placeholder in the operator inbox, and never stops any work over it.
 # OVERWATCH sets this to false once the README passes; set it back to true
 # to have the README checked again (after editing it, say). This key is
-# per-project only: kanban.cfg has no [project] tier for it. Any value
-# other than true or false reads as true, with a warning on the sweep line.
-# Accepted: true|false
+# per-project only: kanban.cfg has no [project] tier for it. Any other
+# value (True, on, yes) is refused on the sweep's stderr, naming the value
+# and this file, and reads as true, so the README is still checked.
+# Accepted: true|false, exactly
 # Default: true
 verify_project = true
 
@@ -167,8 +175,8 @@ max_priorities_per_run = 1
 [release]
 
 # max_rc_retries: how many times OVERWATCH may cancel and rebundle one
-# bundle family (the same cargo set under a new patch number) before the
-# block escalates to a hard HALT with the full retry history. A lane whose
+# bundle family (the same cargo set under a new patch number, or the same
+# operator-authored requirements file) before the block escalates to a hard HALT with the full retry history. A lane whose
 # release chain modifies the kanban itself is best kept at 1.
 # Accepted: a non-negative whole number.
 # Inherits: project.cfg > kanban.cfg [release] max_rc_retries.
@@ -450,10 +458,10 @@ max_priorities_per_run = 1
 
 # doc_links: whether a build reads this project's doc files and records
 # where each names an indexed definition or file; false skips the doc pass.
-# Case is ignored. Read by resolve_doc_links() (team/pgai_agent_kanban/
-# codegraph/census.py). Any other value uses the default, with one warning
-# naming this key and this file.
-# Accepted: true|false
+# Read by resolve_doc_links() (team/pgai_agent_kanban/codegraph/census.py).
+# Any other value (True, on, yes) is refused with one warning naming this
+# key, the value and this file, and the default (true) stays in force.
+# Accepted: true|false, exactly
 # Inherits: project.cfg > kanban.cfg [codegraph] > true
 # Default: true
 # doc_links = true
@@ -513,9 +521,10 @@ max_priorities_per_run = 1
 # repository at (c) runs at its phase, with the release's environment; its
 # resolution line names the repository path and git blob id. When false, a
 # hook found at (c) is not run and the resolution line says it was found and
-# not allowed. Hooks at (a) and (b) are unaffected. Case is ignored; any
-# value other than true is false.
-# Accepted: true|false
+# not allowed. Hooks at (a) and (b) are unaffected. Any other value (True,
+# yes, on) is refused, naming the key, the value and this file, and reads
+# false.
+# Accepted: true|false, exactly
 # Default: false
 # allow_in_repo_hooks = false
 
@@ -528,8 +537,10 @@ cm_release_pre_squash_hook =
 
 # cm_release_pre_squash_hook_required: when true, the release HALTs before
 # the pre-squash phase if no hook is found at any of (a)-(c); the HALT names
-# the phase, the three places searched and this key.
-# Accepted: true|false
+# the phase, the three places searched and this key. Any other value (True,
+# yes, on) is refused, naming the key, the value and this file, and reads as
+# true.
+# Accepted: true|false, exactly
 # Default: false
 cm_release_pre_squash_hook_required = false
 
@@ -541,8 +552,9 @@ cm_release_pre_squash_hook_required = false
 cm_release_pre_tag_hook =
 
 # cm_release_pre_tag_hook_required: when true, the release HALTs before the
-# pre-tag phase if no hook is found at any of (a)-(c).
-# Accepted: true|false
+# pre-tag phase if no hook is found at any of (a)-(c). Any other value is
+# refused and reads as true.
+# Accepted: true|false, exactly
 # Default: false
 cm_release_pre_tag_hook_required = false
 
@@ -554,8 +566,9 @@ cm_release_pre_tag_hook_required = false
 cm_release_post_tag_hook =
 
 # cm_release_post_tag_hook_required: when true, the release HALTs before the
-# post-tag phase if no hook is found at any of (a)-(c).
-# Accepted: true|false
+# post-tag phase if no hook is found at any of (a)-(c). Any other value is
+# refused and reads as true.
+# Accepted: true|false, exactly
 # Default: false
 cm_release_post_tag_hook_required = false
 
@@ -591,7 +604,8 @@ cm_release_post_tag_hook_required = false
 
 # verbose_mode: when true, the roles in verbose_agents emit extra diagnostic
 # output (INI reads, queue scans, git operations). Only the exact value
-# true turns it on.
+# true turns it on. Any other word (True, yes, on) is refused with an error
+# that names it and reads as false.
 # Accepted: true|false
 # Default: false
 verbose_mode = false
@@ -615,7 +629,8 @@ verbose_agents = pm,coder,writer,tester,cm
 # A copy of each finished task's notes is kept at
 # $PGAI_AGENT_KANBAN_ROOT_PATH/projects/<project_name>/logs/training/<agent>/<timestamp>-<task-id>.md
 # The operator reads the notes to improve the role files and task READMEs.
-# Only the exact value true turns it on.
+# Only the exact value true turns it on. Any other word (True, yes, on) is
+# refused with an error that names it and reads as false.
 # Accepted: true|false
 # Default: false
 reasoning_trace = false
@@ -643,8 +658,9 @@ training_agents = pm,coder,writer,tester,cm
 # targeted_test_command: the command that runs only the named test files.
 # Each CODER and WRITER ticket gets the acceptance criterion "`<command>`
 # exits 0." and a constraint to run only the tests it changed, and a plan
-# criterion naming this runner without its targeted option (with no file
-# list, for a runner that has no option) is rewritten to it. {files} marks
+# criterion that only asks for a run of this runner without its targeted
+# option (with no file list, for a runner that has no option) and says
+# nothing else is rewritten to it. {files} marks
 # where the test files go (at the end when absent); the option written
 # just before {files}, with any {tests_for_changes} between them skipped,
 # is the targeted option. Join several

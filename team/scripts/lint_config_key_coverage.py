@@ -173,9 +173,16 @@ enclosing function and names neither file is a read of whichever file the
 caller passes: it marks the key read for the "not read" kinds of both files
 but is no literal site for either. Any other PATH is not a read.
 
+A function nested in another (a closure) sees the outer function's
+variables as well as its own: a parser or PATH assigned in the outer function
+decides a read made inside the closure.
+
 A SECTION or KEY that is a positional parameter of a module-level function
 (``def _tiered(root, project, key)``) is resolved through that function's
-calls by name in the same module, one level deep. Each call is a literal
+calls by name in the same module, one level deep; for a closure
+(``def read(key, fallback)`` inside the function that calls
+``read("host", ...)``) through its calls by name inside the function it is
+defined in. Each call is a literal
 site at the call when it passes a value the rules above resolve, or
 ``ROW.FIELD`` where ROW is a ``for`` target over a table of ``Class(...)``
 rows (``for spec in COUNTERS: _tiered(root, project, spec.cfg_key)``) and
@@ -989,6 +996,19 @@ def _scope_names(body_nodes: list[ast.AST], params: frozenset[str]) -> _PyScope:
     return _PyScope(params, assigns, parser_reads)
 
 
+def _enclosed_scope(outer: _PyScope, own: _PyScope) -> _PyScope:
+    """*own*, a closure's scope, extended with the names of the *outer* function it is defined in.
+
+    The closure's own parameters and assignments shadow the outer ones of
+    the same name; its parameters stay its own.
+    """
+    assigns = {k: v for k, v in outer.assigns.items() if k not in own.params}
+    assigns.update(own.assigns)
+    parser_reads = {k: v for k, v in outer.parser_reads.items() if k not in own.params}
+    parser_reads.update(own.parser_reads)
+    return _PyScope(own.params, assigns, parser_reads)
+
+
 def _function_params(func: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
     args = func.args
     names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
@@ -1185,12 +1205,30 @@ def scan_python(text: str, rel: str) -> list[ReadSite]:
             None,
         )
     ]
+    # A function nested in another (a closure) also sees the names of the
+    # function it is defined in: its scope is the outer scope's names, minus
+    # its own parameters, overlaid with its own. ast.walk visits an outer
+    # function before the functions nested in it, so the nearest outer one
+    # is the last recorded and its scope is built first.
+    outer_of: dict[ast.AST, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    scope_of: dict[ast.AST, _PyScope] = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            scopes.append((_scope_names(node.body, _function_params(node)), node.body, node))
+            params = _function_params(node)
+            scope = _scope_names(node.body, params)
+            outer = outer_of.get(node)
+            if outer is not None:
+                scope = _enclosed_scope(scope_of[outer], scope)
+            scope_of[node] = scope
+            scopes.append((scope, node.body, node))
+            for top in node.body:
+                for inner in ast.walk(top):
+                    if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        outer_of[inner] = node
     # Module-level functions, and every call of one by plain name with the
     # scope it is made in: a read whose section or key is a parameter of
-    # such a function is resolved through these calls.
+    # such a function is resolved through these calls. A closure's calls are
+    # the ones made inside the function it is defined in.
     module_funcs = {n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     calls: dict[str, list[tuple[ast.Call, _PyScope, list[ast.AST]]]] = {}
     for scope, body, _func in scopes:
@@ -1227,10 +1265,13 @@ def scan_python(text: str, rel: str) -> list[ReadSite]:
                     kinds = _py_cfg_kinds(path, scope, module)
                 if section is not None and key is not None:
                     resolved = [(node.lineno, [section], [key])]
-                elif enclosing in module_funcs:
+                elif enclosing in module_funcs or enclosing in outer_of:
                     # A parameter side: each call of the function supplies it.
                     resolved = []
+                    outer_body = outer_of[enclosing].body if enclosing in outer_of else None
                     for call, caller_scope, caller_body in calls.get(enclosing.name, []):
+                        if outer_body is not None and caller_body is not outer_body:
+                            continue
                         sides = []
                         for literal, side in ((section, section_node), (key, key_node)):
                             position = None if literal is not None else _param_position(side, scope, enclosing)

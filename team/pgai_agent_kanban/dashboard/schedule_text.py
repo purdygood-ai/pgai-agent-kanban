@@ -13,10 +13,21 @@ root, else the pseudocron schedule written as crontab lines
 scheduler's own reader), else the crontab with no other install's entries,
 which the readers show as no schedule.
 
+A ``pseudocron.cfg`` schedule runs only while the bundled scheduler runs.
+When that schedule is the answer, no crontab job line runs a script of this
+root, and the root's scheduler lock is not held
+(``ops.scheduler_path.scheduler_lock_holder``: one look at the lock file and
+one read of ``/proc/locks``; the lock is never taken), the text ends with one
+comment line, ``SCHEDULER_STOPPED_MARK`` then :func:`scheduler_stopped_notice`.
+Every cron parser skips it as a comment, so the readers keep the same rows;
+the panes that show a next run show the notice or ``not running`` instead
+(``dashboard_schedule_stopped_notice`` in ``scripts/dashboard/lib/schedule_text.sh``).
+
 Only this root's kanban lines count: ``cron_parser.lines_for_root`` drops
-every kanban job line whose script path (bare or quoted) is under another
-root and that sits outside this root's managed block, so an install beside
-one that owns the crontab never shows the other's cadence.
+every kanban job line that is not this root's by the rule of
+``pgai_agent_kanban.container.lifecycle.crontab_job_lines`` (another root's
+script path, a relative one with no ``cd <root> &&`` before it), so an
+install beside one that owns the crontab never shows the other's cadence.
 
 Usage (CLI):
     python3 team/pgai_agent_kanban/dashboard/schedule_text.py \\
@@ -27,7 +38,8 @@ Usage (CLI):
     stdin             — the crontab text the caller read (may be empty)
 
 Output:
-    The schedule text, on stdout.
+    The schedule text, on stdout; with a pseudocron schedule no scheduler
+    runs, its last line is the stopped-scheduler comment.
 
 Exit codes:
     0 — always. A pseudocron.cfg that cannot be read or loaded leaves the
@@ -52,9 +64,18 @@ if not __package__:
 
 from pgai_agent_kanban.lib.cron_parser_loader import load_cron_parser  # noqa: E402
 
-__all__ = ["PSEUDOCRON_CFG_NAME", "pseudocron_script_path", "schedule_text"]
+__all__ = [
+    "PSEUDOCRON_CFG_NAME",
+    "SCHEDULER_STOPPED_MARK",
+    "pseudocron_script_path",
+    "schedule_text",
+    "scheduler_stopped_notice",
+]
 
 PSEUDOCRON_CFG_NAME = "pseudocron.cfg"
+#: The start of the comment line that ends a pseudocron schedule no scheduler
+#: runs; scripts/dashboard/lib/schedule_text.sh matches the same text.
+SCHEDULER_STOPPED_MARK = "# pgai-kanban bundled scheduler not running: "
 
 
 def pseudocron_script_path() -> pathlib.Path:
@@ -99,11 +120,49 @@ def _own_lines(crontab_text: str, kanban_root: pathlib.Path, parser) -> str:
         return crontab_text
 
 
+def scheduler_stopped_notice(kanban_root: pathlib.Path) -> str:
+    """The one line a pane shows in place of next runs when *kanban_root*'s bundled scheduler is not running.
+
+    It names the command that starts the scheduler as ``why.sh`` prints it,
+    runnable as printed, and that a scheduler in a container is not seen.
+    """
+    from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command
+
+    start = (
+        f"PGAI_AGENT_KANBAN_ROOT_PATH={shlex.quote(str(kanban_root))} python3 "
+        + installed_script_command(kanban_root, "pseudocron.py")
+    )
+    return (
+        f"bundled scheduler not running; start it with {start} "
+        "(a scheduler inside a container running this root is not visible from here)"
+    )
+
+
+def _bundled_scheduler_stopped(crontab_text: str, kanban_root: pathlib.Path, proc_root: pathlib.Path) -> bool:
+    """True when no crontab job line runs a script of *kanban_root* and its scheduler lock is not held.
+
+    Reads the lock, never takes it; a read that fails reads as running, so
+    the panes keep the text they have always shown.
+    """
+    # Imported here: ops.scheduler_path imports from this module.
+    from pgai_agent_kanban.container.lifecycle import crontab_job_lines
+    from pgai_agent_kanban.ops.scheduler_path import scheduler_lock_holder
+
+    try:
+        if crontab_text.strip() and crontab_job_lines(crontab_text, kanban_root):
+            return False
+        held, _pid = scheduler_lock_holder(kanban_root, proc_root)
+    except Exception:  # noqa: BLE001 — a dashboard read degrades, never raises
+        return False
+    return not held
+
+
 def schedule_text(
     crontab_text: str,
     kanban_root: pathlib.Path,
     cron_parser_path: pathlib.Path,
     pseudocron_path: pathlib.Path | None = None,
+    proc_root: pathlib.Path = pathlib.Path("/proc"),
 ) -> str:
     """Return the schedule text the dashboard's readers parse.
 
@@ -114,11 +173,15 @@ def schedule_text(
         cron_parser_path: The cron_parser.py the readers parse with.
         pseudocron_path: The pseudocron.py whose reader parses the schedule
             (default: ``pseudocron_script_path()``).
+        proc_root: The process table whose ``locks`` file says whether the
+            scheduler lock is held.
 
     Returns:
         This root's crontab lines when they schedule a kanban entry or no
         pseudocron schedule is readable; else the pseudocron jobs as crontab
-        lines, the root quoted as a shell word.
+        lines, the root quoted as a shell word, ending with the
+        ``SCHEDULER_STOPPED_MARK`` line when the bundled scheduler is not
+        running.
     """
     try:
         parser = load_cron_parser(cron_parser_path)
@@ -136,7 +199,12 @@ def schedule_text(
         converted = pseudocron.crontab_text(jobs, shlex.quote(str(kanban_root)))
     except Exception:  # noqa: BLE001 — a dashboard read degrades, never raises
         return own
-    return converted or own
+    if not converted:
+        return own
+    if _bundled_scheduler_stopped(crontab_text, kanban_root, proc_root):
+        ending = "" if converted.endswith("\n") else "\n"
+        return f"{converted}{ending}{SCHEDULER_STOPPED_MARK}{scheduler_stopped_notice(kanban_root)}\n"
+    return converted
 
 
 def main(argv: list[str] | None = None) -> int:

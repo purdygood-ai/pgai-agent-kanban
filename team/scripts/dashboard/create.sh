@@ -114,7 +114,9 @@
 #   training-logs  — single-pane unified view of all agents' newest training traces
 #                           ($KANBAN_ROOT/projects/<project>/logs/training/<agent>/<ts>-<task-id>.md)
 #                           color-coded per agent, sorted by mtime (newest at top)
-#                           gated by PGAI_REASONING_TRACE=1; runs under cadence-loop.sh
+#                           gated per project by project.cfg [training]
+#                           reasoning_trace = true (PGAI_REASONING_TRACE=1 is
+#                           deprecated and still shows every project); runs under cadence-loop.sh
 #                           at a 30s active-window interval, redrawn on a change
 #                           (--redraw change; visibility-aware — see lib/cadence.sh)
 #   terminal       — two panes: the live log stream (logs.sh) on the left, one
@@ -390,9 +392,10 @@ unset SESSION_FLAG
 # started the server), so none of them is left to it: create.sh exports the
 # four here for its own children, every pane's first command exports them
 # (DASHBOARD_PANE_INSTALL_ENV, lib/pane_readiness.sh "INSTALL SCOPE"), and
-# the session's environment is set to them right after new-session. The
-# root is this run's own --kanban-root, made absolute, so a shell-env
-# sourced above that names another root does not move it.
+# the session's environment is set to them right after new-session, with
+# every live name (PGAI_PROJECT_ROOT, STOP_FILE, ...) set to this run's own
+# value or removed. The root is this run's own --kanban-root, made absolute,
+# so a shell-env sourced above that names another root does not move it.
 # ---------------------------------------------------------------------------
 KANBAN_ROOT="$(realpath -m -s -- "$KANBAN_ROOT")"
 export KANBAN_ROOT
@@ -924,8 +927,10 @@ HUMAN_REVIEW_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL}
 
 # Human-review window — right pane: read-only OVERWATCH auto-resolutions
 # ledger listing (RC, attempt N/M, decision, outcome, evidence links).
-# Beside Approvals; informs only, never approves or mutates state.
-AUTO_RESOLUTIONS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/auto-resolutions.sh --kanban-root ${Q_KANBAN_ROOT}"
+# Beside Approvals; informs only, never approves or mutates state. Its
+# entries print in file order, oldest first, so it paints its last rows
+# (--tail).
+AUTO_RESOLUTIONS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow --tail -- ${Q_SCRIPT_DIR}/auto-resolutions.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Metrics window — right pane running show-metrics.sh under cadence-loop.sh.
 # Shows historical RC metrics from history.csv (last 10 RCs): rc, wall time,
@@ -940,7 +945,8 @@ SHOW_METRICS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL}
 #
 # PGAI_VERBOSE_MODE and PGAI_REASONING_TRACE are passed through the environment
 # at session-creation time so pane commands respect the operator's current
-# settings. training-logs.sh reads PGAI_REASONING_TRACE as a global override;
+# settings. training-logs.sh reads PGAI_REASONING_TRACE as a global override,
+# deprecated in favour of each project's project.cfg [training] reasoning_trace;
 # debug-logs.sh gates on each project's project.cfg [debug] verbose_mode.
 _VERBOSE_MODE="${PGAI_VERBOSE_MODE:-}"
 _REASONING_TRACE="${PGAI_REASONING_TRACE:-}"
@@ -982,15 +988,17 @@ tmux new-session -d -s "$SESSION_NAME" -n "main" -x "220" -y "50"
 
 # The session belongs to this install: stamp it with this install's root
 # (the option create, attach, detach and kill compare against, see
-# lib/session_name.sh), and set the install values in its environment, so
-# every pane, hook and run-shell the session starts from here on carries
-# them. The session's first pane was started by new-session with the
-# server's environment; respawning it, before anything is typed into it,
-# restarts its shell with the session's.
+# lib/session_name.sh), and set the install values in its environment, with
+# each live name set to this run's own value or removed, so every pane, hook
+# and run-shell the session starts from here on carries this install's paths
+# and none of the server's. The session's first pane was started by
+# new-session with the server's environment; respawning it, before anything
+# is typed into it, restarts its shell with the session's, and with the pane
+# environment every dashboard pane is started with (PGAI_DASHBOARD_PANE_ENV).
 tmux set-option -t "$SESSION_NAME" "$DASHBOARD_ROOT_STAMP_OPTION" "$(dashboard_root_stamp_value "$KANBAN_ROOT")"
 tmux set-option -t "$SESSION_NAME" @pgai_dashboard_scripts "$SCRIPT_DIR"
 dashboard_set_session_install_env "$SESSION_NAME" "$KANBAN_ROOT" "$PGAI_AGENT_KANBAN_TEMP_DIR"
-tmux respawn-pane -k -t "${SESSION_NAME}:main.0"
+tmux respawn-pane "${PGAI_DASHBOARD_PANE_ENV[@]}" -k -t "${SESSION_NAME}:main.0"
 
 # ---------------------------------------------------------------------------
 # Pane signal-safety: readiness directory + armed-pane tracking
@@ -1031,7 +1039,7 @@ PANE_ARMED_LABELS=()
 # goes on to run and does not need reinstalling.
 #
 # --defer-marker: for the two panes whose first command ends in a bare
-# `exec bash` / `exec bash -l` (see lib/pane_readiness.sh's
+# `exec env -u HISTFILE bash` / `... bash -l` (see lib/pane_readiness.sh's
 # dashboard_pane_wrap_cmd_no_marker header for why that exec drops the
 # ignore trap this function would otherwise install). Wraps via
 # dashboard_pane_wrap_cmd_no_marker instead — trap only, no armed-report
@@ -1137,7 +1145,10 @@ dashboard_dispatch_board_panes() {
 # which would hand every session on the server the dashboard's three-line
 # status bar), except terminal-overrides, which tmux keeps per server and
 # which is therefore appended only when the server does not already carry
-# the entry -- re-creating the dashboard never stacks duplicates. The
+# the entry -- re-creating the dashboard never stacks duplicates.
+# default-terminal is a server option too, so it is not set at all: each
+# pane is started with TERM=tmux-256color instead (PGAI_DASHBOARD_PANE_ENV,
+# lib/dashboard_constants.sh), leaving other sessions' terminal type. The
 # window-status-style the status formats reference is a window option tmux
 # cannot scope to a session; dashboard_apply_window_status_style sets it on
 # each of this session's windows once they exist. @pgai_dashboard marks the
@@ -1146,8 +1157,8 @@ dashboard_dispatch_board_panes() {
 # Truecolor (24-bit) support — required for project tag color rendering.
 # column-render.sh and legend-render.sh emit ANSI 24-bit truecolor
 # sequences (\033[38;2;R;G;Bm) to render each project's configured
-# display_color from projects.cfg. Without default-terminal tmux-256color
-# (which carries the Tc flag) and the Tc/RGB terminal-overrides for the
+# display_color from projects.cfg. Without TERM=tmux-256color in every
+# pane (which carries the Tc flag) and the Tc/RGB terminal-overrides for the
 # outer xterm-256color client, tmux strips those sequences and every
 # project tag square ■ renders in the default terminal color. Basic
 # 8-color ANSI (status colors: green/amber/red) is unaffected.
@@ -1219,7 +1230,6 @@ DASHBOARD_STATUS_BAR_CLOCK_BY_TMUX=0
 dashboard_apply_session_options() {
   local session="$1" interval="$2" override existing bottom='#{@pgai_status_bottom}'
   tmux set-option -t "$session" @pgai_dashboard 1
-  tmux set-option -t "$session" default-terminal "tmux-256color"
   existing="$(tmux show-options -sv terminal-overrides 2>/dev/null || true)"
   for override in "xterm-256color:Tc" "xterm-256color:RGB"; do
     grep -qF -- "$override" <<< "$existing" || tmux set-option -sa terminal-overrides ",${override}"
@@ -1290,16 +1300,16 @@ dashboard_start_status_loop "$SESSION_NAME" "$REFRESH_INTERVAL" "$KANBAN_ROOT"
 # NOTE: after subsequent left-column vertical splits (steps 3-4), tmux renumbers panes
 # in top-to-bottom, left-to-right order — the right-column pane ends up as pane 4, NOT pane 1.
 # QUEUES_PCT is sourced from lib/dashboard_constants.sh (value 25).
-tmux split-window -t "${SESSION_NAME}:main.0" -h -l "${QUEUES_PCT}%"
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:main.0" -h -l "${QUEUES_PCT}%"
 
 # Step 3: split the left area (pane 0) vertically — left-bottom 40% (becomes PROGRESS).
 # After split: left-top (pane 0), left-bottom (pane 1), right (pane 2 after renumber).
-tmux split-window -t "${SESSION_NAME}:main.0" -v -l 40%
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:main.0" -v -l 40%
 
 # Step 4: split the top-left area (pane 0) vertically — HEADER at top (~11%), middle below.
 # After split: pane 0=HEADER(top-left), pane 1=middle-left (LOGS), pane 2=bottom-left
 # (PROGRESS), pane 3=RIGHT.
-tmux split-window -t "${SESSION_NAME}:main.0" -v -l 82%
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:main.0" -v -l 82%
 
 # After steps 2-4, tmux renumbers panes in top-to-bottom, left-to-right order,
 # producing the final 4-pane layout directly (no further split needed now that
@@ -1485,7 +1495,7 @@ dashboard_send_armed_keys "main.3" "${QUEUES_CMD}"
 # dashboard_dispatch_board_panes sends the column commands of the same column
 # set and the legend command both windows share.
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "operator"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "operator"
 dashboard_build_board_window "${SESSION_NAME}" "operator" \
     "${PGAI_OPERATOR_SHELL_PCT}" "${PGAI_OPERATOR_SHELL_MIN_ROWS}" \
     "${OPERATOR_WORKBENCH_PCT}" "${OPERATOR_WORKBENCH_MIN_COLS}" \
@@ -1549,14 +1559,14 @@ tmux select-pane -t "${SESSION_NAME}:operator.${OP_SHELL_PANE}"
 # default column set, split (3 + 5): [dashboard] operator_board_agents
 # shapes the Operator window alone.
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "visibility"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "visibility"
 dashboard_build_board_window "${SESSION_NAME}" "visibility" 0
 dashboard_dispatch_board_panes "visibility"
 
 # ---------------------------------------------------------------------------
 # Window: Attention — blocked tasks panel (attention.sh)
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "attention"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "attention"
 dashboard_send_armed_keys "attention" "${ATTENTION_CMD}"
 
 # ---------------------------------------------------------------------------
@@ -1595,7 +1605,8 @@ dashboard_send_armed_keys "attention" "${ATTENTION_CMD}"
 # per-pane jitter plus its `clear` before the first render are what a bare
 # renderer invocation would otherwise be missing (see
 # lint_pane_refresh_cadence.py). Both bands redraw on a change and on the
-# slow tick (--redraw change+slow).
+# slow tick (--redraw change+slow). The event band prints a whole day's
+# signal lines oldest first, so it paints its last rows (--tail).
 #
 # Split sequence:
 #   Step 1: window created → pane 0 (full)
@@ -1604,12 +1615,12 @@ dashboard_send_armed_keys "attention" "${ATTENTION_CMD}"
 #           takes the rest.
 # ---------------------------------------------------------------------------
 SCHED_STATUS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/status-band.sh --kanban-root ${Q_KANBAN_ROOT}"
-SCHED_EVENT_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/event-band.sh --kanban-root ${Q_KANBAN_ROOT}"
+SCHED_EVENT_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow --tail -- ${Q_SCRIPT_DIR}/event-band.sh --kanban-root ${Q_KANBAN_ROOT}"
 
-tmux new-window -t "${SESSION_NAME}" -n "schedule"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "schedule"
 
 # Step 2: list band on top, event band below.
-tmux split-window -t "${SESSION_NAME}:schedule.0" -v
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:schedule.0" -v
 # Final: 0=list 1=event
 
 SCHED_WIDTH=$(tmux display-message -t "${SESSION_NAME}:schedule" -p '#{window_width}')
@@ -1647,8 +1658,8 @@ dashboard_send_armed_keys "schedule.1" "${SCHED_EVENT_CMD}"
 #   The right pane is sized to show 10 tags comfortably; the left pane keeps
 #   the wider view for the full git-status output.
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "git"
-tmux split-window -t "${SESSION_NAME}:git.0" -h -l 35%
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "git"
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:git.0" -h -l 35%
 dashboard_send_armed_keys "git.0" "${GIT_STATUS_CMD}"
 dashboard_send_armed_keys "git.1" "${GIT_RECENT_TAGS_CMD}"
 
@@ -1661,7 +1672,7 @@ dashboard_send_armed_keys "git.1" "${GIT_RECENT_TAGS_CMD}"
 # change and on the slow tick (--redraw change+slow; visibility-aware — see
 # lib/cadence.sh).
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "metadata"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "metadata"
 dashboard_send_armed_keys "metadata" "${METADATA_CMD}"
 
 # ---------------------------------------------------------------------------
@@ -1685,8 +1696,8 @@ dashboard_send_armed_keys "metadata" "${METADATA_CMD}"
 #   show-metrics.sh table pane gets ~60% so the cache-write column
 #   does not get truncated by tmux.
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "rc-metrics"
-tmux split-window -t "${SESSION_NAME}:rc-metrics.0" -h -l 60%
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "rc-metrics"
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:rc-metrics.0" -h -l 60%
 dashboard_send_armed_keys "rc-metrics.0" "${METRICS_CMD}"
 dashboard_send_armed_keys "rc-metrics.1" "${SHOW_METRICS_CMD}"
 
@@ -1711,15 +1722,15 @@ dashboard_send_armed_keys "rc-metrics.1" "${SHOW_METRICS_CMD}"
 # ---------------------------------------------------------------------------
 AGENT_METRICS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/agent-metrics.sh --kanban-root ${Q_KANBAN_ROOT}"
 AGENT_METRICS_ALL_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/agent-metrics.sh --all --kanban-root ${Q_KANBAN_ROOT}"
-tmux new-window -t "${SESSION_NAME}" -n "agent-metrics"
-tmux split-window -t "${SESSION_NAME}:agent-metrics.0" -h -l 50%
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "agent-metrics"
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:agent-metrics.0" -h -l 50%
 dashboard_send_armed_keys "agent-metrics.0" "${AGENT_METRICS_CMD}"
 dashboard_send_armed_keys "agent-metrics.1" "${AGENT_METRICS_ALL_CMD}"
 
 # ---------------------------------------------------------------------------
 # Window: Logs full-screen (named "logs")
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "logs"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "logs"
 dashboard_send_armed_keys "logs" "${LOGS_WIN_CMD}"
 
 # ---------------------------------------------------------------------------
@@ -1736,7 +1747,7 @@ dashboard_send_armed_keys "logs" "${LOGS_WIN_CMD}"
 #
 # Layout: single pane (full window).
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "debug-logs"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "debug-logs"
 
 # Single pane: send the unified merged stream command.
 # env passes PGAI_VERBOSE_MODE through; debug-logs.sh's own gate is project.cfg.
@@ -1749,8 +1760,9 @@ dashboard_send_armed_keys "debug-logs.0" \
 # Single pane showing all agents' newest training traces in one color-coded
 # view (same color scheme as logs.sh), checked every 30 seconds and redrawn
 # when a trace changed.
-# When PGAI_REASONING_TRACE=1, or a project has [training] reasoning_trace =
-#   true or an existing training folder: shows each agent's newest trace per
+# When a project has [training] reasoning_trace = true or an existing
+#   training folder, or PGAI_REASONING_TRACE=1 (deprecated; every project
+#   shows): shows each agent's newest trace per
 #   project, sorted by modification time (newest first, at the top).
 # When none of those holds: shows a placeholder message.
 #
@@ -1759,12 +1771,12 @@ dashboard_send_armed_keys "debug-logs.0" \
 #
 # Layout: single pane (full window).
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "training-logs"
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "training-logs"
 
 # Single pane: send the unified merged trace command under cadence-loop.sh
 # (30s active-window interval, redrawn on a change with --redraw change;
 # visibility-aware — see lib/cadence.sh).
-# env passes PGAI_REASONING_TRACE so the helper script sees it at startup.
+# env passes the deprecated PGAI_REASONING_TRACE so the helper script still sees it at startup.
 dashboard_send_armed_keys "training-logs.0" \
   "${Q_SCRIPT_DIR}/cadence-loop.sh --interval 30 --redraw change -- env PGAI_REASONING_TRACE=${_REASONING_TRACE} ${Q_SCRIPT_DIR}/training-logs.sh --kanban-root ${Q_KANBAN_ROOT}"
 
@@ -1777,16 +1789,19 @@ dashboard_send_armed_keys "training-logs.0" \
 #
 # Layout: horizontal split, logs occupy 60% of width on the left.
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "terminal"
-tmux split-window -t "${SESSION_NAME}:terminal.0" -h -l 40%
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "terminal"
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:terminal.0" -h -l 40%
 
 dashboard_send_armed_keys "terminal.0" "${LOGS_WIN_CMD}"
 # --defer-marker: see "WHY THE RE-ARM" in lib/operator_shell.sh's header,
 # the operator shell's matching first command -- the armed-report touch must
-# wait for the re-arm below, not land here ahead of the `exec bash` that
+# wait for the re-arm below, not land here ahead of the `exec` of bash that
 # drops the ignore trap this line installs.
-dashboard_send_armed_keys "terminal.1" "cd ${Q_KANBAN_ROOT} && exec bash" --defer-marker
-# Re-arm after the exec: `exec bash` above starts a brand new bash that
+# The resident shell starts without the pane's empty HISTFILE, so it keeps
+# the user's history; see "WHY HISTORY IS OFF UNTIL THE LAST LINE" in the
+# same header for the re-arm line's history settings.
+dashboard_send_armed_keys "terminal.1" "cd ${Q_KANBAN_ROOT} && exec env -u HISTFILE bash" --defer-marker
+# Re-arm after the exec: the `exec` above starts a brand new bash that
 # does NOT keep the ignore trap the wrapped first command installed (see
 # "WHY THE RE-ARM" in lib/operator_shell.sh's header for the empirical
 # proof). A `trap` builtin call typed into the now-resident shell, not
@@ -1794,8 +1809,10 @@ dashboard_send_armed_keys "terminal.1" "cd ${Q_KANBAN_ROOT} && exec bash" --defe
 # folded into this SAME typed line (never a separate send-keys call) so the
 # marker can never exist ahead of this specific, actually-resident
 # process's own trap install -- the same header says why that ordering is
-# load-bearing.
-tmux send-keys -t "${SESSION_NAME}:terminal.1" "$(dashboard_typed_line "trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; $(dashboard_pane_arm_report "$PANE_ARMED_DIR" "terminal.1")")" Enter
+# load-bearing. History is off from right after the trap to the end of the
+# line, so the line is not recorded, and on again after it, which loads the
+# user's history file again.
+tmux send-keys -t "${SESSION_NAME}:terminal.1" "$(dashboard_typed_line "trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; set +o history; history -c; $(dashboard_pane_arm_report "$PANE_ARMED_DIR" "terminal.1"); set -o history")" Enter
 
 # ---------------------------------------------------------------------------
 # Window: human-review — Approvals (left) + Auto-Resolutions (right)
@@ -1823,8 +1840,8 @@ tmux send-keys -t "${SESSION_NAME}:terminal.1" "$(dashboard_typed_line "trap '' 
 # active-window interval, redrawn on a change and on the slow tick
 # (--redraw change+slow; visibility-aware — see lib/cadence.sh).
 # ---------------------------------------------------------------------------
-tmux new-window -t "${SESSION_NAME}" -n "human-review"
-tmux split-window -t "${SESSION_NAME}:human-review.0" -h -l 35%
+tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "human-review"
+tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:human-review.0" -h -l 35%
 dashboard_send_armed_keys "human-review.0" "${HUMAN_REVIEW_CMD}"
 dashboard_send_armed_keys "human-review.1" "${AUTO_RESOLUTIONS_CMD}"
 
@@ -1910,10 +1927,10 @@ for _DRILL_PROJ in "${_DRILL_PROJECTS[@]}"; do
     # ---------------------------------------------------------------------------
     _DRILL_DOC_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-document-drill.sh --project ${_DRILL_PROJ} ${Q_RENDERER_ARGS}"
 
-    tmux new-window -t "${SESSION_NAME}" -n "${_DRILL_WIN}"
+    tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "${_DRILL_WIN}"
 
     # Split: bottom 45% = LOGS, top 55% = document drill pane
-    tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 45%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 45%
 
     dashboard_send_armed_keys "${_DRILL_WIN}.0" "${_DRILL_DOC_CMD}"
     dashboard_send_armed_keys "${_DRILL_WIN}.1" "${_DRILL_LOGS_CMD}"
@@ -1934,16 +1951,16 @@ for _DRILL_PROJ in "${_DRILL_PROJECTS[@]}"; do
     _DRILL_PROGRESS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-progress.sh --project ${_DRILL_PROJ} ${Q_RENDERER_ARGS}"
     _DRILL_CRON_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/next-cron-firings.sh --kanban-root ${Q_KANBAN_ROOT}"
 
-    tmux new-window -t "${SESSION_NAME}" -n "${_DRILL_WIN}"
+    tmux new-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}" -n "${_DRILL_WIN}"
 
     # Step B: bottom 40% = the QUEUES / PROGRESS / CRON row
-    tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 40%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 40%
     # Step C: split top area — HEADER at top (~11%), LOGS in the middle below
-    tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 82%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 82%
     # Step D: split the bottom row — QUEUES left (~30%), right 70%
-    tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.2" -h -l 70%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:${_DRILL_WIN}.2" -h -l 70%
     # Step E: split right half — PROGRESS (~45% total), CRON right (~25% total)
-    tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.3" -h -l 36%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${SESSION_NAME}:${_DRILL_WIN}.3" -h -l 36%
 
     dashboard_send_armed_keys "${_DRILL_WIN}.0" "${_DRILL_HEADER_CMD}"
     dashboard_send_armed_keys "${_DRILL_WIN}.2" "${_DRILL_QUEUES_CMD}"

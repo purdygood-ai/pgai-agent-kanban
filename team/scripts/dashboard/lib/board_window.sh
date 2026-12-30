@@ -595,33 +595,33 @@ dashboard_build_board_window() {
     # --- Splits: create the panes; sizes are corrected by the resize pass ---
     # Legend first, as the bottom row of the full window:
     #   0=content, 1=legend
-    tmux split-window -t "${target}.0" -v -l "$legend_h"
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.0" -v -l "$legend_h"
     # Workbench column off the right of everything above the legend, so it
     # spans the board and the shell row (operator only):
     #   0=board region, 1=workbench, 2=legend
     if [[ "$workbench_w" -gt 0 ]]; then
-        tmux split-window -t "${target}.0" -h -l "${workbench_pct}%"
+        tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.0" -h -l "${workbench_pct}%"
     fi
     # Shell row under the board, inside the board region (operator only):
     #   0=content, 1=shell, [2=workbench,] 2 or 3=legend
     if [[ "$shell_h" -gt 0 ]]; then
-        tmux split-window -t "${target}.0" -v -l "$shell_h"
+        tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.0" -v -l "$shell_h"
     fi
     # Board content → left and right regions (split ~40/60, merged ~75/25;
     # the resize pass sets the real widths). Each split inserts its new pane
     # directly after the pane it targets, pushing the shell, workbench and
     # legend panes one index further down every time.
-    tmux split-window -t "${target}.0" -h -l 60%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.0" -h -l 60%
     # Left region → BUGS | PRIORITIES | REQUIREMENTS
-    tmux split-window -t "${target}.0" -h -l 67%
-    tmux split-window -t "${target}.1" -h -l 50%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.0" -h -l 67%
+    tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.1" -h -l 50%
     # Right region (now pane 3): AGENTS as it stands for merged; for split
     # → PM | CODER | WRITER | TESTER | CM
     if [[ "$column_set" == "split" ]]; then
-        tmux split-window -t "${target}.3" -h -l 80%
-        tmux split-window -t "${target}.4" -h -l 75%
-        tmux split-window -t "${target}.5" -h -l 67%
-        tmux split-window -t "${target}.6" -h -l 50%
+        tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.3" -h -l 80%
+        tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.4" -h -l 75%
+        tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.5" -h -l 67%
+        tmux split-window "${PGAI_DASHBOARD_PANE_ENV[@]}" -t "${target}.6" -h -l 50%
     fi
 
     local next_pane="$column_count"

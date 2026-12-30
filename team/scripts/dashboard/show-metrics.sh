@@ -69,6 +69,15 @@ while [[ $_i -lt ${#_args[@]} ]]; do
     --project)
       _next=$(( _i + 1 ))
       PROJECT_NAME="${_args[$_next]:-}"
+      if [[ -z "$PROJECT_NAME" || "$PROJECT_NAME" == --* ]]; then
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would show every project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_show_metrics.project_needs_value" \
+          "show-metrics.sh: --project needs a value (see show-metrics.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: dashboard-show-metrics-project-needs-value-01
+        exit 1
+      fi
       _i=$(( _i + 1 ))
       ;;
     --last)

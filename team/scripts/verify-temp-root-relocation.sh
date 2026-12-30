@@ -264,6 +264,9 @@ echo "==================================================================="
 UNIT_EXIT=0
 (
     unset _PGAI_TEMP_SH_LOADED 2>/dev/null || true
+    # A project folder under the old temp root disagrees with the relocated
+    # one, and the runner's prelude would refuse it (env.live_path_mismatch).
+    unset PP_TEMP_DIR
     export PGAI_AGENT_KANBAN_TEMP_DIR="$RELOCATED_TEMP_ROOT"
     export PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT"
     bash "${TEAM_SCRIPTS}/run-unit-tests.sh" $VERBOSE_FLAG
@@ -276,6 +279,9 @@ echo "==================================================================="
 INTEG_EXIT=0
 (
     unset _PGAI_TEMP_SH_LOADED 2>/dev/null || true
+    # A project folder under the old temp root disagrees with the relocated
+    # one, and the runner's prelude would refuse it (env.live_path_mismatch).
+    unset PP_TEMP_DIR
     export PGAI_AGENT_KANBAN_TEMP_DIR="$RELOCATED_TEMP_ROOT"
     export PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT"
     bash "${TEAM_SCRIPTS}/run-integration-tests.sh" $VERBOSE_FLAG

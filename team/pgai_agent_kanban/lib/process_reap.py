@@ -7,14 +7,26 @@ in a session of its own) outlives the agent and re-parents to PID 1, where
 no process-group signal reaches it. This module finds such processes by
 what they carry rather than by who their parent is, and stops them.
 
-Two ways to name them:
+Three ways to name them:
 
   * ``--env NAME=VALUE`` -- every process whose environment holds exactly
     ``NAME=VALUE``. The wake exports a unique ``PGAI_AGENT_RUN_ID`` into the
     agent run it launches, every process the run starts inherits it, and no
-    other process on the host has that value.
+    other process on the host has that value. A process the stop itself
+    makes start (a supervisor that starts a new worker when told to stop)
+    carries the value too, so after a stop the scan is made again and what
+    is new is stopped, for at most three rounds; what a fourth scan still
+    finds new is reported ``left-running`` and not signalled.
   * ``--cwd-under DIR`` -- every process whose working directory is DIR or
     inside it: what still runs in a scratch directory about to be removed.
+    This process or an ancestor of it working inside DIR is not signalled
+    and is reported ``kept``, so the directory is not removed under it.
+  * ``--cmdline-under DIR`` -- every process one of whose command-line
+    arguments is DIR or a path inside it (an argument ``NAME=PATH`` counts
+    by its PATH): what a test run left running from its own scratch
+    directory. The whole command line is compared, never the shortened text
+    printed, and ``DIR-2`` is not inside ``DIR``. No process is chosen by
+    its name.
 
 Never signalled: this process and its ancestors, PID 1, and any process
 whose ``/proc`` entry this account cannot read (another user's). With
@@ -27,7 +39,7 @@ seconds. Before every signal the process's start time is read again, so a
 pid the kernel has recycled to an unrelated process is never signalled.
 
 Usage:
-    python3 -m pgai_agent_kanban.lib.process_reap (--env NAME=VALUE | --cwd-under DIR)
+    python3 -m pgai_agent_kanban.lib.process_reap (--env NAME=VALUE | --cwd-under DIR | --cmdline-under DIR)
         [--grace SECONDS] [--skip-terminals] [--dry-run]
 
 Output: one line per matched process, on stdout:
@@ -36,8 +48,10 @@ Output: one line per matched process, on stdout:
 
 where outcome is ``terminated`` (gone after SIGTERM), ``killed`` (gone
 after SIGKILL), ``survived`` (still present after SIGKILL and the second
-wait: in kernel teardown), ``kept`` (``--skip-terminals`` left it), or with
-``--dry-run`` ``would-stop`` (nothing is signalled).
+wait: in kernel teardown), ``kept`` (``--skip-terminals`` left it, or it is
+this process or an ancestor working inside the ``--cwd-under`` directory),
+``left-running`` (``--env``: still new after the last round, not
+signalled), or with ``--dry-run`` ``would-stop`` (nothing is signalled).
 
 A ``/proc`` read that fails for any reason other than the process having
 exited (a permission or mount problem, not ``ENOENT``/``ESRCH``) is counted,
@@ -47,10 +61,11 @@ goes to stderr after the process lines:
     process_reap: unreadable=<count> first_errno=<ERRNAME> first_path=<path> ...
 
 Exit status: 0 when no matched process is left running (nothing matched
-included); 3 when one is (``kept`` or ``survived``); 4 when ``/proc`` itself
-could not be listed, so nothing was scanned; 2 for a usage error, an
-``--env`` value that is not ``NAME=VALUE`` with both parts non-empty, or a
-``--cwd-under`` that is not an existing directory other than ``/``.
+included); 3 when one is (``kept``, ``survived`` or ``left-running``); 4
+when ``/proc`` itself could not be listed, so nothing was scanned; 2 for a
+usage error, an ``--env`` value that is not ``NAME=VALUE`` with both parts
+non-empty, or a ``--cwd-under`` or ``--cmdline-under`` that is not an
+existing directory other than ``/``.
 ``--help`` prints this text and exits 0.
 
 Public API:
@@ -58,6 +73,8 @@ Public API:
     ReadFailures
     find_by_env(entry) -> list[ProcessRecord]
     find_by_cwd(directory) -> list[ProcessRecord]
+    find_by_cmdline(directory) -> list[ProcessRecord]
+    protected_by_cwd(directory) -> list[ProcessRecord]
     stop(records, grace_seconds) -> list[tuple[ProcessRecord, str]]
     read_failures() -> ReadFailures
     reset_read_failures() -> None
@@ -68,6 +85,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import errno
+import functools
 import os
 import pathlib
 import shlex
@@ -96,8 +114,10 @@ __all__ = [
     "EXIT_USAGE",
     "ProcessRecord",
     "ReadFailures",
+    "find_by_cmdline",
     "find_by_cwd",
     "find_by_env",
+    "protected_by_cwd",
     "read_failures",
     "reset_read_failures",
     "stop",
@@ -118,7 +138,10 @@ OUTCOME_TERMINATED = "terminated"
 OUTCOME_KILLED = "killed"
 OUTCOME_SURVIVED = "survived"
 OUTCOME_KEPT = "kept"
+OUTCOME_LEFT_RUNNING = "left-running"
 OUTCOME_WOULD_STOP = "would-stop"
+# Most stop rounds an --env reap makes; a later scan's new processes are left running.
+_ENV_STOP_ROUNDS = 3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -340,6 +363,56 @@ def find_by_cwd(directory: str | os.PathLike[str]) -> list[ProcessRecord]:
     return found
 
 
+def protected_by_cwd(directory: str | os.PathLike[str]) -> list[ProcessRecord]:
+    """This process and its ancestors (not PID 1) whose working directory is *directory* or inside it.
+
+    :func:`find_by_cwd` never lists them, as they are never signalled; a
+    caller about to remove *directory* reports them so it keeps it instead.
+    """
+    target = os.path.realpath(directory)
+    found = []
+    for pid in sorted(_protected_pids() - {1}):
+        cwd = _cwd(pid)
+        if cwd is None or not _inside(cwd, target):
+            continue
+        record = _record(pid, cwd)
+        if record is not None:
+            found.append(record)
+    return found
+
+
+def _names_path_inside(argument: str, targets: tuple[str, ...]) -> bool:
+    """True when *argument*, or the value of a ``NAME=VALUE`` argument, is a target or a path inside one."""
+    values = {argument, argument.partition("=")[2]}
+    return any(value and _inside(value, target) for value in values for target in targets)
+
+
+def find_by_cmdline(directory: str | os.PathLike[str]) -> list[ProcessRecord]:
+    """Every readable process one of whose command-line arguments names *directory* or a path inside it.
+
+    The whole ``/proc/<pid>/cmdline`` is read, argument by argument; an
+    argument counts when it is *directory* or begins with *directory*
+    and ``/`` (so ``<directory>-2`` does not), compared with *directory*
+    as given (made absolute) and as resolved, since a command line keeps
+    the form its caller wrote.
+    """
+    given = os.path.normpath(os.path.abspath(directory))
+    targets = tuple(dict.fromkeys((given, os.path.realpath(directory))))
+    found = []
+    for pid in _candidate_pids():
+        try:
+            raw = (_PROC / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            continue
+        arguments = (part.decode("utf-8", "replace") for part in raw.split(b"\0") if part)
+        if not any(_names_path_inside(argument, targets) for argument in arguments):
+            continue
+        record = _record(pid)
+        if record is not None:
+            found.append(record)
+    return found
+
+
 def _signal(record: ProcessRecord, signum: int) -> None:
     if not _is_running(record.pid, record.start_time):
         return
@@ -413,6 +486,11 @@ def _parser() -> argparse.ArgumentParser:
     which.add_argument(
         "--cwd-under", metavar="DIR", help="stop every process whose working directory is DIR or inside it"
     )
+    which.add_argument(
+        "--cmdline-under",
+        metavar="DIR",
+        help="stop every process whose command line has an argument that is DIR or a path inside it",
+    )
     parser.add_argument(
         "--grace",
         type=float,
@@ -456,6 +534,44 @@ def _refuse_scope(error: str, message: str, remedy: str) -> int:
     return EXIT_USAGE
 
 
+def _stop_or_keep(records: list[ProcessRecord], args: argparse.Namespace) -> list[tuple[ProcessRecord, str]]:
+    """Stop *records* (or, with ``--dry-run``, say they would be); a terminal's with ``--skip-terminals`` is kept."""
+    kept = [r for r in records if args.skip_terminals and r.has_terminal]
+    to_stop = [r for r in records if r not in kept]
+    if args.dry_run:
+        outcomes = [(r, OUTCOME_WOULD_STOP) for r in to_stop]
+    else:
+        outcomes = stop(to_stop, args.grace)
+    return outcomes + [(r, OUTCOME_KEPT) for r in kept]
+
+
+def _stop_what_the_stop_started(
+    outcomes: list[tuple[ProcessRecord, str]],
+    rescan: Callable[[], list[ProcessRecord]],
+    args: argparse.Namespace,
+) -> list[tuple[ProcessRecord, str]]:
+    """Scan again after each round that stopped something, and stop what is new.
+
+    At most :data:`_ENV_STOP_ROUNDS` rounds stop anything, the first one
+    included; what the scan after the last of them still finds new is
+    reported ``left-running``, unsignalled. A round that stopped nothing
+    (nothing matched, or all was kept) is not followed by a scan.
+    """
+    seen = {(r.pid, r.start_time) for r, _outcome in outcomes}
+    latest = outcomes
+    more: list[tuple[ProcessRecord, str]] = []
+    for rounds in range(1, _ENV_STOP_ROUNDS + 1):
+        if not any(outcome != OUTCOME_KEPT for _r, outcome in latest):
+            break
+        new = [r for r in rescan() if (r.pid, r.start_time) not in seen]
+        if not new:
+            break
+        seen.update((r.pid, r.start_time) for r in new)
+        latest = [(r, OUTCOME_LEFT_RUNNING) for r in new] if rounds == _ENV_STOP_ROUNDS else _stop_or_keep(new, args)
+        more += latest
+    return more
+
+
 def main(argv: list[str] | None = None) -> int:
     """Command-line entry point; see the module docstring."""
     reset_read_failures()
@@ -479,23 +595,27 @@ def main(argv: list[str] | None = None) -> int:
                 "python3 -m pgai_agent_kanban.lib.process_reap --env PGAI_AGENT_RUN_ID=CODER-20260101-001-example.4242.1 --dry-run",
             )
         records = find_by_env(args.env)
+        rescan = functools.partial(find_by_env, args.env)
     else:
-        target = os.path.realpath(args.cwd_under)
+        option, given = ("--cwd-under", args.cwd_under)
+        if args.cwd_under is None:
+            option, given = ("--cmdline-under", args.cmdline_under)
+        target = os.path.realpath(given)
         if not os.path.isdir(target) or target == "/":
             return _refuse_scope(
                 "process_reap.cwd_scope_invalid",
-                f"process_reap: --cwd-under needs an existing directory other than /, got {args.cwd_under!r}; nothing was signalled.",
+                f"process_reap: {option} needs an existing directory other than /, got {given!r};"
+                " nothing was signalled.",
                 _cwd_scope_example(),
             )
-        records = find_by_cwd(target)
+        records = find_by_cwd(target) if args.cwd_under is not None else find_by_cmdline(given)
+        rescan = None
 
-    kept = [r for r in records if args.skip_terminals and r.has_terminal]
-    to_stop = [r for r in records if r not in kept]
-    if args.dry_run:
-        outcomes = [(r, OUTCOME_WOULD_STOP) for r in to_stop]
-    else:
-        outcomes = stop(to_stop, args.grace)
-    outcomes += [(r, OUTCOME_KEPT) for r in kept]
+    outcomes = _stop_or_keep(records, args)
+    if rescan is not None and not args.dry_run:
+        outcomes += _stop_what_the_stop_started(outcomes, rescan, args)
+    if args.cwd_under is not None:
+        outcomes += [(r, OUTCOME_KEPT) for r in protected_by_cwd(target)]
     for record, outcome in sorted(outcomes, key=lambda item: item[0].pid):
         print(_line(record, outcome))
     failures = read_failures()
@@ -503,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         print(failures.summary(), file=sys.stderr)
     if failures.listing:
         return EXIT_PROC_UNLISTABLE
-    left = any(outcome in (OUTCOME_KEPT, OUTCOME_SURVIVED) for _r, outcome in outcomes)
+    left = any(outcome in (OUTCOME_KEPT, OUTCOME_SURVIVED, OUTCOME_LEFT_RUNNING) for _r, outcome in outcomes)
     return EXIT_LEFT_RUNNING if left else EXIT_OK
 
 

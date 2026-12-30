@@ -37,7 +37,7 @@
 # goes on appending to it (lib/debug_log_cap.sh).
 #
 # Usage:
-#   cadence-loop.sh --interval N [--stream] [--redraw CLASS] \
+#   cadence-loop.sh --interval N [--stream] [--redraw CLASS] [--tail] \
 #       [--hidden-multiplier N] [--jitter-bound N] -- <renderer> [args...]
 #
 # Flags:
@@ -66,10 +66,19 @@
 #                          nothing leaves the last good frame with its last
 #                          line replaced by a footer (exit status, time,
 #                          debug log), cut to the pane width, and does not
-#                          advance the gather stamp. Under
+#                          advance the gather stamp; the footer stays on the
+#                          pane's last row when the frame fills it. Under
 #                          redraw_on_change = false the class is ignored:
 #                          every tick renders, painted line by line, with
 #                          none of the above (lib/cadence_redraw.sh).
+#   --tail               A frame taller than the pane shows its last rows,
+#                          not its first: for a renderer that prints oldest
+#                          first and whose newest lines must stay visible
+#                          (the schedule window's event band, the
+#                          auto-resolutions pane). Every frame is painted
+#                          with no newline after its last line and at most
+#                          as many lines as the pane has rows, so the pane
+#                          never scrolls. Ignored with --stream.
 #   --hidden-multiplier   Overrides PGAI_DASHBOARD_HIDDEN_MULTIPLIER (testing only)
 #   --jitter-bound        Overrides PGAI_DASHBOARD_JITTER_MAX_SECONDS (testing only)
 #   -h, --help            Show this help and exit
@@ -127,6 +136,7 @@ source "${SCRIPT_DIR}/lib/cadence.sh"
 INTERVAL=""
 STREAM=false
 REDRAW="periodic"
+TAIL=0
 HIDDEN_MULTIPLIER="${PGAI_DASHBOARD_HIDDEN_MULTIPLIER}"
 JITTER_BOUND="${PGAI_DASHBOARD_JITTER_MAX_SECONDS}"
 
@@ -144,6 +154,10 @@ while [[ $# -gt 0 ]]; do
             REDRAW="${2:-}"
             shift 2
             ;;
+        --tail)
+            TAIL=1
+            shift
+            ;;
         --hidden-multiplier)
             HIDDEN_MULTIPLIER="${2:-}"
             shift 2
@@ -158,7 +172,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "ERROR: Unknown argument: $1" >&2
-            echo "Usage: $0 --interval N [--stream] [--redraw CLASS] [--hidden-multiplier N] [--jitter-bound N] -- <renderer> [args...]" >&2
+            echo "Usage: $0 --interval N [--stream] [--redraw CLASS] [--tail] [--hidden-multiplier N] [--jitter-bound N] -- <renderer> [args...]" >&2
             exit 1
             ;;
     esac
@@ -191,6 +205,8 @@ if [[ "$REDRAW" != "periodic" ]] && dashboard_cadence_redraw_on_change; then
     # shellcheck source=lib/pane_inputs.sh
     source "${SCRIPT_DIR}/lib/pane_inputs.sh"
 fi
+
+dashboard_cadence_set_tail "$TAIL"
 
 if [[ "$STREAM" == "true" ]]; then
     dashboard_cadence_run_stream "$INTERVAL" "$HIDDEN_MULTIPLIER" -- "$@"

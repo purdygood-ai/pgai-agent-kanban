@@ -12,7 +12,8 @@ findings (stdlib only).
 Usage (``python3 team/scripts/lib/gated_findings.py <command>``):
 
   build LINT EXIT_CODE
-      Read a coarse lint's captured output on stdin; print one finding:
+      Read a coarse lint's captured output on stdin (bytes that are not
+      UTF-8 are replaced, never refused); print one finding:
       {"lint", "severity": "quality", "exit_code", "summary", "detail"}.
       The summary is the output's first non-blank line, stripped, or
       "<LINT> exited <EXIT_CODE>" when there is none.
@@ -150,7 +151,9 @@ def main(argv: list | None = None) -> int:
         else:
             print(0)
     elif command == "build":
-        print(json.dumps(build_finding(rest[0], int(rest[1]), sys.stdin.read())))
+        # Bytes, not text: a lint may quote a source line that is not UTF-8.
+        report = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        print(json.dumps(build_finding(rest[0], int(rest[1]), report)))
     elif command == "record":
         print(json.dumps(record_finding(rest[0], rest[1])))
     elif command == "split":

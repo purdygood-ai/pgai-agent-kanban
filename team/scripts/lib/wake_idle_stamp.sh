@@ -46,7 +46,9 @@
 #   folders  P, P/tasks, every folder directly under P/tasks (each task
 #            folder), P/tasks/queues and its subfolders, P/requirements,
 #            P/bugs, P/priority, K, K/provider-pause, K/workflows and its
-#            subfolders, C/refs/tags and C/refs/heads.
+#            subfolders, C/refs/tags and C/refs/heads and their subfolders
+#            (a branch or tag with a slash in its name, such as rc/v1.0.0,
+#            lives in a subfolder).
 #   The dev tree is the project's dev_tree_path (pp_resolve_dev_tree); G
 #   is <dev tree>/.git when that is a folder, the path a `gitdir:` line in
 #   a .git file names (a worktree checkout), or the dev tree itself when it
@@ -73,7 +75,9 @@
 #     the repo lock, the chain did not lose its repo lock, and the project
 #     was not deferred on lock contention at any point in the batch;
 #   - at the batch's end: no stop file, no global or project HALT, no
-#     HALT-AFTER at project or install scope, no provider usage-limit pause
+#     project HALT-AFTER (one at the kanban root is ignored, so it does not
+#     count; it stays an input, so its arrival gets one full pass and its
+#     warning), no provider usage-limit pause
 #     in force for the active provider, and no open entry in the role's
 #     queue by the gate's rule (queue_has_open_entry, wake_task_id_gate.sh:
 #     a line that is not a well-formed done line, a malformed one included,
@@ -398,8 +402,16 @@ wake_idle_stamp_resolve_inputs() {
     elif ! git_dir_paths_resolve "$dev"; then
         WAKE_IDLE_STAMP_DEV_NOTE="the dev tree ${dev} holds no git dir"
     else
+        # The ref folders and every folder below them: git rewrites a ref in
+        # its own folder, so a commit on rc/v1.0.0 changes only refs/heads/rc.
+        local refs="${GIT_DIR_PATHS_COMMON_DIR}/refs"
+        restore="$(shopt -p nullglob globstar dotglob)" || true
+        shopt -s nullglob globstar
+        shopt -u dotglob
         _wake_idle_stamp_add "${GIT_DIR_PATHS_GIT_DIR}/HEAD" "${GIT_DIR_PATHS_COMMON_DIR}/packed-refs" \
-            "${GIT_DIR_PATHS_COMMON_DIR}/refs/tags" "${GIT_DIR_PATHS_COMMON_DIR}/refs/heads" || return 1
+            "${refs}/tags" "${refs}/heads" "${refs}/tags"/**/ "${refs}/heads"/**/ || rc=1
+        eval "$restore"
+        [[ "$rc" -eq 0 ]] || return 1
         [[ ${#WAKE_IDLE_STAMP_INPUTS[@]} -gt "$count" ]] \
             || WAKE_IDLE_STAMP_DEV_NOTE="the git dir of ${dev} holds no HEAD, packed-refs or ref folder"
     fi
@@ -451,8 +463,6 @@ _wake_idle_stamp_unclean_reason() {
         echo "HALT present at ${root}/HALT"
     elif [[ -n "$root" && -e "${root}/HALT-AFTER" ]]; then
         echo "HALT-AFTER pending at ${root}/HALT-AFTER"
-    elif [[ -e "${TEAM_ROOT}/HALT-AFTER" ]]; then
-        echo "HALT-AFTER pending at ${TEAM_ROOT}/HALT-AFTER"
     elif _wake_idle_stamp_provider_paused; then
         echo "provider ${ACTIVE_PROVIDER:-claude} is paused at its usage limit"
     elif [[ -z "${WAKE_IDLE_STAMP_CANNOT_RUN[$project]:-}" ]] \

@@ -23,7 +23,10 @@ Fenced code blocks and HTML comments are not report text. A fenced block
 field line inside one is never read. An HTML comment is found by
 ``pgai_agent_kanban.lib.html_comments``, the way markdown renders it: a
 ``<!--`` quoted in prose or inside an inline code span is text, and a
-comment opened mid-line counts only when closed in its own paragraph. One
+comment opened mid-line counts only when closed in its own paragraph.
+Fences and comments are found in one pass from the top, and whichever opens
+first owns the text up to its end: a fence line inside a closed comment is
+comment text, and a ``<!--`` inside a closed fence is example text. One
 rule is this parser's own: an opener with no closer anywhere after it -- a
 fence or a line-start ``<!--`` -- hides nothing and reads as text, so one
 stray opener can never hide the findings and fields below it.
@@ -149,7 +152,17 @@ as this parser sees it (fenced blocks blanked, comments removed): the
 heading is that name whole, in any case, and the section ends at the next
 level-2 heading. The line is read whole first, then as a
 field line, so ``SHIP-WITH-CONCERNS``, ``**Decision: PASS**`` and
-``Recommendation: pass`` all read. ``summary`` is the text of the
+``Recommendation: pass`` all read. When the report has that section, nothing
+else is consulted. Without it, a heading of that name at any other level is
+read the way the section is (its value ends at the next heading no deeper
+than its own); without such a heading, a field line of that name (Rule 3)
+is read, and so is a line holding only the name in emphasis
+(``**Recommendation**``), whose value is the next non-blank line. The first
+of these two sources that names a recognised value decides, and when it
+names two different recognised values the field reads ``None``: the parser
+never guesses. A ``Systemic Risk`` heading or field line inside a finding
+block belongs to that finding and is never the report-level value. ``raw``
+holds the line the value was read from, as written. ``summary`` is the text of the
 ``## Summary`` (or ``## Executive Summary``) section with comments removed
 and surrounding blank lines dropped, or ``None``.
 
@@ -188,7 +201,9 @@ which runs this CLI through pp_run_ops.
 from __future__ import annotations
 
 import argparse
+import bisect
 import dataclasses
+import itertools
 import json
 import os
 import pathlib
@@ -368,23 +383,17 @@ class _Line:
     code: bool  # part of a fenced code block, delimiters included
 
 
-def _code_line_flags(lines: list) -> list:
-    """Mark each line that belongs to a closed fenced code block."""
-    flags = [False] * len(lines)
-    idx = 0
+def _next_closed_fence(lines: list, idx: int) -> tuple[int, int] | None:
+    """``(opener, closer)`` line indexes of the first closed fenced code block
+    that opens at or after line *idx*, or None; an opener never closed is text."""
     while idx < len(lines):
         opener = match_fence_opener(lines[idx].strip())
-        if opener is None:
-            idx += 1
-            continue
-        close = find_fence_close(lines, idx + 1, opener[0])
-        if close >= len(lines):
-            idx += 1  # never closed: the opener is text and hides nothing
-            continue
-        for covered in range(idx, close + 1):
-            flags[covered] = True
-        idx = close + 1
-    return flags
+        if opener is not None:
+            close = find_fence_close(lines, idx + 1, opener[0])
+            if close < len(lines):
+                return idx, close
+        idx += 1
+    return None
 
 
 def _closed_comment_spans(text: str) -> list:
@@ -404,17 +413,46 @@ def _closed_comment_spans(text: str) -> list:
 
 
 def _visible_lines(report_text: str) -> list:
-    """Split *report_text* into lines, each with its comment-free text."""
+    """Split *report_text* into lines, each with its comment-free text.
+
+    Fenced blocks and comments are found in one pass from the top: whichever
+    opens first owns the text up to its end, so a fence line inside a closed
+    comment opens no block and a ``<!--`` inside a closed block opens no
+    comment. A fence below a comment opened mid-line ends that comment's
+    paragraph, so such a comment never reaches into it."""
     lines = report_text.splitlines()
-    code = _code_line_flags(lines)
-    masked = "\n".join(" " * len(line) if is_code else line for line, is_code in zip(lines, code))
+    starts = list(itertools.accumulate((len(line) + 1 for line in lines), initial=0))
+    code = [False] * len(lines)
+    masked = list(lines)
+    spans: list = []
+    idx = pos = 0
+    while idx < len(lines):
+        fence = _next_closed_fence(lines, idx)
+        fence_at = starts[fence[0]] if fence else starts[-1]
+        text = "\n".join(masked)
+        comment = next(((start, end) for start, end in _closed_comment_spans(text) if start >= pos), None)
+        if comment is not None and comment[0] < fence_at:
+            begins_line = not text[text.rfind("\n", 0, comment[0]) + 1 : comment[0]].strip()
+            if comment[1] <= fence_at or begins_line:
+                spans.append(comment)
+                pos = comment[1]
+                idx = bisect.bisect_left(starts, pos)
+                continue
+        if fence is None:
+            break
+        for covered in range(fence[0], fence[1] + 1):
+            code[covered] = True
+            masked[covered] = " " * len(lines[covered])
+        idx = fence[1] + 1
+        pos = starts[idx]
+    masked_text = "\n".join(masked)
     pieces = []
     pos = 0
-    for start, end in _closed_comment_spans(masked):
-        pieces.append(masked[pos:start])
-        pieces.append("\n" * masked.count("\n", start, end))
+    for start, end in spans:
+        pieces.append(masked_text[pos:start])
+        pieces.append("\n" * masked_text.count("\n", start, end))
         pos = end
-    pieces.append(masked[pos:])
+    pieces.append(masked_text[pos:])
     visible = "".join(pieces).split("\n")
     return [
         _Line(raw=line, text="" if is_code else text, code=is_code) for line, text, is_code in zip(lines, visible, code)
@@ -592,6 +630,88 @@ def _report_token(raw: str | None, tokens) -> str | None:
     return token
 
 
+def _names(text: str, name: str) -> bool:
+    """Whether *text*, unwrapped of quotes and emphasis, is the label *name* (Rule 4)."""
+    return _normal_label(_unquote(text.strip().strip("*_").strip())) == _normal_label(name)
+
+
+def _next_value_line(lines: list, start: int, level: int | None = None) -> str | None:
+    """The first line from *start* on that is not blank, a thematic break or a
+    ``#``-led line, as written; None at a heading no deeper than *level* (any
+    heading when *level* is None) or the end of *lines*."""
+    for line in lines[start:]:
+        heading = _heading(line)
+        if heading is not None and (level is None or heading[0] <= level):
+            return None
+        text = line.text.strip()
+        if text and not _THEMATIC_BREAK_RE.match(text) and not text.startswith("#"):
+            return text
+    return None
+
+
+def _heading_candidates(lines: list, name: str, tokens) -> list:
+    """``(token, raw)`` for each heading named *name*, at any level, read as
+    its ``##`` section is: an inline ``: value`` first, else the first value
+    line before the next heading no deeper than its own."""
+    found = []
+    for idx, line in enumerate(lines):
+        heading = _heading(line)
+        if heading is None:
+            continue
+        level, text, _opens = heading
+        label, colon, inline = text.partition(":")
+        if not _names(label if colon else text, name):
+            continue
+        raw = inline.strip() if inline.strip() else _next_value_line(lines, idx + 1, level)
+        if raw is not None:
+            found.append((_report_token(raw, tokens), raw))
+    return found
+
+
+def _field_candidates(lines: list, name: str, tokens) -> list:
+    """``(token, raw)`` for each field line labelled *name* (Rule 3), and for
+    each line that is only *name* in emphasis, whose value is the next
+    non-blank line."""
+    found = []
+    for idx, line in enumerate(lines):
+        if line.code or _heading(line) is not None:
+            continue
+        text = line.text.strip()
+        field = _split_field_line(text)
+        if field is not None and field[1]:
+            if _names(field[0], name):
+                found.append((_enum_value(field[1], tokens), text))
+            continue
+        bare = _LIST_MARKER_RE.sub("", text, count=1).strip()
+        if _EMPHASIS_OPEN_RE.match(bare) and bare[-1:] in "*_:" and _names(bare.rstrip(":").rstrip("*_:"), name):
+            raw = _next_value_line(lines, idx + 1)
+            if raw is not None:
+                found.append((_report_token(raw, tokens), raw))
+    return found
+
+
+def _report_value(lines: list, name: str, tokens, *, outside_findings: bool) -> tuple[str | None, str | None]:
+    """``(token, raw)`` for the report-level field *name*, in the reading
+    order of "Report level" in the module docstring: the ``## <name>``
+    section; else headings named *name* at any level; else field lines and
+    emphasised name lines. The first source naming a recognised value
+    decides, and a source naming two different recognised values reads
+    nothing. With *outside_findings*, lines inside a finding block are never
+    consulted after the section."""
+    if read_section("\n".join(line.text for line in lines), name) is not None:
+        raw = _section_value(lines, name)
+        return (None, None) if raw is None else (_report_token(raw, tokens), raw)
+    pool = _split_blocks(lines)[0] if outside_findings else lines
+    for candidates in (_heading_candidates(pool, name, tokens), _field_candidates(pool, name, tokens)):
+        read = [(token, line) for token, line in candidates if token is not None]
+        if not read:
+            continue
+        if len({token for token, _line in read}) > 1:
+            return None, None
+        return read[0]
+    return None, None
+
+
 def _integration_tests(raw: str | None) -> dict | None:
     """The ``## Integration Tests`` value line as ``{"level", "not_run"}``, or
     None (see "Report level" in the module docstring). The line is read whole
@@ -703,8 +823,12 @@ def parse_report_text(text: str) -> TesterReport:
     """Parse report *text* into a TesterReport by the module's rules."""
     lines = _visible_lines(text)
     raw = {}
-    recommendation_raw = _section_value(lines, "Recommendation")
-    systemic_risk_raw = _section_value(lines, "Systemic Risk")
+    recommendation, recommendation_raw = _report_value(
+        lines, "Recommendation", RECOMMENDATION_TOKENS, outside_findings=False
+    )
+    systemic_risk, systemic_risk_raw = _report_value(
+        lines, "Systemic Risk", _REPORT_SYSTEMIC_RISK_TOKENS, outside_findings=True
+    )
     integration_tests_raw = _section_value(lines, "Integration Tests")
     if recommendation_raw is not None:
         raw["recommendation"] = recommendation_raw
@@ -713,8 +837,8 @@ def parse_report_text(text: str) -> TesterReport:
     if integration_tests_raw is not None:
         raw["integration_tests"] = integration_tests_raw
     return TesterReport(
-        recommendation=_report_token(recommendation_raw, RECOMMENDATION_TOKENS),
-        systemic_risk=_report_token(systemic_risk_raw, _REPORT_SYSTEMIC_RISK_TOKENS),
+        recommendation=recommendation,
+        systemic_risk=systemic_risk,
         summary=_summary(lines),
         findings=_findings(lines),
         raw=raw,

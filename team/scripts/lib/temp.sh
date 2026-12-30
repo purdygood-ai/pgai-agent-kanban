@@ -14,18 +14,20 @@
 # Temp root resolution (three-tier + fallback, highest precedence first):
 #   1. PGAI_AGENT_KANBAN_TEMP_DIR env var — when set and not blank, used with
 #      surrounding whitespace dropped (a whitespace-only value reads as unset).
-#   2a. ${tmp_root}/${tmp_subdir} from kanban.cfg [paths] via PGAI_AGENT_KANBAN_ROOT_PATH,
-#       each key taking its own default when absent or blank: tmp_root
+#   2a. ${tmp_root}/${tmp_subdir} from kanban.cfg [paths] of the kanban root
+#       the environment names (PGAI_AGENT_KANBAN_ROOT_PATH, else KANBAN_ROOT;
+#       a leading '~' is the home folder), each key taking its own default when absent or blank: tmp_root
 #       defaults to /tmp and tmp_subdir to pgai_kanban_tmp (the defaults
 #       kanban.cfg_example and the config_loader.sh key registry document),
 #       so a cfg setting only tmp_root = /data gives /data/pgai_kanban_tmp.
 #   2b. Self-locate: derive install root from _PGAI_TEMP_SH_DIR (two dirs up) and
-#       try that kanban.cfg when PGAI_AGENT_KANBAN_ROOT_PATH is unset/empty, or
-#       its kanban.cfg is unreadable or leaves tmp_root blank.
+#       try that kanban.cfg when the environment names no root, or that
+#       root's kanban.cfg is unreadable or leaves tmp_root blank.
 #   3. Last-resort fallback _PGAI_TEMP_FALLBACK_ROOT (/tmp joined with
 #      pgai_kanban_tmp) — when config is unreadable (the same root both
 #      per-key defaults give).
-# Explicit-config form: pgai_temp_dir and pgai_configured_temp_root take an
+# Explicit-config form: pgai_temp_dir, pgai_temp_root_resolve_into (the same
+# answer, the folder not created) and pgai_configured_temp_root take an
 # optional kanban.cfg path. Given one, tier 2 reads that file's [paths] and
 # nothing else (no ROOT_PATH lookup, no self-locate) -- load_config in
 # config_loader.sh resolves the cfg it was handed this way.
@@ -66,29 +68,57 @@
 #                        When called with no argument (or with an empty argument),
 #                        falls back to PP_TEMP_DIR (exported by pp_load_config)
 #                        and then to the install-wide root.  When called with a
-#                        project name, computes <root>/projects/<name>.
-#                        A subtree it creates under <root>/projects/ gets an
-#                        owner marker (below).
+#                        project name, gives this install's folder for it,
+#                        <root>/projects/<name> (or <name>@<hash>, below).
+#                        A subtree it uses under <root>/projects/ gets this
+#                        install's owner marker (below).
+#   pgai_project_temp_path_into VAR <root> <name>
+#                      — set VAR to this install's folder for <name> under
+#                        <root>, creating no folder (below).
 #   pgai_project_temp_mark_owner <dir>
-#                      — write <dir>/.kanban-root naming this shell's kanban
-#                        root, unless a marker is already there.
+#                      — write <dir>/.kanban-root naming this install (its
+#                        kanban root and install id) when it has no marker,
+#                        or this install's marker is out of date.
 #   pgai_temp_foreign_owner <path>
 #                      — say whether an owner marker at or above <path>
-#                        names another kanban root.
+#                        names another install.
 #
 # Owner marker
 # ------------
 # Several installs may share one temp root. Each project subtree
 # <root>/projects/<name>/ records the install that made it in the file
-# .kanban-root (_PGAI_PROJECT_OWNER_MARKER): one line, the canonical kanban
-# root path. It is written once, when the subtree is created, and never
-# rewritten; cleanup removes a subtree only when its marker names its own
-# root. The Python twin of the name is
-# pgai_agent_kanban.lib.temp_root.PROJECT_OWNER_MARKER.
+# .kanban-root (_PGAI_PROJECT_OWNER_MARKER): two lines, the canonical kanban
+# root path and the install id. The install id is one short random line in
+# <kanban root>/.install-id (_PGAI_INSTALL_ID_FILE), written the first time
+# the install marks a folder and kept by upgrade.sh; it stays the same when
+# the install is moved, so a folder belongs to the install that made it,
+# wherever that install is now. A folder is this install's when its
+# marker's id is this install's and the kanban root in it is this one or no
+# longer holds that id (a copy of an install has the same id at two paths;
+# the path then decides). The owner rewrites its marker when it uses the
+# folder after a move. A marker written before markers held an id (one
+# line, the kanban root) is read as that root's, and gets the id the next
+# time its install uses the folder where it made it. Cleanup removes a
+# subtree only when its marker names its own install
+# (_pgai_temp_marker_verdict_into). The Python twins of the names are
+# pgai_agent_kanban.lib.temp_root.PROJECT_OWNER_MARKER and INSTALL_ID_FILE.
+# When two installs have a project of the same name, the marker also decides
+# whose folder <root>/projects/<name> is: the install it names keeps it, and
+# the other uses <root>/projects/<name>@<hash of its own install id>
+# (pgai_project_temp_path_into, which finds an install's '@' folders by
+# their markers, never by their names), so no command of one install
+# reaches a worktree of the other.
 #
 # Install-wide (no project context) functions
 # -------------------------------------------
 #   pgai_temp_dir [kanban_cfg] — echo the resolved root dir, creating it if needed
+#                              (mode 0700; see "Private root" below)
+#   pgai_temp_root_ensure <dir> — create <dir> mode 0700, or make an existing
+#                                 one of this user private; refuse one owned
+#                                 by another user (prints nothing on stdout)
+#   pgai_temp_dir_writable <dir>
+#                              — return 0 when this user can create and remove
+#                                 a file in <dir>, 1 otherwise; prints nothing
 #   pgai_configured_temp_root [kanban_cfg]
 #                              — echo the root kanban.cfg (or its fallback)
 #                                 configures, ignoring any per-invocation
@@ -101,10 +131,25 @@
 #   pgai_temp_cleanup_all           — remove everything under the root (never /tmp itself)
 #   pgai_temp_cleanup_tests         — remove ONLY ${root}/tests (scoped cleanup)
 #
+# Private root
+# ------------
+# The temp root belongs to the one OS user the kanban runs as. pgai_temp_dir
+# (through pgai_temp_root_ensure) creates it mode 0700; an existing root of
+# this user with any group or other permission bit loses those bits on the
+# next call; a root owned by another user, or a shared sticky folder such as
+# a bare /tmp, is refused with one stderr line and a non-zero return, no
+# path printed. pgai_temp_subdir, pgai_project_temp_dir and the default
+# worktree base (worktree.sh) create the folders they make mode 0700 too; a
+# project's own temp_dir and a configured worktree base keep the mode the
+# operator gave them. The Python twin is
+# pgai_agent_kanban.lib.temp_root.ensure_temp_root.
+#
 # Safety invariants:
 #   - No top-level side effects when sourced — only function definitions
 #     (except _PGAI_TEMP_SH_DIR captured once at source time for ini_parser).
 #   - All functions are idempotent (mkdir -p; no errors on second call).
+#   - The temp root is private to this user (above); a root this user does
+#     not own is never written to.
 #   - pgai_temp_cleanup refuses paths that are not under the configured root.
 #   - pgai_temp_cleanup_all only removes content INSIDE the root; it never
 #     deletes the root directory itself and never touches arbitrary /tmp content.
@@ -130,9 +175,10 @@ _PGAI_TEMP_DEFAULT_PARENT="/tmp"
 _PGAI_TEMP_DEFAULT_SUBDIR="pgai_kanban_tmp"
 _PGAI_TEMP_FALLBACK_ROOT="${_PGAI_TEMP_DEFAULT_PARENT}/${_PGAI_TEMP_DEFAULT_SUBDIR}"
 
-# The file in a project subtree naming the kanban root that created it
-# (header, "Owner marker").
+# The file in a project subtree naming the install that created it, and the
+# file in a kanban root holding that install's id (header, "Owner marker").
 _PGAI_PROJECT_OWNER_MARKER=".kanban-root"
+_PGAI_INSTALL_ID_FILE=".install-id"
 
 # ---------------------------------------------------------------------------
 # _pgai_temp_under_test_parent <dir>
@@ -218,9 +264,10 @@ _pgai_temp_root_names_filesystem_root() {
 # create.sh mirrors that). This self-locate sub-tier is the defensive
 # backstop for any caller whose PGAI_AGENT_KANBAN_ROOT_PATH is unset.
 #
-# Sub-tier 2a: locate kanban.cfg via PGAI_AGENT_KANBAN_ROOT_PATH (the live
-# install root) when available.
-# Sub-tier 2b (self-locate): when PGAI_AGENT_KANBAN_ROOT_PATH is unset/empty,
+# Sub-tier 2a: locate kanban.cfg under the kanban root the environment names
+# (_pgai_temp_env_root_into: PGAI_AGENT_KANBAN_ROOT_PATH, else KANBAN_ROOT)
+# when available.
+# Sub-tier 2b (self-locate): when the environment names no root,
 # derive the install root from _PGAI_TEMP_SH_DIR (captured at source time as
 # <install>/scripts/lib). The install root is two directories up. Try
 # that path's kanban.cfg before falling to Tier 3. This protects callers such
@@ -250,17 +297,15 @@ _pgai_temp_dir_from_config() {
     if [[ $# -ge 1 ]]; then
         # Explicit-config form: this file alone.
         if [[ -n "$1" && -r "$1" ]]; then
-            _tmp_root="$(read_ini "$1" paths tmp_root "")"
-            _tmp_subdir="$(read_ini "$1" paths tmp_subdir "")"
+            _pgai_temp_read_pair "$1"
         fi
     else
         local _cfg_dir
-        _cfg_dir="$(_pgai_temp_trim "${PGAI_AGENT_KANBAN_ROOT_PATH:-}")"
+        _pgai_temp_env_root_into _cfg_dir
 
         # Sub-tier 2a: env-var points to a readable kanban.cfg.
         if [[ -n "$_cfg_dir" && -r "${_cfg_dir}/kanban.cfg" ]]; then
-            _tmp_root="$(read_ini "${_cfg_dir}/kanban.cfg" paths tmp_root "")"
-            _tmp_subdir="$(read_ini "${_cfg_dir}/kanban.cfg" paths tmp_subdir "")"
+            _pgai_temp_read_pair "${_cfg_dir}/kanban.cfg"
         fi
 
         # Sub-tier 2b: self-locate fallback when env var was unset/empty or its
@@ -306,6 +351,46 @@ _pgai_temp_trim() {
 }
 
 # ---------------------------------------------------------------------------
+# _pgai_temp_home_into VAR <value>
+# Internal: VAR = <value> with a leading '~' or '~/' made the home folder
+# ($HOME, else the home of the user the shell runs as) with its trailing
+# slashes dropped; '~name' and '$HOME' are not expanded and any other value
+# is copied as it is. A bare '~' naming the home '/' gives '/'. No process.
+# ---------------------------------------------------------------------------
+_pgai_temp_home_into() {
+    local _ph_value="${2:-}" _ph_home
+    case "$_ph_value" in
+        "~" | "~/"*)
+            _ph_home=~
+            while [[ "$_ph_home" == */ ]]; do _ph_home="${_ph_home%/}"; done
+            _ph_value="${_ph_home}${_ph_value:1}"
+            [[ -n "$_ph_value" ]] || _ph_value="/"
+            ;;
+    esac
+    printf -v "$1" '%s' "$_ph_value"
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_env_root_into VAR
+# Internal: VAR = the kanban root the environment names, by the order
+# env_bootstrap.sh states and pgai_agent_kanban.env.root_from_environment
+# reads -- PGAI_AGENT_KANBAN_ROOT_PATH when not blank, else KANBAN_ROOT --
+# whitespace-trimmed, with a leading '~' expanded (_pgai_temp_home_into);
+# "" when neither is set. No process: this runs on every pgai_temp_dir call.
+# ---------------------------------------------------------------------------
+_pgai_temp_env_root_into() {
+    local _pe_root="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+    _pe_root="${_pe_root#"${_pe_root%%[![:space:]]*}"}"
+    _pe_root="${_pe_root%"${_pe_root##*[![:space:]]}"}"
+    if [[ -z "$_pe_root" ]]; then
+        _pe_root="${KANBAN_ROOT:-}"
+        _pe_root="${_pe_root#"${_pe_root%%[![:space:]]*}"}"
+        _pe_root="${_pe_root%"${_pe_root##*[![:space:]]}"}"
+    fi
+    _pgai_temp_home_into "$1" "$_pe_root"
+}
+
+# ---------------------------------------------------------------------------
 # _pgai_temp_self_located_pair
 # Internal, sub-tier 2b of _pgai_temp_dir_from_config: set the caller's
 # _tmp_root / _tmp_subdir locals (bash dynamic scope) from the kanban.cfg of
@@ -317,9 +402,40 @@ _pgai_temp_self_located_pair() {
     # _PGAI_TEMP_SH_DIR is <install>/scripts/lib; install root is two up.
     _self_root="$(cd "${_PGAI_TEMP_SH_DIR}/../.." && pwd)"
     if [[ -r "${_self_root}/kanban.cfg" ]]; then
-        _tmp_root="$(read_ini "${_self_root}/kanban.cfg" paths tmp_root "")"
-        _tmp_subdir="$(read_ini "${_self_root}/kanban.cfg" paths tmp_subdir "")"
+        _pgai_temp_read_pair "${_self_root}/kanban.cfg"
     fi
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_read_pair <kanban_cfg>
+# Internal, the one read of a kanban.cfg [paths] pair (the explicit config,
+# the one under the environment's kanban root and the self-located one all
+# come here): set the caller's _tmp_root / _tmp_subdir locals (bash dynamic
+# scope) from <kanban_cfg>, with tmp_root made absolute so every working
+# directory gets the same root:
+#   - absent, blank or already absolute: as read;
+#   - '~' or '~/...': the home folder ($HOME, else the home of the user the
+#     shell runs as) with its trailing slashes dropped, then the rest of the
+#     value; '~name' and '$HOME' are not expanded;
+#   - any other relative value: joined to the folder <kanban_cfg> is in.
+# Starts no process: the folder comes from path_abs_dir_into. The Python
+# twin is temp_root._paths_pair.
+# ---------------------------------------------------------------------------
+_pgai_temp_read_pair() {
+    local _cfg="$1" _cfg_dir
+    _tmp_root="$(read_ini "$_cfg" paths tmp_root "")"
+    _tmp_subdir="$(read_ini "$_cfg" paths tmp_subdir "")"
+    case "$_tmp_root" in
+        "" | /*) ;;
+        "~" | "~/"*)
+            _pgai_temp_home_into _tmp_root "$_tmp_root"
+            ;;
+        *)
+            if path_abs_dir_into _cfg_dir "$_cfg" 2>/dev/null; then
+                _tmp_root="${_cfg_dir%/}/${_tmp_root}"
+            fi
+            ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -331,8 +447,8 @@ _pgai_temp_self_located_pair() {
 # Resolution order:
 #   1. PGAI_AGENT_KANBAN_TEMP_DIR — env-var override, whitespace-trimmed;
 #      blank reads as unset.
-#   2a. ${tmp_root}/${tmp_subdir} from kanban.cfg via PGAI_AGENT_KANBAN_ROOT_PATH,
-#       a key absent or blank taking its default (/tmp, pgai_kanban_tmp).
+#   2a. ${tmp_root}/${tmp_subdir} from kanban.cfg under the environment's
+#       kanban root (PGAI_AGENT_KANBAN_ROOT_PATH, else KANBAN_ROOT), a key absent or blank taking its default (/tmp, pgai_kanban_tmp).
 #   2b. Self-locate: install root derived from _PGAI_TEMP_SH_DIR/../..
 #   3. Hard fallback _PGAI_TEMP_FALLBACK_ROOT (config unreadable / absent).
 # With a kanban_cfg argument, tier 2 reads that file alone (see
@@ -341,29 +457,100 @@ _pgai_temp_self_located_pair() {
 # default root is rebased under it (file header); a tier-1 override never is.
 # Never returns empty or a value that canonicalises to '/' -- the tier-1
 # override is held to the same invariant as the configured tiers.
+# The root is created or made private by pgai_temp_root_ensure; when that
+# refuses it (another user's folder, a shared sticky folder) the one stderr
+# line is its own, nothing is printed on stdout and the return is 1.
 # ---------------------------------------------------------------------------
 pgai_temp_dir() {
     local dir
+    pgai_temp_root_resolve_into dir "$@"
+    pgai_temp_root_ensure "$dir" || return 1
+    echo "$dir"
+}
+
+# ---------------------------------------------------------------------------
+# pgai_temp_root_resolve_into VAR [kanban_cfg]
+# Set VAR to the root pgai_temp_dir prints, by the same tiers and with the
+# same safety invariant, without creating the folder or changing its mode:
+# for a caller that only compares a path against the root. Starts no more
+# processes than pgai_temp_dir's own resolution.
+# ---------------------------------------------------------------------------
+pgai_temp_root_resolve_into() {
+    local _ptr_var="$1" _ptr_dir
+    shift
 
     # Tier 1: env-var override (set by wake_common.sh or the operator).
-    dir="$(_pgai_temp_trim "${PGAI_AGENT_KANBAN_TEMP_DIR:-}")"
-    if [[ -z "$dir" ]]; then
-        dir="$(_pgai_temp_dir_from_config "$@")"
+    _ptr_dir="$(_pgai_temp_trim "${PGAI_AGENT_KANBAN_TEMP_DIR:-}")"
+    if [[ -z "$_ptr_dir" ]]; then
+        _ptr_dir="$(_pgai_temp_dir_from_config "$@")"
     fi
 
     # Safety invariant: resolver must never return empty or a value that
     # canonicalises to the filesystem root. The fallback substituted here is
     # not the override itself, so it is rebased under a test scratch root
     # like any configured answer (the configured tiers already were).
-    if _pgai_temp_root_names_filesystem_root "$dir"; then
-        dir="$_PGAI_TEMP_FALLBACK_ROOT"
+    if _pgai_temp_root_names_filesystem_root "$_ptr_dir"; then
+        _ptr_dir="$_PGAI_TEMP_FALLBACK_ROOT"
         if [[ -n "${PGAI_TEST_TEMP_PARENT:-}" ]]; then
-            dir="$(_pgai_temp_under_test_parent "$dir")"
+            _ptr_dir="$(_pgai_temp_under_test_parent "$_ptr_dir")"
         fi
     fi
+    printf -v "$_ptr_var" '%s' "$_ptr_dir"
+}
 
-    mkdir -p "$dir"
-    echo "$dir"
+# ---------------------------------------------------------------------------
+# pgai_temp_root_ensure <dir>
+# Make <dir> a private temp root of this user (header, "Private root"):
+#   - absent: created with mkdir -p, the folder itself mode 0700 (a missing
+#     parent gets the umask's mode); a failed mkdir prints its own error and
+#     returns 0, so the caller's next write reports the folder;
+#   - a directory owned by this user (effective uid): returned as it is when
+#     no group or other bit is set, else those bits are removed (755 -> 700;
+#     owner bits are never added);
+#   - a directory owned by another user, or one with the sticky bit set (a
+#     shared folder such as /tmp, refused even when this user owns it): one
+#     line on stderr naming the folder and the fix, return 1.
+# Prints nothing on stdout. One stat call on an existing folder; no python.
+# ---------------------------------------------------------------------------
+pgai_temp_root_ensure() {
+    local dir="${1:-}" _st _uid _mode
+    [[ -n "$dir" ]] || return 1
+    if [[ ! -e "$dir" ]]; then
+        mkdir -p -m700 -- "$dir"
+        return 0
+    fi
+    [[ -d "$dir" ]] || return 0
+    _st="$(stat -L -c '%u %a' -- "$dir" 2>/dev/null || stat -L -f '%u %Lp' -- "$dir" 2>/dev/null)" || return 0
+    _uid="${_st%% *}"
+    _mode="${_st##* }"
+    [[ "$_uid" =~ ^[0-9]+$ && "$_mode" =~ ^[0-7]+$ ]] || return 0
+    if [[ "$_uid" != "$EUID" ]]; then
+        echo "temp root ${dir} is owned by uid ${_uid}, not by this user (uid ${EUID}); point PGAI_AGENT_KANBAN_TEMP_DIR or kanban.cfg [paths] tmp_root at a folder of your own" >&2
+        return 1
+    fi
+    if (( 8#$_mode & 8#1000 )); then
+        echo "temp root ${dir} is a shared folder (sticky bit set); point PGAI_AGENT_KANBAN_TEMP_DIR or kanban.cfg [paths] tmp_root at a folder of your own" >&2
+        return 1
+    fi
+    if (( 8#$_mode & 8#077 )); then
+        chmod go-rwx -- "$dir" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# pgai_temp_dir_writable <dir>
+# Return 0 when <dir> is a directory in which this user can create and
+# remove a file -- one probe file is made there with mktemp and removed --
+# and 1 otherwise (missing, not a directory, no write or search permission).
+# Prints nothing. The wake's preflight and install ask it of the temp root.
+# ---------------------------------------------------------------------------
+pgai_temp_dir_writable() {
+    local dir="${1:-}" _probe
+    [[ -n "$dir" && -d "$dir" ]] || return 1
+    _probe="$(mktemp "${dir%/}/.pgai_writable_probe.XXXXXX" 2>/dev/null)" || return 1
+    rm -f -- "$_probe" 2>/dev/null || return 1
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -395,8 +582,10 @@ pgai_configured_temp_root() {
 
 # ---------------------------------------------------------------------------
 # pgai_temp_subdir <name>
-# Create and echo a named subdirectory under the framework temp root.
-# Idempotent: safe to call multiple times.
+# Create (mode 0700) and echo a named subdirectory under the framework temp
+# root. Idempotent: safe to call multiple times; an existing subdirectory
+# keeps its mode. Returns 1, printing nothing, when pgai_temp_dir refuses
+# the root.
 # Usage: local subdir; subdir="$(pgai_temp_subdir tests)"
 # ---------------------------------------------------------------------------
 pgai_temp_subdir() {
@@ -406,9 +595,9 @@ pgai_temp_subdir() {
         return 1
     fi
     local root
-    root="$(pgai_temp_dir)"
+    root="$(pgai_temp_dir)" || return 1
     local subdir="${root}/${name}"
-    mkdir -p "$subdir"
+    [[ -d "$subdir" ]] || mkdir -p -m700 -- "$subdir"
     echo "$subdir"
 }
 
@@ -421,7 +610,7 @@ pgai_temp_subdir() {
 pgai_mktemp() {
     local prefix="${1:-pgai_tmp}"
     local root
-    root="$(pgai_temp_dir)"
+    root="$(pgai_temp_dir)" || return 1
     mktemp "${root}/${prefix}.XXXXXX"
 }
 
@@ -434,7 +623,7 @@ pgai_mktemp() {
 pgai_mktemp_d() {
     local prefix="${1:-pgai_tmp}"
     local root
-    root="$(pgai_temp_dir)"
+    root="$(pgai_temp_dir)" || return 1
     mktemp -d "${root}/${prefix}.XXXXXX"
 }
 
@@ -454,7 +643,7 @@ pgai_temp_cleanup() {
     fi
 
     local root
-    root="$(pgai_temp_dir)"
+    root="$(pgai_temp_dir)" || return 1
 
     # Resolve both paths to their canonical form so symlinks and relative
     # components don't allow escaping the root.  Use readlink -m (no
@@ -661,16 +850,21 @@ pgai_temp_cleanup_all() {
 # Echo the per-project temp directory and ensure it exists.
 #
 # Resolution order:
-#   1. If project_name is provided: <framework_root>/projects/<project_name>
+#   1. If project_name is provided: this install's folder for it,
+#      <framework_root>/projects/<project_name> or <project_name>@<hash>
+#      (pgai_project_temp_path_into)
 #   2. If PP_TEMP_DIR is set (exported by pp_load_config): use PP_TEMP_DIR
 #   3. Fallback: the install-wide framework root (pgai_temp_dir)
 #
 # The per-project layout is:
-#   $(pgai_temp_dir)/projects/<project_name>/
+#   $(pgai_temp_dir)/projects/<project_name>/   (or <project_name>@<hash>/)
 # Sub-paths under that root carry project-scoped temp (worktrees, doc, etc.).
 # Shared non-project scratch (tests/, dashboard/) stays at the framework root.
 #
-# The directory is created with mkdir -p before being echoed.
+# The directory is created with mkdir -p before being echoed: mode 0700 (and
+# the projects/ folder too) for a subtree under <root>/projects/, the umask's
+# mode for a project.cfg temp_dir elsewhere. Returns 1, printing nothing,
+# when pgai_temp_dir refuses the root.
 # Idempotent: safe to call multiple times with the same arguments.
 #
 # Usage:
@@ -683,93 +877,353 @@ pgai_project_temp_dir() {
     local project_name="${1:-}"
     local dir
 
-    local projects_dir
-    projects_dir="$(pgai_temp_dir)/projects"
+    local temp_root projects_dir
+    temp_root="$(pgai_temp_dir)" || return 1
+    projects_dir="${temp_root}/projects"
     if [[ -n "$project_name" ]]; then
-        # Explicit project name: resolve as <framework_root>/projects/<project_name>
-        # Each project owns its own namespace so cleanup of one project cannot
-        # reach another.
-        dir="${projects_dir}/${project_name}"
+        # Explicit project name: this install's folder for it under
+        # <framework_root>/projects/ (pgai_project_temp_path_into). Each
+        # project of each install owns its own namespace, so cleanup of one
+        # cannot reach another.
+        pgai_project_temp_path_into dir "$temp_root" "$project_name"
     elif [[ -n "${PP_TEMP_DIR:-}" ]]; then
         # pp_load_config has been called; use the pre-resolved absolute path.
         dir="${PP_TEMP_DIR}"
     else
         # No project context — fall back to the install-wide temp root.
-        dir="${projects_dir%/projects}"
-        echo "$dir"
+        echo "$temp_root"
         return 0
     fi
 
-    mkdir -p "$dir"
-    # A subtree directly under <root>/projects/ records its owner; a
-    # project.cfg temp_dir pointing anywhere else is left unmarked.
+    # A subtree directly under <root>/projects/ records its owner, and it and
+    # the projects/ folder are created mode 0700; a project.cfg temp_dir
+    # pointing anywhere else is left unmarked and gets the umask's mode.
     if [[ "$dir" == "${projects_dir}/"* && "${dir#"${projects_dir}/"}" != */* ]]; then
+        [[ -d "$dir" ]] || mkdir -p -m700 -- "$projects_dir" "$dir"
         pgai_project_temp_mark_owner "$dir"
+    else
+        mkdir -p "$dir"
     fi
     echo "$dir"
 }
 
 # ---------------------------------------------------------------------------
-# _pgai_temp_owner_root
-# Internal: echo the canonical path of the kanban root this shell works for
-# -- PGAI_AGENT_KANBAN_ROOT_PATH (whitespace-trimmed), else the install this
-# temp.sh sits in when it holds a kanban.cfg -- or nothing when neither
-# names an existing directory.
+# _pgai_temp_physical_dir_into VAR <dir>
+# Internal: VAR = the canonical path of the existing directory <dir> --
+# symlinks resolved, '.' and '..' collapsed, what `realpath -e` prints --
+# or "" (status 1) when <dir> is not a directory that can be entered. Uses
+# the builtin `cd -P` and changes back before it returns, so it starts no
+# process; PWD, OLDPWD and CDPATH are as they were.
 # ---------------------------------------------------------------------------
-_pgai_temp_owner_root() {
-    local root
-    root="$(_pgai_temp_trim "${PGAI_AGENT_KANBAN_ROOT_PATH:-}")"
-    if [[ -z "$root" ]]; then
-        root="${_PGAI_TEMP_SH_DIR}/../.."
-        [[ -r "${root}/kanban.cfg" ]] || return 0
+_pgai_temp_physical_dir_into() {
+    local _pt_here="$PWD" OLDPWD CDPATH="" _pt_dir="${2:-}"
+    printf -v "$1" '%s' ""
+    [[ -n "$_pt_dir" && -d "$_pt_dir" ]] || return 1
+    [[ "$_pt_dir" == -* ]] && _pt_dir="./${_pt_dir}"
+    cd -P -- "$_pt_dir" 2>/dev/null || return 1
+    printf -v "$1" '%s' "$PWD"
+    cd -- "$_pt_here" 2>/dev/null || return 1
+    PWD="$_pt_here"
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_owner_root_into VAR
+# Internal: VAR = the canonical path of the kanban root this shell works for
+# -- the environment's kanban root (_pgai_temp_env_root_into), else the
+# install this temp.sh sits in when it holds a kanban.cfg -- or "" when
+# neither names an existing directory. Set without starting a process.
+# ---------------------------------------------------------------------------
+_pgai_temp_owner_root_into() {
+    local _po_root
+    _pgai_temp_env_root_into _po_root
+    if [[ -z "$_po_root" ]]; then
+        _po_root="${_PGAI_TEMP_SH_DIR}/../.."
+        if [[ ! -r "${_po_root}/kanban.cfg" ]]; then
+            printf -v "$1" '%s' ""
+            return 0
+        fi
     fi
-    realpath -e -- "$root" 2>/dev/null || true
+    _pgai_temp_physical_dir_into "$1" "$_po_root" || true
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_root_hash_into VAR <text>
+# Internal: VAR = the 32-bit FNV-1a hash of the bytes of <text>, as eight
+# lower-case hex digits. Arithmetic only, no process. The Python twin is
+# temp_root._root_hash.
+# ---------------------------------------------------------------------------
+_pgai_temp_root_hash_into() {
+    local LC_ALL=C _ph_text="${2:-}" _ph_i _ph_byte _ph_hash=2166136261
+    for (( _ph_i = 0; _ph_i < ${#_ph_text}; _ph_i++ )); do
+        printf -v _ph_byte '%d' "'${_ph_text:_ph_i:1}"
+        _ph_hash=$(( ((_ph_hash ^ (_ph_byte & 255)) * 16777619) & 4294967295 ))
+    done
+    printf -v "$1" '%08x' "$_ph_hash"
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_install_id_into VAR <kanban_root>
+# Internal: VAR = the install id of <kanban_root>, the first line of its
+# .install-id (_PGAI_INSTALL_ID_FILE) with surrounding blanks dropped, or ""
+# when <kanban_root> is empty, the file is missing or unreadable, or the line
+# is not 1 to 64 letters, digits, '_' or '-'. Builtins only. The Python twin
+# is temp_root.install_id.
+# ---------------------------------------------------------------------------
+_pgai_temp_install_id_into() {
+    local _pi_file="${2:-}/${_PGAI_INSTALL_ID_FILE}" _pi_id=""
+    printf -v "$1" '%s' ""
+    [[ -n "${2:-}" && -f "$_pi_file" && -r "$_pi_file" ]] || return 0
+    { IFS= read -r _pi_id || true; } < "$_pi_file" 2>/dev/null
+    _pi_id="${_pi_id#"${_pi_id%%[![:space:]]*}"}"
+    _pi_id="${_pi_id%"${_pi_id##*[![:space:]]}"}"
+    [[ "$_pi_id" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || return 0
+    printf -v "$1" '%s' "$_pi_id"
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_install_id_ensure_into VAR <kanban_root>
+# Internal: as _pgai_temp_install_id_into, first writing a new id when
+# <kanban_root> is a directory without a .install-id: sixteen random hex
+# digits ($SRANDOM, or $RANDOM on a bash without it), the file created with
+# noclobber so that of two writers racing the first wins, then read back.
+# VAR is "" when the file cannot be written or holds no valid id. Builtins
+# only. The Python twin is temp_root._ensure_install_id.
+# ---------------------------------------------------------------------------
+_pgai_temp_install_id_ensure_into() {
+    local _pn_file="${2:-}/${_PGAI_INSTALL_ID_FILE}" _pn_new _pn_had_noclobber=""
+    _pgai_temp_install_id_into "$1" "${2:-}"
+    [[ -z "${!1}" && -n "${2:-}" && -d "${2:-}" ]] || return 0
+    [[ -e "$_pn_file" || -L "$_pn_file" ]] && return 0
+    if [[ -n "${SRANDOM:-}" ]]; then
+        printf -v _pn_new '%08x%08x' "$SRANDOM" "$SRANDOM"
+    else
+        printf -v _pn_new '%04x%04x%04x%04x' $(( RANDOM * 2 + RANDOM % 2 )) $(( RANDOM * 2 + RANDOM % 2 )) \
+            $(( RANDOM * 2 + RANDOM % 2 )) $(( RANDOM * 2 + RANDOM % 2 ))
+    fi
+    [[ "$-" == *C* ]] && _pn_had_noclobber=1
+    set -C
+    { printf '%s\n' "$_pn_new" > "$_pn_file"; } 2>/dev/null || true
+    [[ -n "$_pn_had_noclobber" ]] || set +C
+    _pgai_temp_install_id_into "$1" "${2:-}"
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_marker_verdict_into VAR <dir> <own_root> <own_id> [ROOT_VAR [ID_VAR]]
+# Internal: VAR = whose folder <dir> is by its owner marker (header, "Owner
+# marker"), for the install at the canonical kanban root <own_root> whose
+# install id is <own_id> ("" when it has none):
+#   absent   <dir> holds no marker file
+#   none     the marker cannot be read, or it has no id and names no kanban
+#            root or one that no longer exists
+#   own      the marker names this install where it is: <own_id> with
+#            <own_root>, or, without an id, <own_root>
+#   moved    the marker has <own_id> and a kanban root that no longer holds
+#            that id: this install, moved since the marker was written
+#   foreign  another install: another id; <own_id> at a kanban root that
+#            still holds it (one of two copies of an install); or, without
+#            an id, another kanban root that exists
+# ROOT_VAR and ID_VAR, when named, get the marker's two lines (blanks
+# dropped). Builtins only. The Python twin is temp_root.marker_verdict.
+# ---------------------------------------------------------------------------
+_pgai_temp_marker_verdict_into() {
+    local _mv_marker="${2:-}/${_PGAI_PROJECT_OWNER_MARKER}" _mv_own="${3:-}" _mv_own_id="${4:-}"
+    local _mv_root="" _mv_id="" _mv_canon="" _mv_there="" _mv_verdict="absent"
+    if [[ -f "$_mv_marker" ]]; then
+        _mv_verdict="none"
+        if [[ -r "$_mv_marker" ]]; then
+            { IFS= read -r _mv_root || true; IFS= read -r _mv_id || true; } < "$_mv_marker" 2>/dev/null
+            _mv_root="${_mv_root#"${_mv_root%%[![:space:]]*}"}"
+            _mv_root="${_mv_root%"${_mv_root##*[![:space:]]}"}"
+            _mv_id="${_mv_id#"${_mv_id%%[![:space:]]*}"}"
+            _mv_id="${_mv_id%"${_mv_id##*[![:space:]]}"}"
+            if [[ -n "$_mv_id" ]]; then
+                if [[ -z "$_mv_own_id" || "$_mv_id" != "$_mv_own_id" ]]; then
+                    _mv_verdict="foreign"
+                elif [[ -n "$_mv_root" && -n "$_mv_own" && "$_mv_root" == "$_mv_own" ]]; then
+                    _mv_verdict="own"
+                elif _pgai_temp_physical_dir_into _mv_canon "$_mv_root" && [[ "$_mv_canon" == "$_mv_own" ]]; then
+                    _mv_verdict="own"
+                else
+                    _pgai_temp_install_id_into _mv_there "$_mv_root"
+                    if [[ "$_mv_there" == "$_mv_own_id" ]]; then
+                        _mv_verdict="foreign"
+                    else
+                        _mv_verdict="moved"
+                    fi
+                fi
+            elif [[ -n "$_mv_root" && -n "$_mv_own" && "$_mv_root" == "$_mv_own" ]]; then
+                _mv_verdict="own"
+            elif _pgai_temp_physical_dir_into _mv_canon "$_mv_root"; then
+                if [[ "$_mv_canon" == "$_mv_own" ]]; then
+                    _mv_verdict="own"
+                else
+                    _mv_verdict="foreign"
+                fi
+            fi
+        fi
+    fi
+    printf -v "$1" '%s' "$_mv_verdict"
+    [[ -z "${5:-}" ]] || printf -v "$5" '%s' "$_mv_root"
+    [[ -z "${6:-}" ]] || printf -v "$6" '%s' "$_mv_id"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# pgai_project_temp_path_into VAR <temp_root> <project_name>
+# VAR = this install's temp folder for <project_name> under <temp_root>,
+# the one place that names it (header, "Owner marker"). With <plain> =
+# <temp_root>/projects/<project_name>, each folder's owner marker read by
+# _pgai_temp_marker_verdict_into for this shell's canonical kanban root and
+# install id, first match wins:
+#   1. <plain> is this install's where it is ("own")              -> <plain>
+#   2. a <plain>@* folder is ("own"; the first in byte order)     -> that one
+#   3. <plain>@<hash of the kanban root> or <plain>@<hash of the id> has no
+#      marker, or one that is "none"                              -> that one
+#   4. <plain> was made by this install before it moved ("moved") -> <plain>
+#   5. a <plain>@* folder was ("moved"; the first in byte order)  -> that one
+#   6. <plain> has no marker or a "none" one, no kanban root is
+#      known, or the project name is blank                         -> <plain>
+#   7. <plain> is another install's: a new folder of this install,
+#      <plain>@<hash of the install id> -- <plain>@<hash of the kanban root>
+#      when no id can be had -- or, when another folder has that name,
+#      the same with -2, -3, ... appended                          -> that one
+# So a host with one install keeps <plain>, a second install with a project
+# of the same name gets a folder of its own and keeps it when the first
+# removes its project, and an install that is moved keeps its folders while
+# a new install at its old path gets folders of its own. Creates nothing but
+# the install's .install-id, and that only in case 7 when there is none, so
+# that the name given there is the one later calls find. Starts no process
+# (markers and the id are read with the builtin read, folders found by
+# glob). '@' is not allowed in a project name, so no project has an '@'
+# folder as its <plain>. The Python twin is temp_root.project_temp_dir.
+# ---------------------------------------------------------------------------
+pgai_project_temp_path_into() {
+    local _pp_var="$1" _pp_plain="${2:-}/projects/${3:-}" _pp_own _pp_id _pp_v _pp_plain_v _pp_alt
+    local _pp_by_root _pp_by_id="" _pp_unmarked="" _pp_moved="" _pp_hash _pp_name _pp_n
+    local LC_ALL=C
+    printf -v "$_pp_var" '%s' "$_pp_plain"
+    [[ -n "${3:-}" ]] || return 0
+    _pgai_temp_owner_root_into _pp_own
+    [[ -n "$_pp_own" ]] || return 0
+    _pgai_temp_install_id_into _pp_id "$_pp_own"
+    _pgai_temp_marker_verdict_into _pp_plain_v "$_pp_plain" "$_pp_own" "$_pp_id"
+    [[ "$_pp_plain_v" == "own" ]] && return 0
+    _pgai_temp_root_hash_into _pp_hash "$_pp_own"
+    _pp_by_root="${_pp_plain}@${_pp_hash}"
+    if [[ -n "$_pp_id" ]]; then
+        _pgai_temp_root_hash_into _pp_hash "$_pp_id"
+        _pp_by_id="${_pp_plain}@${_pp_hash}"
+    fi
+    for _pp_alt in "$_pp_plain"@*; do
+        [[ -d "$_pp_alt" ]] || continue
+        _pgai_temp_marker_verdict_into _pp_v "$_pp_alt" "$_pp_own" "$_pp_id"
+        case "$_pp_v" in
+            own)
+                printf -v "$_pp_var" '%s' "$_pp_alt"
+                return 0
+                ;;
+            moved)
+                [[ -n "$_pp_moved" ]] || _pp_moved="$_pp_alt"
+                ;;
+            absent | none)
+                if [[ -z "$_pp_unmarked" ]] && [[ "$_pp_alt" == "$_pp_by_root" || "$_pp_alt" == "$_pp_by_id" ]]; then
+                    _pp_unmarked="$_pp_alt"
+                fi
+                ;;
+        esac
+    done
+    if [[ -n "$_pp_unmarked" ]]; then
+        printf -v "$_pp_var" '%s' "$_pp_unmarked"
+    elif [[ "$_pp_plain_v" == "moved" ]]; then
+        return 0
+    elif [[ -n "$_pp_moved" ]]; then
+        printf -v "$_pp_var" '%s' "$_pp_moved"
+    elif [[ "$_pp_plain_v" != "foreign" ]]; then
+        return 0
+    else
+        [[ -n "$_pp_id" ]] || _pgai_temp_install_id_ensure_into _pp_id "$_pp_own"
+        _pgai_temp_root_hash_into _pp_hash "${_pp_id:-$_pp_own}"
+        _pp_name="${_pp_plain}@${_pp_hash}"
+        _pp_n=2
+        while [[ -e "$_pp_name" || -L "$_pp_name" ]]; do
+            _pp_name="${_pp_plain}@${_pp_hash}-${_pp_n}"
+            _pp_n=$(( _pp_n + 1 ))
+        done
+        printf -v "$_pp_var" '%s' "$_pp_name"
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
 # pgai_project_temp_mark_owner <dir>
-# Write <dir>/.kanban-root holding the canonical kanban root of this shell
-# (_pgai_temp_owner_root), so a cleanup run of another install sharing the
-# temp root leaves the subtree alone. A marker already there -- this
-# install's or another's -- is never rewritten: the file is created with
-# noclobber, so of two installs racing to create one subtree the first
-# wins. Writes nothing when no kanban root is known or <dir> is not a
-# directory. Never fails: the subtree is usable without its marker, which
-# cleanup then keeps and reports.
+# Record this install as the owner of the project folder <dir>, so a
+# cleanup run of another install sharing the temp root leaves it alone:
+# <dir>/.kanban-root gets two lines, this shell's canonical kanban root and
+# its install id. The id is read from <kanban root>/.install-id, which is
+# written first when it is missing (_pgai_temp_install_id_ensure_into).
+#   - No marker: one is created with noclobber, so of two installs racing
+#     to create one folder the first wins.
+#   - A marker of this install ("own" or "moved",
+#     _pgai_temp_marker_verdict_into) that names another kanban root or no
+#     id -- the install was moved, or the marker was written before markers
+#     held an id -- is rewritten in place (a new file renamed over it).
+#   - Any other marker (another install's, or one naming a kanban root that
+#     is gone) is never touched.
+# Writes nothing when no kanban root is known or <dir> is not a directory;
+# with no id to be had, a new marker holds the kanban root alone. Never
+# fails: the folder is usable without its marker, which cleanup then keeps
+# and reports. Starts no process unless it rewrites a marker.
 # ---------------------------------------------------------------------------
 pgai_project_temp_mark_owner() {
-    local dir="${1:-}" marker root
-    [[ -n "$dir" && -d "$dir" ]] || return 0
-    marker="${dir%/}/${_PGAI_PROJECT_OWNER_MARKER}"
-    [[ -e "$marker" || -L "$marker" ]] && return 0
-    root="$(_pgai_temp_owner_root)"
-    [[ -n "$root" ]] || return 0
-    ( set -C; printf '%s\n' "$root" > "$marker" ) 2>/dev/null || true
+    local _mo_dir="${1:-}" _mo_marker _mo_own _mo_id _mo_v _mo_root="" _mo_mid="" _mo_had_noclobber=""
+    [[ -n "$_mo_dir" && -d "$_mo_dir" ]] || return 0
+    _mo_dir="${_mo_dir%/}"
+    _mo_marker="${_mo_dir}/${_PGAI_PROJECT_OWNER_MARKER}"
+    _pgai_temp_owner_root_into _mo_own
+    [[ -n "$_mo_own" ]] || return 0
+    _pgai_temp_install_id_ensure_into _mo_id "$_mo_own"
+    _pgai_temp_marker_verdict_into _mo_v "$_mo_dir" "$_mo_own" "$_mo_id" _mo_root _mo_mid
+    case "$_mo_v" in
+        absent)
+            [[ -e "$_mo_marker" || -L "$_mo_marker" ]] && return 0
+            [[ "$-" == *C* ]] && _mo_had_noclobber=1
+            set -C
+            { printf '%s\n' "$_mo_own" ${_mo_id:+"$_mo_id"} > "$_mo_marker"; } 2>/dev/null || true
+            [[ -n "$_mo_had_noclobber" ]] || set +C
+            ;;
+        own | moved)
+            [[ -n "$_mo_id" ]] || return 0
+            [[ "$_mo_root" == "$_mo_own" && "$_mo_mid" == "$_mo_id" ]] && return 0
+            if { printf '%s\n%s\n' "$_mo_own" "$_mo_id" > "${_mo_marker}.$$"; } 2>/dev/null; then
+                mv -f -- "${_mo_marker}.$$" "$_mo_marker" 2>/dev/null || rm -f -- "${_mo_marker}.$$" 2>/dev/null
+            fi
+            ;;
+    esac
     return 0
 }
 
 # ---------------------------------------------------------------------------
 # pgai_temp_foreign_owner <path>
 # Look for an owner marker in <path> and each directory above it; the
-# nearest one decides. When it names a kanban root other than this shell's
-# (_pgai_temp_owner_root) -- or this shell has none, or the marker names
-# none -- print "<directory holding the marker><TAB><root it names>" and
-# return 0. Return 1, printing nothing, when no marker is found or the
-# nearest names this shell's root. Reads only.
+# nearest one decides. When it is not this shell's install's -- its verdict
+# (_pgai_temp_marker_verdict_into) is neither "own" nor "moved": another
+# install's, one naming a kanban root that is gone or no root, or this shell
+# has no kanban root -- print "<directory holding the marker><TAB><root it
+# names>", followed by " (install id <id>)" when it holds one, and return
+# 0. Return 1, printing nothing, when no marker is found or the nearest is
+# this install's. Reads only.
 # ---------------------------------------------------------------------------
 pgai_temp_foreign_owner() {
-    local dir own named=""
+    local dir own="" own_id="" verdict named named_id
     dir="$(realpath -m -- "${1:-}" 2>/dev/null)" || return 1
     [[ -n "$dir" ]] || return 1
+    _pgai_temp_owner_root_into own
+    _pgai_temp_install_id_into own_id "$own"
     while :; do
         if [[ -f "${dir}/${_PGAI_PROJECT_OWNER_MARKER}" ]]; then
-            IFS= read -r named < "${dir}/${_PGAI_PROJECT_OWNER_MARKER}" 2>/dev/null || true
-            named="$(_pgai_temp_trim "$named")"
-            own="$(_pgai_temp_owner_root)"
-            if [[ -n "$named" && -n "$own" && "$(realpath -m -- "$named")" == "$own" ]]; then
-                return 1
-            fi
-            printf '%s\t%s\n' "$dir" "${named:-(no kanban root named)}"
+            _pgai_temp_marker_verdict_into verdict "$dir" "$own" "$own_id" named named_id
+            [[ "$verdict" == "own" || "$verdict" == "moved" ]] && return 1
+            printf '%s\t%s%s\n' "$dir" "${named:-(no kanban root named)}" "${named_id:+ (install id ${named_id})}"
             return 0
         fi
         [[ "$dir" == "/" ]] && return 1

@@ -128,8 +128,14 @@ class StoredImage:
 
 
 def declared_flavors(repo_root: pathlib.Path | str) -> list[str]:
-    """Return the flavors the checkout's ``team/config/container-images.txt`` declares, in file order."""
-    return declared_container_images(manifest_path(pathlib.Path(repo_root) / "team"))
+    """Return the flavors *repo_root*'s ``config/container-images.txt`` declares, in file order.
+
+    In a checkout the manifest is ``team/config/container-images.txt``; an
+    installed root, which has no ``team/`` directory, holds ``config/`` directly.
+    """
+    root = pathlib.Path(repo_root)
+    team = root / "team"
+    return declared_container_images(manifest_path(team if team.is_dir() else root))
 
 
 def flavor_catalog(repo_root: pathlib.Path | str) -> list[Flavor]:

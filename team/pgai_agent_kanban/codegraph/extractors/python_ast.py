@@ -79,11 +79,30 @@ syntax``), so the builder counts the file as not indexed.
 Python's parser does not recover from errors, so ``error-nodes(N)`` never
 applies. :meth:`PythonAstExtractor.extract` never raises.
 
+Module bindings
+---------------
+:func:`module_bindings` reads what a module binds at its top level (outside
+every ``def`` and ``class``), for the builder to follow a name a package
+re-exports. The import edges do not carry it: an edge keeps the imported name
+as its target, whatever name the import binds.
+
+``names``     each bound name to the imported name: ``from a import b`` and
+              ``import a.b`` bind the imported name's last part (``b``);
+              ``from a import b as c`` binds ``c`` to ``a.b`` and ``import a.b as c``
+              binds ``c`` to ``a.b``, neither binding ``b``. A later import of a name
+              replaces an earlier one.
+``star``      each module a ``from a import *`` names, in source order.
+``exported``  the names of a top-level ``__all__`` assigned a literal list or tuple
+              of strings; ``None`` when there is none, or it is built any other way.
+
 Public API
 ----------
 ``PythonAstExtractor``       the extractor class.
 ``EXTRACTOR``                the registered instance.
 ``module_name(path) -> str`` the dotted module name a file path gives.
+``ModuleBindings``, ``module_bindings(path, data) -> ModuleBindings | None``
+                             what a module binds at its top level; ``None`` for a file
+                             the parser rejects.
 """
 
 from __future__ import annotations
@@ -98,7 +117,7 @@ from collections.abc import Iterator
 from pgai_agent_kanban.codegraph.extractors.base import REGISTRY, ExtractResult, Extractor, line_count
 from pgai_agent_kanban.codegraph.model import UNPARSED, Edge, EdgeKind, Node, NodeKind, is_test_path
 
-__all__ = ["EXTRACTOR", "PythonAstExtractor", "module_name"]
+__all__ = ["EXTRACTOR", "ModuleBindings", "PythonAstExtractor", "module_bindings", "module_name"]
 
 _LANGUAGE = "python"
 _SOURCE_SUFFIXES = (".py", ".pyi")
@@ -173,6 +192,81 @@ def _import_bindings(node: ast.Import | ast.ImportFrom, package: list[str]) -> I
             continue
         target = f"{base}.{alias.name}" if base and not base.endswith(".") else f"{base}{alias.name}"
         yield alias.asname or alias.name, target, target
+
+
+@dataclasses.dataclass(frozen=True)
+class ModuleBindings:
+    """What a module binds at its top level; see "Module bindings" in the module docstring."""
+
+    names: dict[str, str]
+    star: tuple[str, ...] = ()
+    exported: tuple[str, ...] | None = None
+
+
+def _top_level(statements: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """Every statement of *statements* and of the blocks nested in them, outside every ``def`` and ``class``."""
+    for statement in statements:
+        yield statement
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for field in ("body", "orelse", "finalbody"):
+            yield from _top_level(getattr(statement, field, None) or [])
+        for handler in getattr(statement, "handlers", None) or []:
+            yield from _top_level(handler.body)
+        for case in getattr(statement, "cases", None) or []:
+            yield from _top_level(case.body)
+
+
+def _literal_names(value: ast.expr) -> tuple[str, ...] | None:
+    """The strings of a literal list or tuple of strings, else ``None``."""
+    if not isinstance(value, (ast.List, ast.Tuple)):
+        return None
+    if not all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts):
+        return None
+    return tuple(item.value for item in value.elts)  # type: ignore[attr-defined]
+
+
+def _assigns_all(statement: ast.stmt) -> bool:
+    """Whether *statement* binds or changes ``__all__``."""
+    if isinstance(statement, ast.Assign):
+        return any(isinstance(target, ast.Name) and target.id == "__all__" for target in statement.targets)
+    if isinstance(statement, (ast.AugAssign, ast.AnnAssign)):
+        return isinstance(statement.target, ast.Name) and statement.target.id == "__all__"
+    return False
+
+
+def module_bindings(path: str, data: bytes) -> ModuleBindings | None:
+    """What the module of *path*, with content *data*, binds at its top level; ``None`` when it does not parse."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(data, filename=path)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    package = _package_parts(path, module_name(path))
+    names: dict[str, str] = {}
+    star: list[str] = []
+    exported: tuple[str, ...] | None = None
+    try:
+        for statement in _top_level(tree.body):
+            if isinstance(statement, (ast.Import, ast.ImportFrom)):
+                # _import_bindings yields one triple per alias, in order.
+                for alias, (bound, binding, imported) in zip(
+                    statement.names, _import_bindings(statement, package), strict=True
+                ):
+                    if bound is None:
+                        star.append(imported)
+                    elif alias.asname:
+                        names[bound] = binding
+                    else:
+                        names[imported.rpartition(".")[2]] = imported
+            elif _assigns_all(statement):
+                value = getattr(statement, "value", None)
+                literal = isinstance(statement, (ast.Assign, ast.AnnAssign)) and value is not None
+                exported = _literal_names(value) if literal else None
+    except RecursionError:
+        return None
+    return ModuleBindings(names, tuple(star), exported)
 
 
 def _dotted_parts(expr: ast.expr) -> list[str] | None:

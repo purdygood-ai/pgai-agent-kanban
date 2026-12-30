@@ -274,7 +274,8 @@ def _install_delayed_stub(bin_dir: pathlib.Path, control_dir: pathlib.Path, dela
     """Install the shared provider stub under *bin_dir*/real and shadow it
     with a `claude` wrapper that sleeps *delay_seconds* before delegating a
     task dispatch -- the "deliberately long subagent". `--version` queries
-    (the wake's identity-log block) pass straight through, undelayed."""
+    (the wake's identity-log block) and `auth status` queries (the model
+    preflight's login question) pass straight through, undelayed."""
     real_dir = bin_dir / "real"
     install_claude_provider_stub(real_dir, control_dir)
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -287,6 +288,7 @@ def _install_delayed_stub(bin_dir: pathlib.Path, control_dir: pathlib.Path, dela
         f'    exec "{real_dir / "claude"}" "$@"\n'
         "  fi\n"
         "done\n"
+        f'[[ "${{1:-}}" == "auth" ]] && exec "{real_dir / "claude"}" "$@"\n'
         f"sleep {delay_seconds}\n"
         f'exec "{real_dir / "claude"}" "$@"\n',
         encoding="utf-8",

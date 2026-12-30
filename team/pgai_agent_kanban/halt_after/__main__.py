@@ -11,13 +11,11 @@ evaluates the drain condition, and either promotes (HALT-AFTER → HALT) or
 exits with a code that tells the bash wake script what happened.
 
 *release_state_root* is an optional second positional argument: the project
-directory holding ``release-state.md``.  When it is *scope_root* itself (or
-omitted), the sentinel is project-scoped and judged on that one project.
-When it is another directory -- a root-scope HALT-AFTER at ``$KANBAN_ROOT``
-evaluated for ``$KANBAN_ROOT/projects/<name>`` -- the sentinel stops every
-project, so it is judged on every project ``$KANBAN_ROOT/projects.cfg``
-leaves enabled, each on its own tasks and release-state.md (see
-rc_gate.scope_project_roots).
+directory holding ``release-state.md``. HALT-AFTER is for one project, so it
+must be *scope_root* itself (or omitted). Given another directory -- a
+``HALT-AFTER`` at the kanban root evaluated for one of its projects -- the
+module judges nothing: it prints the warning that the file is ignored
+(sentinel.root_sentinel_warning) and answers as for an absent file (exit 3).
 
 Exit codes:
     0  — HALT-AFTER promoted to HALT (drain satisfied AND Active RC is
@@ -26,10 +24,10 @@ Exit codes:
     2  — invalid / unrecognised token (treat as absent, removing any
          rc-gate latch; chain continues)
     3  — no HALT-AFTER file present (nothing to do; chain continues; any
-         rc-gate latch left beside it is removed)
+         rc-gate latch left beside it is removed), or *scope_root* is not
+         the project (the file there is ignored, with the warning)
     5  — drain condition satisfied but promotion deferred because the
-         project's Active RC (for a root-scope sentinel, any enabled
-         project's) is not "none" (chain continues normally; the
+         project's Active RC is not "none" (chain continues normally; the
          satisfied drain is latched to HALT-AFTER.rc-gate and will promote
          at the next evaluation after RC close — see rc_gate.py)
     6  — drain condition satisfied and RC closed, but a HALT this call did
@@ -62,6 +60,7 @@ logger = logging.getLogger(__name__)
 
 from .token import parse_token
 from .rc_gate import RcGateOutcome, clear_latch, evaluate as rc_gate_evaluate
+from .sentinel import root_sentinel_warning
 
 _EXIT_PROMOTED = 0
 _EXIT_DRAIN_IN_PROGRESS = 1
@@ -92,6 +91,12 @@ def main() -> int:
 
     halt_after_path = project_root / _HALT_AFTER_FILENAME
 
+    # HALT-AFTER is for one project: a sentinel judged for another directory
+    # (one at the kanban root) is never acted on.
+    if release_state_root is not None and release_state_root.resolve() != project_root.resolve():
+        print(root_sentinel_warning(project_root), file=sys.stderr)
+        return _EXIT_NO_HALT_AFTER
+
     # A latch left beside an absent or unusable sentinel was latched against a
     # HALT-AFTER the operator has since removed: it is cleared here so it can
     # never promote on the first evaluation after a later arm.
@@ -120,13 +125,8 @@ def main() -> int:
 
     logger.info("HALT-AFTER token=%r project_root=%s", event, project_root)
 
-    # rc_gate.evaluate wants a concrete release-state directory; fall back to
-    # project_root when the caller passed no second positional argument
-    # (backward-compatible default — matches check_drain's own fallback).
-    _release_state_root = release_state_root if release_state_root is not None else project_root
-
     try:
-        result = rc_gate_evaluate(project_root, _release_state_root, event)
+        result = rc_gate_evaluate(project_root, project_root, event)
     except ValueError as exc:
         logger.warning("rc_gate.evaluate error: %s — treating token as absent", exc)
         return _EXIT_INVALID_TOKEN

@@ -29,10 +29,11 @@
 #     baselines, run logs) whose recorded output can echo this gate's own
 #     diagnostic strings back at it;
 #   - fixtures/tester_reports/ directly under the tests dir -- the TESTER
-#     report fixture corpus (verbatim verification reports, their golden
-#     parses and the legacy readers they are compared against). Those
-#     reports quote placeholder-skip shapes and other projects' bug IDs as
-#     report prose, never as skip statements. Only that one path is left
+#     report fixtures: the report corpus (corpus/), the golden parse of
+#     each report (golden/), the parser scenarios (scenarios/) and the
+#     ship-policy inputs file (ship_policy_inputs.json). Those reports
+#     quote placeholder-skip shapes and other projects' bug IDs as report
+#     prose, never as skip statements. Only that one path is left
 #     out; a directory of the same name anywhere else is still scanned.
 #
 # Two failure modes detected (identically, whichever surface a citation
@@ -42,9 +43,13 @@
 #      the Python surface "skip" is implied by the statement itself, so
 #      the structural check is BUG-SKIP or BUG-[A-Za-z]).
 #   2. Missing bug file — a BUG-NNNN ID is cited but the corresponding file
-#      (BUG-NNNN-*.md) does not exist in the bugs/ directory. Each missing
-#      ID is reported once, followed by every citing skip as
-#      path:line:content, so the file and line to fix are named.
+#      (BUG-NNNN-*.md) does not exist in the bugs/ directory. An ID is
+#      BUG- and one digit or more, read in any case and compared in upper
+#      case (a lowercase ID cites the bug its uppercase spelling names); it
+#      is taken from the text of the skip only, never from the path of its
+#      file. Each missing ID is
+#      reported once, followed by every citing skip as path:line:content,
+#      so the file and line to fix are named.
 #
 # Usage:
 #   lint_skip_bug_gate.sh [--tests-dir PATH] [--bugs-dir PATH]
@@ -68,9 +73,10 @@
 #                      spelling given. Cannot be combined with --tests-dir.
 #                      Without --files the whole-tree default is unchanged.
 #   --bugs-dir PATH    Directory containing BUG-NNNN-*.md files.
-#                      Default: $PGAI_AGENT_KANBAN_ROOT_PATH/projects/pgai-agent-kanban/bugs/
-#                      If the directory does not exist, the file-existence check
-#                      is skipped with a warning (exit 0).
+#                      Default: $PGAI_AGENT_KANBAN_ROOT_PATH/projects/$PGAI_PROJECT_NAME/bugs/
+#                      If the directory does not exist, or there is no default
+#                      (no kanban root or no PGAI_PROJECT_NAME), the
+#                      file-existence check is skipped with a warning (exit 0).
 #   --findings-file PATH
 #                      Write the findings as a JSON array to PATH (parent
 #                      directories created; written even when empty). Each
@@ -85,7 +91,9 @@
 #
 # Exit codes:
 #   0   The gate ran, whatever it found (each finding is printed and, with
-#       --findings-file, recorded) -- a missing tests directory included.
+#       --findings-file, recorded) -- a missing tests directory included,
+#       and with no kanban root at all (the prelude is told the root is
+#       optional; the bug-file check is then skipped with warnings).
 #   2   Usage error: an unknown argument, an empty --files list, a --files
 #       path that is not an existing file, or --files combined with
 #       --tests-dir.
@@ -94,6 +102,8 @@
 # merge its findings file; a targeted --files run fails on any entry in it.
 
 set -euo pipefail
+# The gate runs without a kanban root too: it then skips the bug-file check.
+ENV_BOOTSTRAP_ROOT_OPTIONAL=1
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 # shellcheck source=lib/error_contract.sh
@@ -109,9 +119,14 @@ _LSG_REPO_ROOT="$(cd "${_LSG_SCRIPT_DIR}/../.." && pwd)"
 # Defaults
 # ---------------------------------------------------------------------------
 _LSG_TESTS_DIR="${_LSG_REPO_ROOT}/team/tests"
-# Bugs dir: prefer PGAI_AGENT_KANBAN_ROOT_PATH if set; default to live install.
+# Bugs dir: the bugs/ of the project the run is for, PGAI_PROJECT_NAME under
+# the kanban root. With either unset there is no default, and the
+# file-existence check is skipped with warnings unless --bugs-dir names one.
 _LSG_KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
-_LSG_BUGS_DIR="${_LSG_KANBAN_ROOT}/projects/pgai-agent-kanban/bugs"
+_LSG_BUGS_DIR=""
+if [[ -n "${_LSG_KANBAN_ROOT}" && -n "${PGAI_PROJECT_NAME:-}" ]]; then
+    _LSG_BUGS_DIR="${_LSG_KANBAN_ROOT}/projects/${PGAI_PROJECT_NAME}/bugs"
+fi
 _LSG_VERBOSE=false
 _LSG_FINDINGS_FILE=""
 # Named-file mode (--files): the exact paths to check, and whether
@@ -168,8 +183,9 @@ Options:
                      directory (*.py structurally, others by grep). Each
                      must be an existing file. Not combinable with
                      --tests-dir.
-  --bugs-dir PATH    Bugs directory to validate against (default: inferred
-                     from PGAI_AGENT_KANBAN_ROOT_PATH)
+  --bugs-dir PATH    Bugs directory to validate against (default:
+                     $PGAI_AGENT_KANBAN_ROOT_PATH/projects/$PGAI_PROJECT_NAME/bugs;
+                     with no default the bug-file check is skipped)
   --findings-file PATH
                      Write the findings as a JSON array to PATH, one per
                      placeholder citation and per skip citing an unfiled
@@ -181,7 +197,8 @@ Quality class: findings are printed (and recorded with --findings-file)
 and the gate exits 0 whatever it finds.
 
 Exit codes:
-  0   The gate ran, whatever it found (a missing tests dir is a finding).
+  0   The gate ran, whatever it found (a missing tests dir is a finding),
+      with or without a kanban root.
   2   Usage error, or a --files path not found.
 HELP
             exit 0 ;;
@@ -190,6 +207,15 @@ HELP
             exit 2 ;;
     esac
 done
+
+# The --bugs-dir argument a re-check remedy carries, and the label prose
+# uses: empty and generic when no bugs directory is known.
+_LSG_BUGS_ARG=()
+_LSG_BUGS_LABEL="the project's bugs/ directory"
+if [[ -n "${_LSG_BUGS_DIR}" ]]; then
+    _LSG_BUGS_ARG=(--bugs-dir "${_LSG_BUGS_DIR}")
+    _LSG_BUGS_LABEL="${_LSG_BUGS_DIR}"
+fi
 
 # ---------------------------------------------------------------------------
 # Per-instance findings. Each is one JSON object built by
@@ -234,7 +260,7 @@ _lsg_command() {
 
 # _lsg_recheck <path>: this gate re-run over the one named file.
 _lsg_recheck() {
-    _lsg_command --files "$1" --bugs-dir "${_LSG_BUGS_DIR}"
+    _lsg_command --files "$1" "${_LSG_BUGS_ARG[@]}"
 }
 
 _lsg_write_findings() {
@@ -270,7 +296,7 @@ _LSG_SELF="${_LSG_SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 _LSG_NAMED_PY=()
 _LSG_NAMED_OTHER=()
 if [[ "${_LSG_FILES_MODE}" == "true" ]]; then
-    _LSG_EXAMPLE_FILE="${_LSG_REPO_ROOT}/team/tests/unit/test_semver.py"
+    _LSG_EXAMPLE_FILE="${_LSG_REPO_ROOT}/team/tests/unit/test_package_modules_run_by_path.py"
     if [[ "${_LSG_TESTS_DIR_GIVEN}" == "true" ]]; then
         _lsg_usage_refusal "lint_skip_bug_gate.files_with_tests_dir" \
             "--files cannot be combined with --tests-dir: named-file mode checks exactly the named files and walks no directory." \
@@ -340,7 +366,7 @@ else
     _LSG_SCOPE_LABEL="${_LSG_TESTS_DIR}"
     _lsg_log "scanning tests dir: ${_LSG_TESTS_DIR}"
 fi
-_lsg_log "bugs dir: ${_LSG_BUGS_DIR}"
+_lsg_log "bugs dir: ${_LSG_BUGS_LABEL}"
 
 # ---------------------------------------------------------------------------
 # Scan helpers: one place decides what each surface reads in each mode.
@@ -433,7 +459,7 @@ if [[ -n "${_LSG_PLACEHOLDER_OUTPUT}" ]]; then
     while IFS= read -r _lsg_hit; do
         [[ -n "${_lsg_hit}" ]] || continue
         _lsg_record_hit placeholder-citation "${_lsg_hit}" \
-            "replace the placeholder with a filed BUG-NNNN whose file exists in ${_LSG_BUGS_DIR}, or un-skip the test, in"
+            "replace the placeholder with a filed BUG-NNNN whose file exists in ${_LSG_BUGS_LABEL}, or un-skip the test, in"
     done <<< "${_LSG_PLACEHOLDER_OUTPUT}"
 else
     _lsg_log "placeholder check: 0 findings"
@@ -456,14 +482,16 @@ fi
 #       pytest.skip(...)  containing BUG-NNNN
 #       @pytest.mark.skip(...)  containing BUG-NNNN
 #       @pytest.mark.skipif(...)  containing BUG-NNNN
-#       reason=... containing BUG-NNNN
-#       # SKIP: ... containing BUG-NNNN
+#       # SKIP: ... containing BUG-NNNN anywhere after it
 #       skip() in a bash context containing BUG-NNNN
 #     via the original line-oriented grep — there is no AST for these
-#     file types, so the line-shape heuristic is the correct tool.
+#     file types, so the line-shape heuristic is the correct tool. A bare
+#     reason= is no skip statement on a shell line (a Python reason= is
+#     read with the skip call it belongs to).
 #
-# Every cited BUG-NNNN ID, from either surface, is checked against the
-# bugs directory the same way. A missing ID is reported once, then each
+# Every cited BUG-NNNN ID, from either surface, is taken from the text of
+# its hit (path and line number cut off), upper-cased, and checked against
+# the bugs directory the same way. A missing ID is reported once, then each
 # path:line:content hit that cites it, so the reader sees which file and
 # line holds the citation.
 # ---------------------------------------------------------------------------
@@ -474,21 +502,25 @@ _LSG_MISSING_BUG_DETAILS=""
 
 # Warn and skip the file-existence check when bugs dir is absent.
 # This prevents false failures in fresh checkouts and CI environments
-# where PGAI_AGENT_KANBAN_ROOT_PATH is not set.
-if [[ ! -d "${_LSG_BUGS_DIR}" ]]; then
-    echo "lint_skip_bug_gate: WARNING: bugs directory not found: ${_LSG_BUGS_DIR}" >&2
+# where no kanban root or no PGAI_PROJECT_NAME is set.
+if [[ -z "${_LSG_BUGS_DIR}" || ! -d "${_LSG_BUGS_DIR}" ]]; then
+    if [[ -z "${_LSG_BUGS_DIR}" ]]; then
+        echo "lint_skip_bug_gate: WARNING: no bugs directory: no --bugs-dir was given, and PGAI_AGENT_KANBAN_ROOT_PATH or PGAI_PROJECT_NAME is not set" >&2
+    else
+        echo "lint_skip_bug_gate: WARNING: bugs directory not found: ${_LSG_BUGS_DIR}" >&2
+    fi
     echo "lint_skip_bug_gate: WARNING: skipping BUG-NNNN file-existence check (no bugs dir)" >&2
-    echo "lint_skip_bug_gate: WARNING: set PGAI_AGENT_KANBAN_ROOT_PATH to the live kanban root to enable full validation." >&2
+    echo "lint_skip_bug_gate: WARNING: pass --bugs-dir, or set PGAI_PROJECT_NAME (and PGAI_AGENT_KANBAN_ROOT_PATH) to the project the run is for, to enable full validation." >&2
 else
     # Extract skip annotations citing BUG-NNNN IDs.
     # Look for lines that contain both a skip keyword and a BUG-NNNN pattern.
     # The skip keyword forms covered:
-    #   pytest.skip, mark.skip, mark.skipif, reason=, SKIP:, skip() [bash]
+    #   pytest.skip, mark.skip, mark.skipif, SKIP:, skip() [bash]
     #
     # *.py files are excluded from this grep and scanned structurally
     # instead (below) — see the file header for why.
     set +e
-    _LSG_SKIP_LINES_GREP="$(_lsg_grep_scan -nEi '(pytest\.skip|mark\.skip|reason=|#\s*SKIP:|\bskip\s*\()[^)]*BUG-[0-9]{4,}')"
+    _LSG_SKIP_LINES_GREP="$(_lsg_grep_scan -nEi '((pytest\.skip|mark\.skip|\bskip\s*\()[^)]*|#\s*SKIP:.*)BUG-[0-9]+')"
     _LSG_SKIP_LINES_PY="$(_lsg_py_scan citation)"
     set -e
 
@@ -504,10 +536,25 @@ else
     set -e
 
     if [[ -n "${_LSG_SKIP_LINES}" ]]; then
-        # Extract all BUG-NNNN IDs from those lines, deduplicate.
-        _LSG_CITED_IDS="$(echo "${_LSG_SKIP_LINES}" \
-            | grep -oE 'BUG-[0-9]{4,}' \
-            | sort -u)"
+        # Every BUG-NNNN ID each hit cites, taken from the text of the hit
+        # alone (its path:line: prefix cut off, so an ID in a folder name
+        # is no citation), in any case, upper-cased; each hit listed once
+        # under each ID it cites.
+        declare -A _LSG_HITS_BY_ID=()
+        declare -A _LSG_HIT_SEEN=()
+        while IFS= read -r _lsg_hit; do
+            [[ -n "${_lsg_hit}" ]] || continue
+            _lsg_text="${_lsg_hit#*:}"
+            _lsg_text="${_lsg_text#*:}"
+            while IFS= read -r _lsg_id; do
+                [[ -n "${_lsg_id}" ]] || continue
+                _lsg_id="${_lsg_id^^}"
+                [[ -n "${_LSG_HIT_SEEN[${_lsg_id}|${_lsg_hit}]:-}" ]] && continue
+                _LSG_HIT_SEEN[${_lsg_id}|${_lsg_hit}]=1
+                _LSG_HITS_BY_ID[${_lsg_id}]+="${_lsg_hit}"$'\n'
+            done < <(grep -oiE 'BUG-[0-9]+' <<< "${_lsg_text}" || true)
+        done <<< "${_LSG_SKIP_LINES}"
+        _LSG_CITED_IDS="$(printf '%s\n' "${!_LSG_HITS_BY_ID[@]}" | sort -u)"
 
         _lsg_log "cited BUG-NNNN IDs: $(echo "${_LSG_CITED_IDS}" | tr '\n' ' ')"
 
@@ -523,15 +570,13 @@ else
             if [[ "${_LSG_MATCH_COUNT}" -eq 0 ]]; then
                 _LSG_MISSING_BUG_HITS=$(( _LSG_MISSING_BUG_HITS + 1 ))
                 _LSG_MISSING_BUG_DETAILS="${_LSG_MISSING_BUG_DETAILS}  ${_bug_id}: no matching file found in ${_LSG_BUGS_DIR}; cited at:\n"
-                # Every skip hit citing this exact ID (not a longer ID that
-                # starts with it), as path:line:content.
                 while IFS= read -r _lsg_hit; do
                     [[ -z "${_lsg_hit}" ]] && continue
                     _LSG_MISSING_BUG_DETAILS="${_LSG_MISSING_BUG_DETAILS}    ${_lsg_hit//\\/\\\\}\n"
                     _lsg_record_hit unfiled-citation "${_lsg_hit}" \
                         "${_bug_id} has no file in ${_LSG_BUGS_DIR}: cite a filed BUG-NNNN or un-skip the test in" \
                         "bug_id=${_bug_id}"
-                done < <(printf '%s\n' "${_LSG_SKIP_LINES}" | grep -E "${_bug_id}([^0-9]|\$)" || true)
+                done <<< "${_LSG_HITS_BY_ID[${_bug_id}]}"
             else
                 _lsg_log "  ${_bug_id}: OK (${_LSG_MATCH_COUNT} file(s) found)"
             fi
@@ -571,7 +616,7 @@ if [[ "${_LSG_TOTAL_FINDINGS}" -gt 0 ]]; then
     [[ "${_LSG_FILES_MODE}" == "true" ]] && _lsg_scope_arg=(--files "${_LSG_NAMED_PY[@]}" "${_LSG_NAMED_OTHER[@]}")
     pgai_emit_error_contract "lint_skip_bug_gate.findings" \
         "${_LSG_TOTAL_FINDINGS} skip citation finding(s) in ${_LSG_SCOPE_LABEL}; each is listed above with its file and line." \
-        "$(_lsg_command "${_lsg_scope_arg[@]}" --bugs-dir "${_LSG_BUGS_DIR}")"
+        "$(_lsg_command "${_lsg_scope_arg[@]}" "${_LSG_BUGS_ARG[@]}")"
     exit 0
 fi
 

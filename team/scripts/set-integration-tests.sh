@@ -120,10 +120,12 @@ operator_args_argparse --value-flags "project level" -- "$@"
 if argparse_missing "level"; then
     # AGENT-RESOLVABLE (docs/blocking-site-census.md): a malformed call is
     # refused before project.cfg is read; the caller re-runs with a level.
+    # The remedy names the project given, else the only registered one;
+    # setting a level writes, so with several registered it is --help.
     pgai_emit_error_contract \
         "set_integration_tests.level_required" \
-        "set-integration-tests.sh: --level requires a value: off, standard or full." \
-        "Re-run with a level, e.g. $(basename "$0") --project ${ARGPARSE_FLAGS[project]:-pgai-agent-kanban} --level standard"
+        "set-integration-tests.sh: --level requires a value: off, standard or full.$(pp_registered_projects_note "${ARGPARSE_FLAGS[project]:-}")" \
+        "$(pp_remedy_project writes "${ARGPARSE_FLAGS[project]:-}" "$(_pp_shell_quote "$(readlink -f "${BASH_SOURCE[0]}")")" --project '{project}' --level standard)"
     # CENSUS-ANCHOR: set-integration-tests-level-required-01
     exit 1
 fi

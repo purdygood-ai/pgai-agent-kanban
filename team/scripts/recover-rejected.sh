@@ -41,7 +41,8 @@
 # Exit codes:
 #   0 — success
 #   1 — usage error, missing project, missing file, origin unknown,
-#       a --rename that is not a plain base name, or rename collision
+#       a --rename that is not a plain base name, or a destination name that
+#       a file, folder or link already holds
 
 set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
@@ -135,6 +136,17 @@ fi
 source "${SCRIPT_DIR}/lib/dev_tree.sh"
 # shellcheck source=lib/pp_run_ops.sh
 declare -F pp_run_ops >/dev/null || source "${SCRIPT_DIR}/lib/pp_run_ops.sh"
+# --- The python3 check, on its own ahead of the recovery: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never a second copy of it from the dev-tree lookup or the lookup of the file below. ---
+if ! pp_python_check pgai_agent_kanban.discovery.items; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the recovery runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and nothing was moved.
+    # CENSUS-ANCHOR: recover-rejected-python-too-old-01
+    exit 1
+fi
+
 # Operator user config, then [chain] pm_mode (config_loader.sh).
 # shellcheck source=lib/config_loader.sh
 source "${SCRIPT_DIR}/lib/config_loader.sh"
@@ -234,10 +246,14 @@ fi
 DEST_BASENAME="${RENAME_TO:-$FILENAME}"
 DEST_FILE="${PARENT_DIR}/${DEST_BASENAME}"
 
-# Guard: refuse to overwrite an existing file at the destination.
-if [[ -f "$DEST_FILE" ]]; then
-    echo "recover-rejected.sh: error: destination file already exists: ${DEST_FILE}" >&2
-    echo "  Choose a different --rename target or remove the existing file first." >&2
+# Guard: refuse whatever already exists at the destination -- a file, a
+# folder (mv would move the file into it) or a link, dangling included.
+if [[ -e "$DEST_FILE" || -L "$DEST_FILE" ]]; then
+    _dest_kind="file"
+    [[ -d "$DEST_FILE" && ! -L "$DEST_FILE" ]] && _dest_kind="folder"
+    [[ -L "$DEST_FILE" ]] && _dest_kind="link"
+    echo "recover-rejected.sh: error: destination already exists and is a ${_dest_kind}: ${DEST_FILE}" >&2
+    echo "  Choose a different --rename target or remove the existing ${_dest_kind} first." >&2
     exit 1
 fi
 

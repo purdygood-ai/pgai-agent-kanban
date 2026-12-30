@@ -23,11 +23,26 @@
 #
 # Usage:
 #   show-document-drill.sh --project <name> [--kanban-root <path>]
+#   show-document-drill.sh --project=<name> [--kanban-root=<path>]
 #
 # Flags:
-#   --project <name>     Project name (required)
-#   --kanban-root <path> Override kanban root path
+#   --project <name>     Project name (required): a registered name or an
+#                        unambiguous prefix of one; any other name exits 1
+#                        with project_resolve.not_found on stderr. With no
+#                        --project the script exits 1 with
+#                        dashboard_show_document_drill.project_required; a
+#                        --project with no value or an empty one, --project=
+#                        included, exits 1 with
+#                        dashboard_show_document_drill.project_needs_value.
+#                        Both print nothing on stdout.
+#   --kanban-root <path> Override kanban root path; with no value or an empty
+#                        one, --kanban-root= included, the script exits 1 with
+#                        kanban_root.needs_directory before anything is read
 #   -h, --help           Show this help and exit
+#
+# Each flag takes its value as the next word or, as one word, after an "="
+# (--project=<name>, --kanban-root=<path>). Any other word is skipped, so a
+# caller may pass renderer arguments meant for other panes.
 #
 # Environment:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
@@ -67,27 +82,69 @@ source "${SCRIPT_DIR}/../lib/pp_run_ops.sh"
 PROJECT_NAME=""
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
+_drill_help_remedy="$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+_project_given=false
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --project)
-      PROJECT_NAME="${2:-}"
-      shift 2
+    --project | --project=*)
+      # --project=NAME is one word; --project NAME is two.
+      if [[ "$1" == --project=* ]]; then
+        PROJECT_NAME="${1#--project=}"
+        _flag_words=1
+      else
+        PROJECT_NAME="${2:-}"
+        _flag_words=2
+      fi
+      if [[ -z "$PROJECT_NAME" || "$PROJECT_NAME" == --* ]]; then
+        source "${SCRIPT_DIR}/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project names no project to render
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_show_document_drill.project_needs_value" \
+          "show-document-drill.sh: --project needs a value (see show-document-drill.sh --help)" \
+          "$_drill_help_remedy"
+        # CENSUS-ANCHOR: dashboard-show-document-drill-project-needs-value-01
+        exit 1
+      fi
+      _project_given=true
+      shift "$_flag_words"
       ;;
-    --kanban-root)
-      KANBAN_ROOT="${2:-$KANBAN_ROOT}"
-      shift 2
+    --kanban-root | --kanban-root=*)
+      # --kanban-root=PATH is one word; --kanban-root PATH is two. One with
+      # no directory after it never gets here: lib/env_bootstrap.sh refuses
+      # it (kanban_root.needs_directory) before this loop runs.
+      if [[ "$1" == --kanban-root=* ]]; then
+        KANBAN_ROOT="${1#--kanban-root=}"
+        shift
+      else
+        KANBAN_ROOT="$2"
+        shift 2
+      fi
       ;;
     *)
-      # Ignore unknown flags silently (forward-compat)
+      # Any other word is skipped: callers pass renderer arguments meant
+      # for other panes.
       shift
       ;;
   esac
 done
 
-if [[ -z "$PROJECT_NAME" ]]; then
-  echo "ERROR: --project <name> is required." >&2
+if [[ "$_project_given" != "true" ]]; then
+  source "${SCRIPT_DIR}/../lib/error_contract.sh"
+  # BLOCK-WORTHY (docs/blocking-site-census.md): with no project named there is
+  # no artifact library or pipeline to render.
+  # CENSUS-ANCHOR: dashboard-show-document-drill-project-required-01
+  PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_show_document_drill.project_required" \
+    "show-document-drill.sh: --project <name> is required; this pane shows one document project, so with none named nothing was read." \
+    "$_drill_help_remedy"
   exit 1
 fi
+
+# Resolve --project by exact name, then unambiguous prefix, as show-queues.sh
+# does; a name projects.cfg does not register refuses here, before anything
+# is read (project_resolve.not_found / .ambiguous, BLOCK-WORTHY per
+# pp_resolve_project_name's own header), with nothing on stdout. A root with
+# no projects.cfg passes the name through unchecked.
+PROJECT_NAME="$(pp_resolve_project_name "$PROJECT_NAME")" || exit 1
 
 # ---------------------------------------------------------------------------
 # Source config (non-strict)

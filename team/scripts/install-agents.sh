@@ -63,8 +63,10 @@
 #   0   Every agent file deployed or already the same for at least one
 #       provider (a provider skipped for its missing CLI binary aside), the
 #       list or plan was printed, or --help was shown.
-#   1   The staging directory holds no agent files, or an agent home could
-#       not be created or written (error / message / remedy on stderr).
+#   1   The staging directory holds no agent files, an agent home could
+#       not be created or written, or the python3 on PATH is older than
+#       3.12 (python_version_guard.too_old; nothing was written). Each prints
+#       error / message / remedy on stderr.
 #   2   Usage error: an unknown argument, an option without its value, an
 #       unknown provider, --json without --list, or --list with --dry-run
 #       or --force. Also a staging layout or path the installer module
@@ -136,7 +138,8 @@ if argparse_has help; then
         "" \
         "Exit codes:" \
         "  0  deployed or already the same for at least one provider, list or plan printed, or help shown" \
-        "  1  no staged agent files, or an agent home could not be written (error / message / remedy on stderr)" \
+        "  1  no staged agent files, an agent home could not be written, or python3 is older than 3.12" \
+        "     (error / message / remedy on stderr)" \
         "  2  usage error (error / message / remedy on stderr)" \
         "  3  a changed agent file was left as is (re-run with --force to overwrite it), or every" \
         "     requested provider was skipped for its missing CLI binary, so nothing was deployed"
@@ -160,6 +163,17 @@ _ia_refuse_usage() {
     exit 2
 }
 
+# An option typed without its value is refused here, in this script's own
+# words, before the shared check would refuse it in its generic ones.
+for _ia_flag in provider claude-home codex-home; do
+    if argparse_missing "${_ia_flag}" \
+        || { argparse_has "${_ia_flag}" && [[ -z "$(operator_args_get "${_ia_flag}")" ]]; }; then
+        _ia_refuse_usage "install_agents.option_value_required" \
+            "install-agents.sh: --${_ia_flag} needs a value and none was given. Nothing was written." \
+            "${_IA_SELF} --list --provider all"
+    fi
+done
+
 _ia_unknown=""
 if ! _ia_unknown="$(operator_args_validate_known "install-agents.sh" OPERATOR_VALID_FLAGS 2>&1)"; then
     _ia_refuse_usage "install_agents.unknown_argument" \
@@ -171,15 +185,6 @@ if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
         "install-agents.sh: unknown argument: ${ARGPARSE_POSITIONAL[0]}. ${_IA_ACCEPTED} Nothing was written." \
         "${_IA_SELF} --help"
 fi
-
-for _ia_flag in provider claude-home codex-home; do
-    if argparse_missing "${_ia_flag}" \
-        || { argparse_has "${_ia_flag}" && [[ -z "$(operator_args_get "${_ia_flag}")" ]]; }; then
-        _ia_refuse_usage "install_agents.option_value_required" \
-            "install-agents.sh: --${_ia_flag} needs a value and none was given. Nothing was written." \
-            "${_IA_SELF} --list --provider all"
-    fi
-done
 
 _ia_provider="all"
 argparse_has provider && _ia_provider="$(operator_args_get provider)"
@@ -201,6 +206,20 @@ if argparse_has list && { argparse_has dry-run || argparse_has force; }; then
     _ia_refuse_usage "install_agents.list_is_read_only" \
         "install-agents.sh: --list only reads, so it does not combine with --dry-run or --force. Nothing was written." \
         "${_IA_SELF} --list"
+fi
+
+# The python3 check, once, ahead of the first Python step: a python3 older
+# than 3.12 gets the guard's python_version_guard.too_old refusal as the
+# only error, not a failed agent-home lookup reported as
+# install_agents.home_unwritable. A python3 that passes is remembered for
+# the steps after it.
+if ! pp_python_check pgai_agent_kanban.lib.agents_install; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): listing, the agent-home
+    # lookup and the post-deploy check all run package Python this python3
+    # cannot run; the guard printed its dual-channel refusal and nothing was
+    # written.
+    # CENSUS-ANCHOR: install-agents-python-too-old-01
+    exit 1
 fi
 
 _IA_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"

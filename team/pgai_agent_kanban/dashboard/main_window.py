@@ -41,7 +41,7 @@ Keys before the first section header describe the whole window::
     KANBAN_VERSION=<framework version>
     PROJECTS=<registered project names, priority order, space-separated>
     HALT_SUMMARY=GLOBAL|PROJECT|draining|none|unknown
-    HALT_GLOBAL_DRAIN=<"HALT-AFTER GLOBAL[ event]", "HALT-AFTER PROJECT" or "">
+    HALT_GLOBAL_DRAIN=<"HALT-AFTER PROJECT" or "">
     HALT_ROW=<state><TAB><scope><TAB><described event>   (one per row)
 
 ``HALT_ROW`` lines are the rows ``dashboard_halt_rows`` prints, in the same
@@ -52,11 +52,11 @@ Then one section per registered project, in priority order::
 
     [project <name>]
     PRIORITY=<priority as written, or ?>
-    ACTIVE_RC=<vX.Y.Z or none>
-    LAST_RELEASED=<vX.Y.Z or none>
+    ACTIVE_RC=<vX.Y.Z, none, or unknown when it cannot be read as either>
+    LAST_RELEASED=<vX.Y.Z, none, or unknown when it cannot be read>
     RELEASE_STATE_ERROR=<first line of the validation refusal, or "">
     HALT_LOCAL=off|halted|draining|unknown
-    HALT_LOCAL_EVENT=<described draining event, or "">
+    HALT_LOCAL_EVENT=<described event of a pending HALT-AFTER, or "">
     HALT_FLAG=yes|no
     HALT_TEXT=<"", HALT, HALT-AFTER <event> or HALT, HALT-AFTER <event>>
     TOTAL_TICKETS=...            (every line dashboard.task_counts prints)
@@ -278,9 +278,10 @@ def last_shipped(project_root: pathlib.Path, project: str, now: int) -> LastShip
     five; each age is :func:`shipped_age` of the tag's commit time against
     *now*.
 
-    A tree that is not configured or is not a git repository yields no tags
-    and a note naming why; a repository whose tag list cannot be read yields
-    no tags and no note, as data.sh's own reading does.
+    A tree that is not configured yields no tags and a note naming why; a
+    tree whose tag list git cannot read -- not a repository, or one whose
+    tags are unreadable -- yields no tags and a note naming the tree. A
+    repository with no tags yields an empty list and no note.
     """
     tree = project_dev_tree(project_root)
     if not tree:
@@ -291,11 +292,8 @@ def last_shipped(project_root: pathlib.Path, project: str, now: int) -> LastShip
         prefix = ""
     listed = _local_git(tree, ["tag", "--list", f"{prefix}*", "--sort=-version:refname"])
     if listed is None:
-        # The listing failed: a tree git cannot open is named, as data.sh
-        # names it; a repository whose tags alone cannot be read shows none.
-        if _local_git(tree, ["rev-parse", "--git-dir"]) is None:
-            return LastShipped((), f"{_TREE_UNAVAILABLE}{tree}")
-        return LastShipped((), "")
+        # The listing failed: the tree is named, never shown as a repository with no tags.
+        return LastShipped((), f"{_TREE_UNAVAILABLE}{tree}")
     tags = [line for line in listed.splitlines() if line][:LAST_SHIPPED_SLOTS]
     if not tags:
         return LastShipped((), "")
@@ -320,11 +318,14 @@ class FleetHalt:
         summary:      ``GLOBAL`` or ``PROJECT`` when something is halted,
                       ``draining`` when only a HALT-AFTER is pending, ``none``,
                       or ``unknown``.
-        global_drain: ``"HALT-AFTER GLOBAL[ <event>]"`` for a pending
-                      kanban-root HALT-AFTER, else ``"HALT-AFTER PROJECT"``
-                      for a pending project one, else ``""``.
+        global_drain: ``"HALT-AFTER PROJECT"`` when a project's HALT-AFTER
+                      is pending, else ``""`` (HALT-AFTER is for one
+                      project; there is no kanban-wide one).
         local:        ``{project: (state, described_event)}`` for every
-                      project with an active row.
+                      project with an active row: ``halted`` when it has a
+                      halted row (a HALT-AFTER pending beside it does not
+                      make it draining), and the described event of its
+                      pending HALT-AFTER, if any.
     """
 
     rows: tuple[tuple[str, str, str], ...]
@@ -336,16 +337,14 @@ class FleetHalt:
         """``(HALT_LOCAL, HALT_LOCAL_EVENT)`` for *project*, as its header line words it.
 
         ``unknown`` when the fleet state is unknown, ``halted`` or
-        ``draining`` (with the described event) from the project's own row,
-        else ``off``.
+        ``draining`` (with the described event of a pending HALT-AFTER,
+        beside a HALT too) from the project's own rows, else ``off``.
         """
         if self.summary == "unknown":
             return ("unknown", "")
         state, described = self.local.get(project, ("", ""))
-        if state == "halted":
-            return ("halted", "")
-        if state == "draining":
-            return ("draining", described)
+        if state in ("halted", "draining"):
+            return (state, described)
         return ("off", "")
 
 
@@ -367,8 +366,9 @@ def fleet_halt(rows: Sequence[tuple[str, str, str]]) -> FleetHalt:
 
     A halt wins over a drain: ``GLOBAL`` when the kanban-root scope is
     halted, ``PROJECT`` when only projects are; then ``draining`` when a
-    HALT-AFTER is pending anywhere; ``none`` otherwise. An ``unknown`` row
-    makes the summary ``unknown``.
+    project's HALT-AFTER is pending; ``none`` otherwise. An ``unknown`` row
+    makes the summary ``unknown``. A project's halted row keeps it halted
+    when its draining row follows: both stops stay in the rows.
     """
     summary = "none"
     global_drain = ""
@@ -384,12 +384,10 @@ def fleet_halt(rows: Sequence[tuple[str, str, str]]) -> FleetHalt:
             elif summary != GLOBAL_SCOPE:
                 summary = "PROJECT"
         elif state == "draining":
-            if scope == GLOBAL_SCOPE:
-                global_drain = f"HALT-AFTER {GLOBAL_SCOPE}" + (f" {described}" if described else "")
-            elif not global_drain:
-                global_drain = "HALT-AFTER PROJECT"
+            global_drain = "HALT-AFTER PROJECT"
         if scope and scope != GLOBAL_SCOPE:
-            local[scope] = (state, described)
+            kept = local.get(scope, ("", ""))[0]
+            local[scope] = ("halted" if kept == "halted" else state, described)
     if summary == "none" and global_drain:
         summary = "draining"
     return FleetHalt(tuple(rows), summary, global_drain, local)
@@ -417,9 +415,12 @@ class ProjectSnapshot:
     Attributes:
         name:                The project name.
         priority:            ``priority`` as projects.cfg writes it, or ``?``.
-        active_rc:           The Active RC (``vX.Y.Z``), or ``none``.
-        last_released:       The last released version, or ``none`` when
-                             nothing has been released.
+        active_rc:           The Active RC (``vX.Y.Z``), ``none``, or
+                             ``unknown`` when release-state.md cannot be read
+                             or its Active RC is neither.
+        last_released:       The last released version, ``none`` when
+                             nothing has been released, or ``unknown`` when
+                             it cannot be read.
         release_state_error: The first line of release-state.md's validation
                              refusal, or ``""`` when it loaded.
         halt_local:          ``off``, ``halted``, ``draining`` or ``unknown``.
@@ -459,25 +460,31 @@ def _active_rc(ctx: OpsContext, project: str) -> tuple[str, str]:
 
     The validated release state (``get_release_state``) when it loads;
     otherwise the field as the header reads it whatever the other fields
-    hold -- whitespace removed, anything but ``vX.Y.Z`` reading ``none`` --
-    with the refusal's first line.
+    hold, with the refusal's first line. Whitespace is removed: ``none``
+    (and a missing file or field) reads ``none``, a ``vX.Y.Z`` reads as
+    itself, anything else -- and a file that cannot be read -- ``unknown``.
     """
     refusal = ""
     try:
-        value = get_release_state(ctx, project).get(_ACTIVE_RC_FIELD, "none")
-    except OpsError as exc:
-        refusal = next((line.strip() for line in str(exc).splitlines() if line.strip()), type(exc).__name__)
-        value = read_state_field(str(ctx.release_state_path(project)), _ACTIVE_RC_FIELD, errors="replace")
+        try:
+            value = get_release_state(ctx, project).get(_ACTIVE_RC_FIELD, "none")
+        except OpsError as exc:
+            refusal = next((line.strip() for line in str(exc).splitlines() if line.strip()), type(exc).__name__)
+            value = read_state_field(str(ctx.release_state_path(project)), _ACTIVE_RC_FIELD, errors="replace")
+    except OSError:
+        return (UNKNOWN_VERSION, refusal)
     value = "".join(value.split())
-    return (value if _is_release_version(value) else "none", refusal)
+    if not value or value.lower() == "none":
+        return ("none", refusal)
+    return (value if _is_release_version(value) else UNKNOWN_VERSION, refusal)
 
 
 def _last_released(ctx: OpsContext, project: str) -> str:
-    """The header's Last Released: ``none`` for nothing released or an unreadable answer."""
+    """The header's Last Released: ``none`` for nothing released, ``unknown`` when the lookup fails."""
     try:
         value = last_released_version(ctx.kanban_root, project)
-    except Exception:  # noqa: BLE001 -- the header shows none when the lookup fails
-        return "none"
+    except Exception:  # noqa: BLE001 -- an unread version shows as unknown, never as none
+        return UNKNOWN_VERSION
     return "none" if not value or value == NOTHING_RELEASED else value
 
 

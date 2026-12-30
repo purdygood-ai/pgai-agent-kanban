@@ -207,11 +207,15 @@ def test_api_server_status_probes_the_kanban_cfg_port_despite_a_decoy_package(
 def test_api_server_port_refusal_remedy_reruns_the_resolver(tmp_path: pathlib.Path) -> None:
     """The unresolved-port remedy, pasted as printed, runs the same resolver.
 
-    With an unreadable kanban.cfg the remedy reproduces the loader's own
-    error; with the config repaired the same command prints the port.
+    With a loader that fails the remedy reproduces the loader's own error;
+    with the loader repaired the same command prints the port. (A flawed
+    kanban.cfg no longer fails the loader: each key is read line by line.)
     """
     root = _build_installed_root(tmp_path)
-    (root / "kanban.cfg").write_text("[api\nport = 8411\n", encoding="utf-8")
+    (root / "kanban.cfg").write_text("[api]\nport = 8411\n", encoding="utf-8")
+    loader = root / "pgai_agent_kanban" / "api" / "config.py"
+    working_loader = loader.read_text(encoding="utf-8")
+    loader.write_text('raise RuntimeError("the port loader is broken")\n', encoding="utf-8")
     env = _env(root, tmp_path)
     cwd = _foreign_cwd(tmp_path)
 
@@ -224,9 +228,9 @@ def test_api_server_port_refusal_remedy_reruns_the_resolver(tmp_path: pathlib.Pa
 
     rerun = _run(["bash", "-c", remedy], env=env, cwd=cwd)
     assert rerun.returncode != 0, _diagnostic(rerun)
-    assert "MissingSectionHeaderError" in rerun.stderr, _diagnostic(rerun)
+    assert "the port loader is broken" in rerun.stderr, _diagnostic(rerun)
 
-    (root / "kanban.cfg").write_text("[api]\nport = 8411\n", encoding="utf-8")
+    loader.write_text(working_loader, encoding="utf-8")
     repaired = _run(["bash", "-c", remedy], env=env, cwd=cwd)
     assert repaired.returncode == 0, _diagnostic(repaired)
     assert repaired.stdout == "8411\n", _diagnostic(repaired)

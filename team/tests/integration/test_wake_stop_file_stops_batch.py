@@ -237,6 +237,8 @@ def _install_stub_provider(
             exit 0
           fi
         done
+        # The model preflight's login question: logged in, not a dispatch.
+        [[ "${{1:-}}" == "auth" ]] && {{ echo '{{"loggedIn": true}}'; exit 0; }}
 
         mkdir -p "$CONTROL_DIR" "$SYNC_DIR"
         project="${{PGAI_PROJECT_NAME:-<unset>}}"

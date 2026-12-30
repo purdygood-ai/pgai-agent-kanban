@@ -228,6 +228,11 @@ _overwatch_prior_filings() {
 # rewrites the title line to match. <slug> is lower-case kebab ([a-z0-9] words joined
 # by single hyphens), or intake refuses the name.
 #
+# A body without a "**Date:**" header line gets one, today's date (UTC),
+# under the title; a body with its own keeps that one only. The body brings
+# its own "**Severity:**" line (before "## Status"), rated by SOP-core.md's
+# "Rating a Finding": this function supplies none.
+#
 # A bug already filed under exactly <slug> in the project's bugs/ is cited
 # in the draft ("**Re-file of:** BUG-NNNN"), so intake refuses the draft as
 # the same defect while that bug is live (open, running or needs-operator)
@@ -276,13 +281,23 @@ overwatch_deposit_bug() {
     local draft="${stage}/${draft_id}-${slug}.md"
     local -a cites=()
     mapfile -t cites < <(_overwatch_prior_filings "${bugs_dir}" "${slug}")
+    # The body is held first so a text without a **Date:** header line gets
+    # today's (UTC), which deferred_max_age_days counts its age from.
+    local body="${stage}/body.md" dated=1
+    if ! cat > "${body}"; then
+        echo "${check}: cannot read the bug body from stdin into ${body}" >&2
+        rm -rf "${stage}"
+        return 1
+    fi
+    grep -qiE '^[[:space:]]*\*\*Date:\*\*' "${body}" || dated=0
     if ! {
         printf '# %s: %s\n\n' "${draft_id}" "${title}"
+        (( dated )) || printf '**Date:** %s\n' "$(date -u +%Y-%m-%d)"
         if (( ${#cites[@]} > 0 )); then
             printf '**Re-file of:** %s\n' "${cites[@]}"
-            printf '\n'
         fi
-        cat
+        (( dated && ${#cites[@]} == 0 )) || printf '\n'
+        cat "${body}"
     } > "${draft}"; then
         echo "${check}: cannot write the bug draft ${draft}" >&2
         rm -rf "${stage}"

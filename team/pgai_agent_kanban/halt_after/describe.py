@@ -13,6 +13,9 @@ Usage (``python3 -m pgai_agent_kanban.halt_after.describe``):
   describe-raw CONTENT
       Print describe_token(parse_token(CONTENT)), or CONTENT stripped when it
       does not parse (parse_token logs why on stderr).
+  root-warning KANBAN_ROOT
+      Print the warning that KANBAN_ROOT/HALT-AFTER is ignored
+      (sentinel.root_sentinel_warning).
 
 A wrong argument count prints the usage on stderr and exits 2; ``--help``
 prints this text and exits 0.
@@ -39,6 +42,7 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.halt_after.sentinel import root_sentinel_warning  # noqa: E402
 from pgai_agent_kanban.halt_after.token import describe_token, parse_token  # noqa: E402
 
 __all__ = ["main"]
@@ -50,12 +54,16 @@ def main(argv: list | None = None) -> int:
     if args and args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
-    if len(args) != 2 or args[0] not in ("describe", "describe-raw"):
+    if len(args) != 2 or args[0] not in ("describe", "describe-raw", "root-warning"):
         print(
-            "usage: python3 -m pgai_agent_kanban.halt_after.describe {describe TOKEN | describe-raw CONTENT}",
+            "usage: python3 -m pgai_agent_kanban.halt_after.describe"
+            " {describe TOKEN | describe-raw CONTENT | root-warning KANBAN_ROOT}",
             file=sys.stderr,
         )
         return 2
+    if args[0] == "root-warning":
+        print(root_sentinel_warning(args[1]))
+        return 0
     if args[0] == "describe":
         sys.stdout.write(describe_token(args[1]))
         return 0

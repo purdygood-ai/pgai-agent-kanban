@@ -32,11 +32,15 @@ The protocol (:func:`run_halt_first`), in order
    this process's marker and no operator mark, and its modification time
    and size are the ones recorded at creation -- an operator who halted the
    project, touched the HALT or edited it during the repair made the HALT
-   theirs) and release the lock, whatever the fix did.
+   theirs, and one touched or edited is kept with the operator mark
+   appended, so no later sweep removes it) and release the lock, whatever
+   the fix did.
 
 A deferral speaks the dual-channel contract on stderr and writes one
 ``fix-deferred`` row to the project's OVERWATCH action log, as the bash
-wrapper does.
+wrapper does; the same fix deferred again under the same HALT (a row with
+the same operation and text, written no earlier than the HALT file) adds
+no second row.
 
 The repair HALT
 ---------------
@@ -96,9 +100,12 @@ from pgai_agent_kanban.ops.errors import OpsError  # noqa: E402
 from pgai_agent_kanban.ops.locks import LockContended, acquire_lock, repo_lock_path  # noqa: E402
 from pgai_agent_kanban.overwatch.halt_provenance import (  # noqa: E402
     WRITER_OVERWATCH_REPAIR,
+    append_operator_mark,
     has_operator_mark,
     provenance_lines,
 )
+from pgai_agent_kanban.lib.text import one_line  # noqa: E402
+from pgai_agent_kanban.lib.timeutil import try_parse_iso  # noqa: E402
 from pgai_agent_kanban.overwatch.resolution_stage import log_action  # noqa: E402
 
 __all__ = [
@@ -304,8 +311,10 @@ def _remove_own_repair_halt(halt_path: Path, stamp: tuple[int, int] | None = Non
     wrote, untouched: its marker names this process, it carries no operator
     mark, and its modification time and size are *stamp* (when one was
     recorded). An operator who halted the project, touched the HALT or
-    edited it while the repair ran made it theirs, and it stays -- with one
-    stderr line saying so when only the time or size gave it away."""
+    edited it while the repair ran made it theirs, and it stays. When only
+    the time or size gave it away, the operator mark is appended -- the
+    line ``halt.sh`` writes over a chain HALT -- so no later sweep, repair
+    or decision removes it, and one stderr line says so."""
     try:
         text = halt_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -314,9 +323,15 @@ def _remove_own_repair_halt(halt_path: Path, stamp: tuple[int, int] | None = Non
     if match is None or match.group(1) != str(os.getpid()) or has_operator_mark(text):
         return
     if stamp is not None and _repair_halt_stamp(halt_path) != stamp:
+        try:
+            marked = append_operator_mark(halt_path)
+        except OSError as exc:
+            marked = False
+            print(f"halt_first: HALT at {halt_path} could not be marked as the operator's: {exc}", file=sys.stderr)
+        note = "; the operator mark was appended" if marked else ""
         print(
             f"halt_first: HALT at {halt_path} kept: its modification time or content changed during the repair, "
-            "so it is now the operator's",
+            f"so it is now the operator's{note}",
             file=sys.stderr,
         )
         return
@@ -340,10 +355,35 @@ def _narrate_deferral(kanban_root: Path, project: str, op: str, halt_path: Path)
         "overwatch.fix_deferred_halt_present", message, f"cat {shlex.quote(str(halt_path))}", project=project
     )
     try:
-        log_action(str(kanban_root), project, _LOG_NAME, op, "fix-deferred", message)
+        if not _deferral_logged(kanban_root, project, op, message, halt_path):
+            log_action(str(kanban_root), project, _LOG_NAME, op, "fix-deferred", message)
     except OSError:
         pass
     return Envelope(STATUS_DEFERRED_HALT, message, halt_path=str(halt_path))
+
+
+def _deferral_logged(kanban_root: Path, project: str, op: str, message: str, halt_path: Path) -> bool:
+    """True when the action log already holds *op*'s ``fix-deferred`` row with
+    *message*, written no earlier than the HALT at *halt_path* (whole seconds):
+    the same fix waiting on the same HALT. Rows are read newest first, up to
+    the first one older than the HALT."""
+    try:
+        since = int(halt_path.stat().st_mtime)
+        log = Path(kanban_root) / "projects" / project / "overwatch" / "actions.log"
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    wanted = [_LOG_NAME, op, "fix-deferred"]
+    for line in reversed(lines):
+        fields = line.split("\t")
+        written = try_parse_iso(fields[0])
+        if written is None:
+            continue
+        if int(written.timestamp()) < since:
+            return False
+        if len(fields) == 6 and fields[1:4] == wanted and fields[5] == one_line(message):
+            return True
+    return False
 
 
 def _decline_halt_overwatch(kanban_root: Path, project: str, op: str, flag: Path, from_env: bool) -> Envelope:

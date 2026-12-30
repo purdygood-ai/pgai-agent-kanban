@@ -15,7 +15,8 @@ case, may be joined to its number by ``-`` or ``_`` or nothing, and may be
 followed by the file's slug; bugs and priorities match by number, so
 zero-padding does not matter; a requirements ID may carry or omit ``.md``. A task ID must
 have the canonical shape ``team/scripts/lib/task_ids.sh`` documents
-(``^(CLAUDE-)?[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$``): it becomes a
+(``^(CLAUDE-)?[A-Z]+-[0-9]{8}-([0-9]{3}|[1-9][0-9]{3,5})-[a-z0-9-]+$``,
+``lib.task_id_shape.TASK_ID_PATTERN``): it becomes a
 directory name, and that shape cannot contain ``/`` or ``..``. No ID shape
 here can name a path outside its category directory.
 
@@ -84,6 +85,7 @@ from pgai_agent_kanban.archive.layout import (
     archive_layout,
     archive_layout_for_tasks_dir,
 )
+from pgai_agent_kanban.lib.task_id_shape import TASK_SEQUENCE_FIELD
 
 __all__ = [
     "CLI_VERBS",
@@ -118,8 +120,8 @@ _REQUIREMENT_ID_RE = re.compile(r"[vV]([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+
 _MARKDOWN_SUFFIX = ".md"
 
 # The canonical task-id shape, as team/scripts/lib/task_ids.sh's
-# kanban_task_id_pattern prints it.
-_TASK_ID_RE = re.compile(r"(CLAUDE-)?[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+")
+# kanban_task_id_pattern prints it (used with fullmatch).
+_TASK_ID_RE = re.compile(rf"(CLAUDE-)?[A-Z]+-[0-9]{{8}}-{TASK_SEQUENCE_FIELD}-[a-z0-9-]+")
 
 
 @dataclasses.dataclass(frozen=True)

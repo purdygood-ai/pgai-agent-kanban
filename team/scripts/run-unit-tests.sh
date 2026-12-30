@@ -15,7 +15,7 @@
 #
 # Usage:
 #   run-unit-tests.sh [--verbose] [--coverage] [--workers N] [--no-scratch-sweep]
-#   run-unit-tests.sh --files tests/unit/test_semver.py [more test files ...]
+#   run-unit-tests.sh --files tests/unit/test_package_modules_run_by_path.py [more test files ...]
 #   run-unit-tests.sh --quarantined [--files PATH ...]
 #   run-unit-tests.sh --reuse-if-green
 #   run-unit-tests.sh --pre-merge [--base REF] [--workers N]
@@ -266,7 +266,10 @@
 # records the same quality-class findings as a green one; the exit code
 # stays pytest's (live_temp_check = fail aside). Only the
 # scratch-tests sweep is green-only, so a failing test's scratch survives
-# for debugging.
+# for debugging. The sentinel set is also compared, once per run, by the
+# exit hook of a run stopped by a signal and of a pre-merge run, which
+# never reach that point; the "[pgai-sentinel]" lines are the same, and
+# the exit code stays that of the tests or the signal.
 #
 # Pre-suite snapshots are removed on exit: the three snapshot files
 # (tmp_cleanliness_snapshot.*, listener_presuite_snapshot.*,
@@ -278,13 +281,29 @@
 # "[gated-runner] presuite_snapshot_cleanup: ..." line and never changes
 # the exit code.
 #
-# Stale tmux sockets: on every exit, targeted and pre-merge runs included,
-# the runner removes private tmux sockets that test runs left behind --
-# only pgai-* files in the current user's tmux directory
-# ($TMUX_TMPDIR/tmux-<uid>, /tmp when TMUX_TMPDIR is unset) that have no
-# live server and are at least a minute old. It never kills a server and
-# prints one "[gated-runner] tmux_socket_sweep: ..." line
-# (gated_runner_tmux_socket_sweep in team/scripts/lib/gated_runner_lint.sh).
+# Leftover tmux servers and stale tmux sockets: on every exit, targeted and
+# pre-merge runs included, the runner ends the private tmux servers a killed
+# test run left running -- only servers on a pgai-test-<pid>-<hex> socket
+# whose <pid> is no live process, in the current user's tmux directory
+# ($TMUX_TMPDIR/tmux-<uid>, /tmp when TMUX_TMPDIR is unset) and in the
+# per-test tmux directories (tmx-*/tmux-<uid> under the framework fallback
+# temp root FALLBACK_TEMP_ROOT)
+# -- and removes their sockets; a server whose <pid> is live, or on a socket
+# under any other name, is never ended. It then removes the stale private
+# tmux sockets test runs left behind -- only pgai-* files in the user's
+# tmux directory that have no live server and are at least a minute old --
+# and prints one "[gated-runner] tmux_socket_sweep: ..." line with both
+# counts (gated_runner_tmux_socket_sweep in
+# team/scripts/lib/gated_runner_lint.sh). It never changes the exit code.
+#
+# Processes the tests left running: on every exit, before this run's scratch root is
+# removed, the runner ends each process whose command line names this run's scratch root
+# or a path in it -- the command line, never the program's name, decides --
+# and prints one "[gated-runner] left_process_stop: ended a process a test
+# left running: pid=... command=..." line for each; the runner and the
+# processes that started it are never signaled. A test that leaves a
+# process is still at fault. It never changes the exit code
+# (gated_runner_left_process_stop in team/scripts/lib/gated_runner_lint.sh).
 #
 # Configuration:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
@@ -360,6 +379,12 @@ source "${_RUT_SCRIPT_DIR}/lib/gated_runner_args.sh"
 # Precedence: PGAI_DEV_TREE_PATH env var > kanban.cfg dev_tree_path > self-located root.
 _RUT_SELF_ROOT="$(cd "${_RUT_SCRIPT_DIR}/../.." && pwd)"
 unset _RUT_SCRIPT_DIR
+# Where the value came from, for the refusal below: the resolved path no
+# longer says whether it was exported or read from kanban.cfg.
+_RUT_DEV_TREE_SOURCE="$TEAM_ROOT/kanban.cfg"
+if [[ -n "${PGAI_DEV_TREE_PATH:-}" ]]; then
+  _RUT_DEV_TREE_SOURCE="the exported PGAI_DEV_TREE_PATH"
+fi
 export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
 # Apply self-locate fallback only when both env var and configured path are absent.
 if [[ -z "${PGAI_DEV_TREE_PATH:-}" && -d "${_RUT_SELF_ROOT}" ]]; then
@@ -376,7 +401,7 @@ if gated_runner_argv_requests_help "$@"; then
   _RU_HELP_ONLY=true
 fi
 if [[ "$_RU_HELP_ONLY" != "true" ]]; then
-  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$_RUT_DEV_TREE_SOURCE"
 fi
 
 # --- Now enable strict mode for our own code ---
@@ -386,6 +411,12 @@ set -euo pipefail
 # shellcheck source=lib/script_common.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/script_common.sh"
 trap cleanup_on_exit EXIT
+# A run a signal ends exits 128 plus the signal's number (143 for TERM, 130
+# for INT, 129 for HUP), and the exit hooks record that code -- never the 0
+# of the last command that finished -- so a stopped run is never green.
+trap 'cleanup_on_exit TERM' SIGTERM
+trap 'cleanup_on_exit INT' SIGINT
+trap 'cleanup_on_exit HUP' SIGHUP
 
 # --- Resolve script directory and the repository root ---
 # Run from a checkout (team/scripts/), the root is that checkout; run from an
@@ -470,20 +501,25 @@ _RU_FINDINGS_FILE="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/findings-unit.json"
 _RU_RUN_TOKEN="$(gated_runner_claim_findings_file "$_RU_FINDINGS_FILE" "run-unit-tests.sh")"
 fi
 _ru_targeted_on_exit() {
+  gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT:-}" "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_write_targeted_exit_file "$_RU_TARGETED_EXIT_FILE" "${1:-0}"
+  gated_runner_left_process_stop "${_RU_SCRATCH_ROOT:-}"
   gated_runner_scratch_root_release "${_RU_SCRATCH_ROOT:-}" "${1:-0}"
   gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
     "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_tmux_socket_sweep
 }
 _ru_pre_merge_on_exit() {
+  gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT:-}" "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_write_targeted_exit_file "$_RU_PRE_MERGE_EXIT_FILE" "${1:-0}"
+  gated_runner_left_process_stop "${_RU_SCRATCH_ROOT:-}"
   gated_runner_scratch_root_release "${_RU_SCRATCH_ROOT:-}" "${1:-0}"
   gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
     "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_tmux_socket_sweep
 }
 _ru_write_findings_on_exit() {
+  gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT:-}" "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_write_findings_file "$_RU_FINDINGS_FILE" "run-unit-tests.sh"
   # Consumer-side refusal (team/scripts/lib/gated_runner_lint.sh): only
   # hand the file just written to the aggregate bug filer when this run's
@@ -506,7 +542,11 @@ _ru_write_findings_on_exit() {
     # a filer failure is swallowed here rather than surfaced as a test
     # failure -- output is discarded rather than left to interleave with the
     # pytest summary a human or TESTER reads next.
-    KANBAN_ROOT="$TEAM_ROOT" lint_bug_filer_file "${PGAI_PROJECT_NAME:-pgai-agent-kanban}" "$_RU_FINDINGS_FILE" >/dev/null 2>&1 || true
+    # It files for PGAI_PROJECT_NAME, the project the run is for, and is
+    # skipped when that is unset: a runner never assumes a project's name.
+    if [[ -n "${PGAI_PROJECT_NAME:-}" ]]; then
+      KANBAN_ROOT="$TEAM_ROOT" lint_bug_filer_file "$PGAI_PROJECT_NAME" "$_RU_FINDINGS_FILE" >/dev/null 2>&1 || true
+    fi
   fi
   # Append this certification run's record to the per-RC green ledger
   # (team/scripts/lib/green_ledger.sh). A no-op when the run aborted before
@@ -522,6 +562,7 @@ _ru_write_findings_on_exit() {
   # affects this runner's own exit code. The three pre-suite snapshots go
   # too: the post-suite checks, their only reader, run before every exit
   # that follows pytest.
+  gated_runner_left_process_stop "${_RU_SCRATCH_ROOT:-}"
   gated_runner_scratch_root_release "${_RU_SCRATCH_ROOT:-}" "${1:-0}"
   gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
     "${_SENTINEL_SNAPSHOT_FILE:-}"
@@ -637,7 +678,7 @@ Options:
   --files PATH [PATH ...]
                   Targeted run -- not a certification run. pytest runs exactly
                   the named test files. Each PATH is relative to team/ (e.g.
-                  tests/unit/test_semver.py; a team/-prefixed or absolute path
+                  tests/unit/test_package_modules_run_by_path.py; a team/-prefixed or absolute path
                   is also accepted) and must be an existing file under
                   tests/unit/ or pgai_agent_kanban/api/tests/. The fatal
                   pre-flight gates (breakage-class, Dockerfile static,
@@ -705,7 +746,9 @@ Options:
                   Skip pytest when this exact run is already certified green.
                   Every run without --files or --pre-merge appends {commit,
                   suite, exit, findings_sha} to the per-RC green ledger at
-                  <temp-root>/projects/<project>/green-ledger/<active-rc>/ledger.jsonl.
+                  <temp-root>/projects/<project>/green-ledger/<active-rc>/ledger.jsonl
+                  (projects/<project>@<hash> when another install sharing
+                  the temp root owns projects/<project>).
                   With this flag the pre-flight gates and quality-class
                   lints still run; then, if the ledger holds a green unit
                   run at git HEAD on a clean tree with the same marker
@@ -745,7 +788,7 @@ gated_runner_validate_pre_merge_flags run-unit-tests "${BASH_SOURCE[0]}" "$_RU_P
 # Each path must be an existing test file under this runner's own test
 # roots (the directories its certification pytest argv collects).
 _RU_TARGETED_ROOTS=("tests/unit" "pgai_agent_kanban/api/tests")
-_RU_TARGETED_EXAMPLE="tests/unit/test_semver.py"
+_RU_TARGETED_EXAMPLE="tests/unit/test_package_modules_run_by_path.py"
 if [[ "$_RU_TARGETED" == "true" ]]; then
   gated_runner_validate_targeted_files run-unit-tests "${BASH_SOURCE[0]}" "$REPO_ROOT/team" \
     "$_RU_TARGETED_EXIT_FILE" "$_RU_TARGETED_EXAMPLE" \
@@ -999,10 +1042,19 @@ echo "Scratch root for this run: ${_RU_SCRATCH_ROOT} (removed after a green run,
 GATED_RUNNER_REPLAY_ENV_NAMES+=(TMPDIR PGAI_TEST_TEMP_PARENT)
 # _ru_in_scratch_root <command...>: run <command...> with
 # PGAI_AGENT_KANBAN_TEMP_DIR, TMPDIR and PGAI_TEST_TEMP_PARENT naming this
-# run's scratch root, exported to it alone.
+# run's scratch root, exported to it alone, and with no PP_TEMP_DIR: a wake
+# exports that as the project's folder under the live temp root, which no
+# longer agrees with the scratch temp root, so a script the command starts
+# would be refused by the shared prelude (env.live_path_mismatch).
+# It runs in this shell, not a subshell, so a signal a test sends to its
+# runner still reaches this script; PP_TEMP_DIR is put back afterwards.
 _ru_in_scratch_root() {
+  local _ru_pp_temp_set="${PP_TEMP_DIR+set}" _ru_pp_temp="${PP_TEMP_DIR:-}" _ru_status=0
+  unset PP_TEMP_DIR
   PGAI_AGENT_KANBAN_TEMP_DIR="$_RU_SCRATCH_ROOT" TMPDIR="$_RU_SCRATCH_ROOT" \
-    PGAI_TEST_TEMP_PARENT="$_RU_SCRATCH_ROOT" "$@"
+    PGAI_TEST_TEMP_PARENT="$_RU_SCRATCH_ROOT" "$@" || _ru_status=$?
+  [[ -z "$_ru_pp_temp_set" ]] || export PP_TEMP_DIR="$_ru_pp_temp"
+  return "$_ru_status"
 }
 
 # --- Claim this invocation's own pytest basetemp under the scratch root ---
@@ -2127,21 +2179,10 @@ gated_runner_run_instance_check "listener_cleanliness" PGAI_LISTENER_LEAKS_FOUND
 # Runs on every pytest outcome: a fixture that reaches the live root is
 # most likely on a red run, so the snapshot and this comparison bracket
 # the whole session rather than only a passing one.
-_run_unit_sentinel_leak_check() {
-  if ! pgai_sentinel_leak_check "${_SENTINEL_LIVE_ROOT}" "${_SENTINEL_SNAPSHOT_FILE}"; then
-    # Non-deterministic (exempt) per docs/coding-standards.md — which test
-    # resolved the live root instead of its synthetic board is not computable
-    # at detection time; pgai_sentinel_leak_check already printed each path.
-    echo "Next diagnostic step: the '[pgai-sentinel]' lines above name each added," >&2
-    echo "changed or removed sentinel; find the fixture that armed or cleared it" >&2
-    echo "with PGAI_AGENT_KANBAN_ROOT_PATH / KANBAN_ROOT still pointing at the live" >&2
-    echo "install rather than its own synthetic board, and restore the file by hand." >&2
-    return 1
-  fi
-}
-echo "Checking the live kanban root for leaked HALT / HALT-AFTER / DEFER-LOW-BUGS files..."
-gated_runner_run_instance_check "sentinel_leak" PGAI_SENTINEL_LEAKS_FOUND \
-  gated_runner_sentinel_finding -- _run_unit_sentinel_leak_check
+# The exit hooks make the same comparison on every way out this line is
+# not reached by (a signal, a pre-merge run); gated_runner_sentinel_check_once
+# makes it once per run, so a run that gets here does not report twice.
+gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT}" "${_SENTINEL_SNAPSHOT_FILE}"
 
 # --- Post-suite live temp check (quality-class: warn, file, continue) ---
 # CONVERT-class per docs/blocking-site-census.md ("Live temp check" row):

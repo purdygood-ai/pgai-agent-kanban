@@ -9,9 +9,11 @@
 #   scheduler_job_path.sh --base KANBAN_ROOT BASE_PATH
 #
 #   --crontab  Reads "<cmd> -l" (cmd: $PGAI_CRONTAB_CMD, else crontab), finds
-#              the PATH= assignment in force for the first job line that runs
-#              a script under KANBAN_ROOT/scripts/ (crontab_kanban_job_path;
-#              cron's default /usr/bin:/bin when the crontab sets none), and
+#              the PATH= assignment in force for the first kanban job line of
+#              KANBAN_ROOT -- one running a script under KANBAN_ROOT/scripts/,
+#              a "cd KANBAN_ROOT && bash scripts/..." line included
+#              (crontab_kanban_job_path; cron's default /usr/bin:/bin when
+#              the crontab sets none), and
 #              prints that PATH with KANBAN_ROOT/shell-env sourced over it
 #              (crontab_job_env_path). Exits 1, printing nothing, when there
 #              is no crontab command, no crontab, or no job line for the root.

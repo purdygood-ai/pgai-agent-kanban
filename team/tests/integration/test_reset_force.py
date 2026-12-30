@@ -65,9 +65,13 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 
 import pytest
+
+from pgai_agent_kanban.lib import temp_root
+from pgai_agent_kanban.ops import write as ops_write
 
 # ---------------------------------------------------------------------------
 # Re-use the private helpers from the sibling operator-commands test module.
@@ -886,6 +890,68 @@ class TestResetKeepsUnmergedFeatureBranch:
         assert _section(status, "Resume Mode") is None, status
         assert list((task_dir / "logs").iterdir()) == [], "a discarding reset clears the task logs"
 
+    @pytest.mark.parametrize("discard", [False, True], ids=["kept", "discarded"])
+    @pytest.mark.parametrize("detached_at", ["branch-tip", "commit-above-the-tip"])
+    def test_a_dev_tree_detached_at_the_branch_commits_does_not_count_as_holding_them(
+        self,
+        two_project_root: pathlib.Path,
+        tmp_path: pathlib.Path,
+        detached_at: str,
+        discard: bool,
+    ) -> None:
+        """The dev tree's HEAD is a position, not a ref: a plain reset keeps
+        the branch whose commits only that HEAD reaches; --discard-branch
+        still deletes it."""
+        root = two_project_root
+        task_id = f"CODER-20260722-T114-detached-{'discards' if discard else 'keeps'}"
+        feature_branch = f"feature/{task_id}"
+        task_dir = _task_with_progress(root, task_id)
+        dev_tree = _dev_tree_with_feature_work(tmp_path, feature_branch, commits=2)
+        _patch_project_cfg_dev_tree(root / "projects" / "project-a", dev_tree)
+        _git_out(dev_tree, "checkout", "-q", "--detach", feature_branch)
+        if detached_at == "commit-above-the-tip":
+            _git_out(dev_tree, "commit", "-q", "--allow-empty", "-m", "on a detached HEAD")
+        wt_base = tmp_path / "wt_base"
+        wt_base.mkdir()
+        tip = _git_out(dev_tree, "rev-parse", f"refs/heads/{feature_branch}")
+        short_tip = _git_out(dev_tree, "rev-parse", "--short", f"refs/heads/{feature_branch}")
+
+        args = ["--project", "project-a", "--key", task_id]
+        if discard:
+            args.append("--discard-branch")
+        result = _run_operator(_RESET_SCRIPT, args, root, extra_env={"PGAI_WORKTREE_BASE": str(wt_base)})
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        status = (task_dir / "status.md").read_text(encoding="utf-8")
+        if discard:
+            # git branch -d accepts it (HEAD contains it), so no warning is printed; it is gone.
+            assert not _branch_exists(dev_tree, feature_branch), result.stderr
+            assert _section(status, "Resume Mode") is None, status
+        else:
+            assert f"keeping feature branch '{feature_branch}'" in result.stderr, result.stderr
+            assert f"2 commits at {short_tip}" in result.stderr, result.stderr
+            assert _git_out(dev_tree, "rev-parse", f"refs/heads/{feature_branch}") == tip
+            assert _section(status, "Resume Mode") == "branch", status
+
+    def test_a_merged_branch_holds_nothing_with_the_dev_tree_detached_at_the_source_tip(
+        self,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        feature_branch = "feature/CODER-20260722-T115-merged-detached"
+        dev_tree = _dev_tree_with_feature_work(tmp_path, feature_branch, commits=2, merged_into="rc")
+        _git_out(dev_tree, "checkout", "-q", "--detach", _RC_BRANCH)
+
+        result = subprocess.run(
+            ["python3", "-m", "pgai_agent_kanban.ops", "unmerged_branch_commits", str(dev_tree), feature_branch],
+            cwd=_TEAM_DIR,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "", result.stdout
+
     @pytest.mark.parametrize("merged_into", ["head", "rc"])
     def test_fully_merged_branch_is_deleted_by_default(
         self,
@@ -960,6 +1026,268 @@ class TestResetKeepsUnmergedFeatureBranch:
             assert (task_dir / "logs" / "progress.log").is_file()
 
 
+    @pytest.mark.parametrize("discard", [False, True], ids=["force", "force-discard"])
+    @pytest.mark.parametrize("other", ["WIP/{task}", "backup/{task}", "ai_feature/{task}"])
+    def test_force_cleanup_touches_only_the_tasks_own_branch(
+        self,
+        two_project_root: pathlib.Path,
+        tmp_path: pathlib.Path,
+        other: str,
+        discard: bool,
+    ) -> None:
+        """A person's branch, a backup, or another project's branch whose
+        name ends in the task ID keeps its commit through a forced reset;
+        the output names only the task's own branch."""
+        root = two_project_root
+        task_id = "CODER-20260722-T116-other-branch"
+        feature_branch = f"feature/{task_id}"
+        other_branch = other.format(task=task_id)
+        task_dir = _task_with_progress(root, task_id)
+        dev_tree = _dev_tree_with_feature_work(tmp_path, feature_branch, commits=1)
+        _patch_project_cfg_dev_tree(root / "projects" / "project-a", dev_tree)
+        if other_branch.startswith("backup/"):
+            _git_out(dev_tree, "branch", other_branch, feature_branch)
+        else:
+            scratch = tmp_path / "mine"
+            _git_out(dev_tree, "worktree", "add", "-q", "-b", other_branch, str(scratch), _RC_BRANCH)
+            (scratch / "mine.txt").write_text("mine\n", encoding="utf-8")
+            _git_out(scratch, "add", "mine.txt")
+            _git_out(scratch, "commit", "-q", "-m", "a person's work")
+            _git_out(dev_tree, "worktree", "remove", str(scratch))
+        other_tip = _git_out(dev_tree, "rev-parse", f"refs/heads/{other_branch}")
+        wt_base = tmp_path / "wt_base"
+        wt_path = wt_base / task_id
+        wt_base.mkdir()
+        _git_out(dev_tree, "worktree", "add", "-q", str(wt_path), feature_branch)
+        short_tip = _git_out(dev_tree, "rev-parse", "--short", f"refs/heads/{feature_branch}")
+
+        args = ["--project", "project-a", "--key", task_id, "--force"]
+        if discard:
+            args.append("--discard-branch")
+        result = _run_operator(_RESET_SCRIPT, args, root, extra_env={"PGAI_WORKTREE_BASE": str(wt_base)})
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert _git_out(dev_tree, "rev-parse", f"refs/heads/{other_branch}") == other_tip, result.stderr
+        assert other_branch not in result.stderr, result.stderr
+        status = (task_dir / "status.md").read_text(encoding="utf-8")
+        if other_branch.startswith("backup/"):
+            # The backup holds every commit of the task's branch, which therefore holds nothing of its own.
+            assert not _branch_exists(dev_tree, feature_branch), result.stderr
+        elif discard:
+            assert f"'{feature_branch}' is not fully merged; discarding 1 commit at {short_tip}" in result.stderr
+            assert not _branch_exists(dev_tree, feature_branch)
+        else:
+            assert f"keeping feature branch '{feature_branch}'" in result.stderr, result.stderr
+            assert _section(status, "Resume Mode") == "branch", status
+
+
+# ---------------------------------------------------------------------------
+# A forced reset saves the uncommitted changes of the worktree it removes
+# ---------------------------------------------------------------------------
+
+
+_SAVE_LIMIT = 5_000_000
+
+
+class TestForcedResetSavesUncommittedWork:
+    """--force saves what nobody committed before it removes the worktree."""
+
+    def _seed(
+        self, root: pathlib.Path, tmp_path: pathlib.Path, task_id: str
+    ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+        """A BLOCKED task whose leftover worktree is on its feature branch
+        with one unmerged commit. Returns (task_dir, dev_tree, wt_base, wt_path)."""
+        feature_branch = f"feature/{task_id}"
+        task_dir = _task_with_progress(root, task_id)
+        dev_tree = _dev_tree_with_feature_work(tmp_path, feature_branch, commits=1)
+        _patch_project_cfg_dev_tree(root / "projects" / "project-a", dev_tree)
+        wt_base = tmp_path / "wt_base"
+        wt_path = wt_base / task_id
+        wt_base.mkdir()
+        _git_out(dev_tree, "worktree", "add", "-q", str(wt_path), feature_branch)
+        return task_dir, dev_tree, wt_base, wt_path
+
+    @staticmethod
+    def _reset(root: pathlib.Path, task_id: str, wt_base: pathlib.Path, *flags: str) -> subprocess.CompletedProcess:
+        args = ["--project", "project-a", "--key", task_id, *flags]
+        return _run_operator(_RESET_SCRIPT, args, root, extra_env={"PGAI_WORKTREE_BASE": str(wt_base)})
+
+    def test_force_saves_staged_binary_untracked_and_modified_files_and_keeps_the_branch(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        task_id = "CODER-20260722-T130-saves-uncommitted"
+        task_dir, dev_tree, wt_base, wt_path = self._seed(root, tmp_path, task_id)
+        (wt_path / "work0.txt").write_text("0\nsecond half\n", encoding="utf-8")
+        (wt_path / "blob.bin").write_bytes(bytes(range(256)))
+        _git_out(wt_path, "add", "blob.bin")
+        (wt_path / "notes with space.txt").write_text("not committed\n", encoding="utf-8")
+
+        bare = self._reset(root, task_id, wt_base)
+        assert bare.returncode == 2, bare.stderr
+        assert "3 uncommitted paths in the worktree, which --force saves" in bare.stderr, bare.stderr
+
+        result = self._reset(root, task_id, wt_base, "--force")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        patch = task_dir / "artifacts" / "block-evidence" / "dirty.patch"
+        assert f"saved 3 uncommitted paths from {wt_path} to {patch}" in result.stderr, result.stderr
+        assert not wt_path.exists()
+        assert _section((task_dir / "status.md").read_text(encoding="utf-8"), "Resume Mode") == "branch"
+        check = subprocess.run(
+            ["sha256sum", "-c", "dirty.patch.sha256"], cwd=patch.parent, capture_output=True, text=True
+        )
+        assert check.returncode == 0, check.stdout + check.stderr
+        scratch = tmp_path / "apply"
+        _git_out(dev_tree, "worktree", "add", "-q", str(scratch), f"feature/{task_id}")
+        _git_out(scratch, "apply", str(patch))
+        assert (scratch / "work0.txt").read_text(encoding="utf-8") == "0\nsecond half\n"
+        assert (scratch / "blob.bin").read_bytes() == bytes(range(256))
+        assert (scratch / "notes with space.txt").read_text(encoding="utf-8") == "not committed\n"
+
+    @pytest.mark.parametrize("leftover", ["clean", "half-created"])
+    def test_force_writes_no_patch_for_a_worktree_holding_no_work(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, leftover: str
+    ) -> None:
+        root = two_project_root
+        task_id = f"CODER-20260722-T131-{leftover}"
+        task_dir, _dev_tree, wt_base, wt_path = self._seed(root, tmp_path, task_id)
+        if leftover == "half-created":
+            # A create stopped during its checkout has written no index yet:
+            # git then reports every file as deleted, which is no work.
+            index = pathlib.Path(_git_out(wt_path, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+            index.unlink()
+
+        result = self._reset(root, task_id, wt_base, "--force")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "uncommitted" not in result.stderr, result.stderr
+        assert list((task_dir / "artifacts").iterdir()) == []
+
+    def test_force_leaves_an_untracked_virtual_environment_out_of_the_patch(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        task_id = "CODER-20260722-T132-venv"
+        task_dir, _dev_tree, wt_base, wt_path = self._seed(root, tmp_path, task_id)
+        venv = wt_path / ".venv"
+        (venv / "lib").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        for n in range(1500):
+            (venv / "lib" / f"m{n}.py").write_text("x = 1\n", encoding="utf-8")
+        with (venv / "lib" / "big.bin").open("wb") as fh:
+            fh.truncate(_SAVE_LIMIT + 1)
+        (wt_path / "work0.txt").write_text("changed\n", encoding="utf-8")
+
+        result = self._reset(root, task_id, wt_base, "--force")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "saved 1 uncommitted path from" in result.stderr, result.stderr
+        patch = (task_dir / "artifacts" / "block-evidence" / "dirty.patch").read_text(encoding="utf-8")
+        assert "work0.txt" in patch and ".venv" not in patch
+
+    @pytest.mark.parametrize("obstacle", ["oversized-file", "repository-of-its-own", "unwritable-artifacts"])
+    def test_force_stops_before_removing_anything_when_the_work_cannot_be_saved(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, obstacle: str
+    ) -> None:
+        root = two_project_root
+        task_id = f"CODER-20260722-T133-{obstacle}"
+        task_dir, _dev_tree, wt_base, wt_path = self._seed(root, tmp_path, task_id)
+        (wt_path / "session.txt").write_text("not committed\n", encoding="utf-8")
+        artifacts = task_dir / "artifacts"
+        if obstacle == "oversized-file":
+            with (wt_path / "dump.bin").open("wb") as fh:
+                fh.truncate(_SAVE_LIMIT + 1)
+        elif obstacle == "repository-of-its-own":
+            (wt_path / "plugin").mkdir()
+            _git_out(wt_path / "plugin", "init", "-q")
+            (wt_path / "plugin" / "a.txt").write_text("plugin\n", encoding="utf-8")
+            _git_out(wt_path / "plugin", "add", "a.txt")
+            _git_out(wt_path / "plugin", "commit", "-q", "-m", "plugin")
+        else:
+            artifacts.chmod(0o500)
+        status_before = (task_dir / "status.md").read_text(encoding="utf-8")
+
+        try:
+            result = self._reset(root, task_id, wt_base, "--force")
+        finally:
+            artifacts.chmod(0o755)
+
+        assert result.returncode == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "reset.uncommitted_not_saved" in result.stderr, result.stderr
+        if obstacle == "oversized-file":
+            assert str(wt_path / "dump.bin") in result.stderr, result.stderr
+        if obstacle == "repository-of-its-own":
+            assert str(wt_path / "plugin") in result.stderr, result.stderr
+        assert (wt_path / "session.txt").read_text(encoding="utf-8") == "not committed\n"
+        assert (task_dir / "status.md").read_text(encoding="utf-8") == status_before
+        assert not (artifacts / "block-evidence").exists()
+
+    def test_force_with_discard_branch_saves_nothing_and_counts_what_it_discards(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        task_id = "CODER-20260722-T134-discards-uncommitted"
+        task_dir, _dev_tree, wt_base, wt_path = self._seed(root, tmp_path, task_id)
+        (wt_path / "session.txt").write_text("not committed\n", encoding="utf-8")
+        (wt_path / "work0.txt").write_text("changed\n", encoding="utf-8")
+
+        result = self._reset(root, task_id, wt_base, "--force", "--discard-branch")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert f"discarding 2 uncommitted paths in {wt_path} (--discard-branch)" in result.stderr, result.stderr
+        assert list((task_dir / "artifacts").iterdir()) == []
+        assert not wt_path.exists()
+
+
+    @staticmethod
+    def _detached_commit(dev_tree: pathlib.Path, wt_path: pathlib.Path, task_id: str) -> str:
+        """Detach the worktree, commit there, and delete the feature branch; returns the commit."""
+        _git_out(wt_path, "checkout", "-q", "--detach")
+        (wt_path / "login.txt").write_text("login\n", encoding="utf-8")
+        _git_out(wt_path, "add", "login.txt")
+        _git_out(wt_path, "commit", "-q", "-m", "add login")
+        _git_out(dev_tree, "branch", "-q", "-D", f"feature/{task_id}")
+        return _git_out(wt_path, "rev-parse", "HEAD")
+
+    def test_force_puts_commits_only_a_detached_head_reached_on_the_feature_branch_and_resumes_it(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        task_id = "CODER-20260722-T135-detached-commit"
+        task_dir, dev_tree, wt_base, wt_path = self._seed(root, tmp_path, task_id)
+        commit = self._detached_commit(dev_tree, wt_path, task_id)
+        short = _git_out(dev_tree, "rev-parse", "--short", commit)
+
+        result = self._reset(root, task_id, wt_base, "--force")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert (
+            f"2 commits only the detached HEAD of {wt_path} reached put on branch feature/{task_id} at {short}"
+            in result.stderr
+        ), result.stderr
+        assert _git_out(dev_tree, "rev-parse", f"refs/heads/feature/{task_id}") == commit
+        assert _section((task_dir / "status.md").read_text(encoding="utf-8"), "Resume Mode") == "branch"
+        assert not wt_path.exists()
+
+    def test_force_with_discard_branch_puts_no_detached_commit_on_a_branch_and_counts_them(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        task_id = "CODER-20260722-T136-discards-detached"
+        task_dir, dev_tree, wt_base, wt_path = self._seed(root, tmp_path, task_id)
+        commit = self._detached_commit(dev_tree, wt_path, task_id)
+        short = _git_out(dev_tree, "rev-parse", "--short", commit)
+        branches = _git_out(dev_tree, "branch", "--format=%(refname)")
+
+        result = self._reset(root, task_id, wt_base, "--force", "--discard-branch")
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert f"discarding 2 commits at {short} that only the detached HEAD of {wt_path} reaches" in result.stderr
+        assert _git_out(dev_tree, "branch", "--format=%(refname)") == branches
+        assert _section((task_dir / "status.md").read_text(encoding="utf-8"), "Resume Mode") is None
+
+
 # ---------------------------------------------------------------------------
 # A worktree the wake left under the project subtree, found by project name
 # ---------------------------------------------------------------------------
@@ -1018,7 +1346,7 @@ class TestResetFindsTheProjectSubtreeWorktree:
         match = _ON_DISK_PATH_RE.search(bare.stderr)
         assert match and pathlib.Path(match.group(1)) == wt_path, bare.stderr
         assert f"on-disk worktree directory ({wt_path})" in bare.stderr, bare.stderr
-        assert f"git -C {dev_tree} worktree remove --force {wt_path}" in bare.stderr, bare.stderr
+        assert f"git -C {dev_tree} worktree remove --force --force {wt_path}" in bare.stderr, bare.stderr
         assert _read_status_state(task_dir) == "DONE"
 
         forced = _run_operator(_RESET_SCRIPT, [*args, "--force"], root, extra_env=env)
@@ -1076,6 +1404,93 @@ class TestResetFindsTheProjectSubtreeWorktree:
         assert "reset.worktree_cleanup_incomplete" in forced.stderr, forced.stderr
         assert str(elsewhere) in forced.stderr, "the refusal does not name the registered worktree"
         assert "cleanup complete" not in forced.stderr, forced.stderr
-        assert f"worktree remove --force {elsewhere}" in forced.stderr, forced.stderr
+        assert f"worktree remove --force --force {elsewhere}" in forced.stderr, forced.stderr
         assert (task_dir / "status.md").read_text(encoding="utf-8") == status_before, "the task was reset"
         assert str(elsewhere) in self._registered(dev_tree), "the real worktree was unregistered"
+
+    @pytest.mark.parametrize("whose", ["this-installs", "the-first-installs"])
+    def test_a_second_install_clears_its_own_worktree_made_in_projects_name_and_never_the_first_installs(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, whose: str
+    ) -> None:
+        """Another install's marker owns <temp>/projects/project-a, so this install's folder is now
+        projects/project-a@<hash>. A worktree this install made in projects/project-a/worktrees before that,
+        registered in its own dev tree, is removed by reset --force and the task's next worktree goes to the
+        @ folder; the first install's worktree of the same task id, registered in its own dev tree, stays."""
+        root = two_project_root
+        first_install = tmp_path / "first-install"
+        first_install.mkdir()
+        if whose == "this-installs":
+            dev_tree, wt_path, env = self._seed(root, tmp_path, monkeypatch)
+        else:
+            _build_task_folder(root, "project-a", self._TASK, state="DONE")
+            dev_tree = _init_git_dev_tree(tmp_path, "dev_tree_this_install")
+            _patch_project_cfg_dev_tree(root / "projects" / "project-a", dev_tree)
+            sandbox = tmp_path / "temp-root"
+            wt_path = sandbox / "projects" / "project-a" / "worktrees" / self._TASK
+            first_dev_tree = _init_git_dev_tree(tmp_path, "dev_tree_first_install")
+            _create_real_worktree(first_dev_tree, f"feature/{self._TASK}", wt_path)
+            (wt_path / "work.txt").write_text("the first install's work\n", encoding="utf-8")
+            for name in ("PGAI_WORKTREE_BASE", "PP_project_name", "PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT"):
+                monkeypatch.delenv(name, raising=False)
+            monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(root))
+            monkeypatch.setenv("KANBAN_ROOT", str(root))
+            monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(sandbox))
+            env = {"PGAI_AGENT_KANBAN_TEMP_DIR": str(sandbox)}
+        owned = wt_path.parent.parent
+        (owned / temp_root.PROJECT_OWNER_MARKER).write_text(f"{first_install}\n", encoding="utf-8")
+        task_dir = root / "projects" / "project-a" / "tasks" / self._TASK
+
+        forced = _run_operator(
+            _RESET_SCRIPT, ["--project", "project-a", "--key", self._TASK, "--force"], root, extra_env=env
+        )
+
+        assert forced.returncode == 0, f"stdout: {forced.stdout}\nstderr: {forced.stderr}"
+        assert _read_status_state(task_dir) == "BACKLOG"
+        if whose == "this-installs":
+            assert not wt_path.exists(), "this install's worktree in projects/project-a is still on disk"
+            assert str(wt_path) not in self._registered(dev_tree)
+        else:
+            assert (wt_path / "work.txt").is_file(), "the first install's worktree of the same task id was removed"
+        base = ops_write._worktree_base("project-a", root)
+        assert pathlib.Path(base).parent.name.startswith("project-a@"), base
+
+    @pytest.mark.parametrize("keep_directory", [True, False], ids=["with-directory", "directory-gone"])
+    def test_a_locked_entry_is_cleared_by_force_and_by_the_printed_commands(
+        self,
+        two_project_root: pathlib.Path,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        keep_directory: bool,
+    ) -> None:
+        """A killed ``git worktree add`` leaves git's lock on the entry: the
+        commands a plain reset prints clear it as printed, and so does --force."""
+        root = two_project_root
+        dev_tree, wt_path, env = self._seed(root, tmp_path, monkeypatch)
+        _git_out(dev_tree, "worktree", "lock", "--reason", "initializing", str(wt_path))
+        if not keep_directory:
+            shutil.rmtree(wt_path)
+        task_dir = root / "projects" / "project-a" / "tasks" / self._TASK
+        args = ["--project", "project-a", "--key", self._TASK]
+
+        bare = _run_operator(_RESET_SCRIPT, args, root, extra_env=env)
+        assert bare.returncode == 2, f"stdout: {bare.stdout}\nstderr: {bare.stderr}"
+        recipe = [line.strip() for line in bare.stderr.splitlines() if line.strip().startswith(("git -C", "rm -rf"))]
+        assert len(recipe) == 3, bare.stderr
+        for command in recipe:
+            subprocess.run(["bash", "-c", command], capture_output=True, timeout=60)
+        assert str(wt_path) not in self._registered(dev_tree), "the printed commands left the entry"
+        again = _run_operator(_RESET_SCRIPT, args, root, extra_env=env)
+        assert again.returncode == 0, f"stdout: {again.stdout}\nstderr: {again.stderr}"
+
+        _build_task_folder(root, "project-a", self._TASK, state="DONE")
+        _create_real_worktree(dev_tree, f"feature2/{self._TASK}", wt_path)
+        _git_out(dev_tree, "worktree", "lock", "--reason", "initializing", str(wt_path))
+        if not keep_directory:
+            shutil.rmtree(wt_path)
+
+        forced = _run_operator(_RESET_SCRIPT, [*args, "--force"], root, extra_env=env)
+
+        assert forced.returncode == 0, f"stdout: {forced.stdout}\nstderr: {forced.stderr}"
+        assert str(wt_path) not in self._registered(dev_tree), "the forced reset left the entry"
+        assert not wt_path.exists()
+        assert _read_status_state(task_dir) == "BACKLOG"

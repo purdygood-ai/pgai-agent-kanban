@@ -24,4 +24,4 @@ WAKE_ENTRY_PROVIDER_LIB="provider_codex.sh"
 WAKE_ENTRY_API_KEY_VAR="OPENAI_API_KEY"
 
 # shellcheck source=../lib/wake_entry.sh
-source "$(dirname "${BASH_SOURCE[0]:-$0}")/../lib/wake_entry.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")/../lib/wake_entry.sh"

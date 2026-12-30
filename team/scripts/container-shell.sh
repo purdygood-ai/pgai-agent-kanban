@@ -87,6 +87,9 @@
 #     tmp_subdir, else the default temp root; created with mode 700 when
 #     absent, so it lives on the host's filesystem, not the container's
 #     own writable layer)
+#   each registered project's dev tree, outside the mounts above and any
+#   --mount target -> its resolved path, and its configured spelling when
+#   a symlink makes the two differ
 #
 # Environment exported into a temporary container:
 #   HOME                           set to the mounted host $HOME so the
@@ -111,7 +114,8 @@
 #   1  a required path (kanban root or HOME) is missing, the temp root
 #      cannot be created, the configured
 #      engine binary cannot be resolved, the engine's state query for the
-#      managed container failed, the image of a temporary container is
+#      managed container failed or found it started for another kanban
+#      root, the image of a temporary container is
 #      missing (without --build) or cannot be built (not a kanban image
 #      name, or its build failed), or the image to run or attach to is not
 #      a kanban image (its entrypoint is not /entrypoint.sh)
@@ -232,6 +236,9 @@ Standard mounts of a temporary container (always applied):
                                   kanban.cfg [paths] tmp_root /
                                   tmp_subdir, else the default temp root;
                                   created with mode 700 when absent)
+  each registered project's dev  -> its resolved path (and its configured
+  tree outside those and any        spelling when a symlink makes the two
+  --mount target                    differ)
 
 Environment:
   PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root directory. Required (or
@@ -269,7 +276,8 @@ the managed container first when it runs.
 
 Exit codes: the shell's own status, or 0 when skipped inside an agent wake;
 1 a missing path, a temp root that cannot be created, no engine, a failed
-state query, a temporary container's image missing, not buildable or
+state query, a managed container of another kanban root's, a temporary
+container's image missing, not buildable or
 failing to build, or an image that is not a kanban image; 2 usage error
 (--flavor with --image-tag included), or --image-tag, --flavor, --build,
 --rebuild or --mount without --new while the managed container runs.
@@ -289,6 +297,18 @@ _refuse_engine() {
     # BLOCK-WORTHY: verification unable to run -- the engine cannot say whether the managed container runs.
     pgai_emit_error_contract "container_shell.engine_failed" "${message}" "${3}"
     # CENSUS-ANCHOR: container-shell-engine-failed-01
+    exit 1
+}
+
+# _refuse_other_root OTHER_ROOT
+# Container ${NAME} was started for another kanban root that exists on
+# this host (lib/container_common.sh calls this): it is that install's
+# container, so this one leaves it as it is.
+_refuse_other_root() {
+    # BLOCK-WORTHY: invariant by design -- a shell in another install's container would act on that install's board.
+    pgai_emit_error_contract "container_shell.container_of_another_root" \
+        "$(container_other_root_message "$1")" "$(container_other_root_remedy)"
+    # CENSUS-ANCHOR: container-shell-other-root-01
     exit 1
 }
 

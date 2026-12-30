@@ -42,15 +42,25 @@ Scenario format (JSON; every key optional)::
                          "exits_after_polls": 2}],    # gone after 2 'ps' polls
           "tmux_sessions": ["pseudocron"],
           "mounts": [{"Type": "bind", "Source": "/h",  # [container] inspect's
-                      "Destination": "/h"}]            # Mounts list (default [])
+                      "Destination": "/h"}],           # Mounts list (default [])
+          "env": ["PGAI_AGENT_KANBAN_ROOT_PATH=/k"]    # its Config.Env (a detached
+                                                       # run records its -e values)
         }
       },
       "scheduler": {"log": "<kanban root>/logs/pseudocron.log",
-                    "fires": true},              # what a scheduler start writes
+                    "fires": true,               # what a scheduler start writes
+                    "refused": false},           # true: refused on its lock, exits
       "image_meta": {"pgai-kanban:latest": {"id": "sha256:...",
                                             "created": "2026-10-11T07:00:00Z",
                                             "entrypoint": ["/entrypoint.sh"]}},
-      "build_failures": ["rocky9"],              # or {"rocky9": {"exit": 1, "stderr": "..."}}
+      "build_failures": ["rocky9"],              # or {"rocky9": {"exit": 1, "stderr": "...", "untagged": 2}}
+      "build_cache": ["<record id>"],            # what buildx du lists and buildx prune removes
+      "build_cache_per_build": 2,                # records every build (passing or failing) adds
+      "layers_per_build": 2,                     # untagged images a passing build leaves (podman's cache)
+      "untagged": [{"id": "sha256:...",          # images with no tag; one no other
+                    "parent": "sha256:..."}],    # names as parent is dangling
+      "run_stdout": ["{env:HOME}", "OK"],        # what a foreground run prints
+      "tmux_new_error": "duplicate session: x",  # every 'tmux new' in a container fails so
       "failures": {"<command>": {"exit": 125, "stderr": "...", "stdout": ""}}
     }
 
@@ -71,17 +81,37 @@ the command as the engine names it, with a leading ``container`` dropped:
 ``exec <program>`` (one program inside the container, e.g. ``exec ps``).
 ``build_failures`` fails only the builds of the flavors it names (the
 flavor is the folder holding the ``-f`` Dockerfile), with exit 1 unless an
-entry says otherwise.
+entry says otherwise; an entry's ``untagged: N`` leaves a chain of N
+untagged images behind, each the parent of the next, as a failed layered
+build does. ``untagged`` holds images with no tag: ``images --filter
+dangling=true`` lists the ID of each one no other untagged image names as
+its parent (so removing the last of a chain makes its parent dangling), and
+``rmi ID`` removes one, refusing one that is still a parent. A foreground
+(not detached) ``run`` prints the ``run_stdout`` lines, with ``{env:NAME}``
+replaced by the value the run's ``-e NAME=VALUE`` gives (empty when none).
+
+``build_cache`` holds the engine's build cache record IDs. Every ``build``
+adds ``build_cache_per_build`` new records (default none), and a passing
+build also leaves ``layers_per_build`` untagged images (default none).
+``buildx du --format json`` prints one JSON object per record (``ID``,
+``Size``); ``buildx prune --force --filter id=ID`` removes the records whose
+ID matches every ``id=`` filter, and with no ``id=`` filter removes them all.
+``system df --format TEMPLATE`` prints one row each for ``Images``,
+``Containers``, ``Local Volumes`` and ``Build Cache`` (``{{.Type}}``,
+``{{.Size}}``; each build cache record counts 1MB).
 
 Commands answered: ``[container] inspect`` (also ``--format`` with
 ``{{.Path}}`` and ``{{json .}}`` templates), ``image inspect``,
 ``ps`` / ``container ls`` (``-a``, ``-q``, ``--filter name=``,
 ``--format``), ``images`` / ``image ls`` (``--filter reference=PATTERN``;
-``--format`` with ``{{.Repository}}``, ``{{.Tag}}``, ``{{.ID}}`` and
-``{{.CreatedAt}}``; without ``--format`` one image name per line),
+``--filter dangling=true``; ``--format`` with ``{{.Repository}}``,
+``{{.Tag}}``, ``{{.ID}}`` and ``{{.CreatedAt}}``; ``-q`` with no filter the
+ID of each tagged image and each dangling one, ``-a -q`` every untagged one
+instead of the dangling ones; otherwise one image name per line),
 ``run``, ``start``, ``stop``, ``kill``, ``rm``, ``exec``, ``version``,
 ``info``, ``build`` (adds every ``-t`` tag to ``images`` as one new image,
-unless the scenario fails it), ``tag SOURCE TARGET`` (TARGET names
+unless the scenario fails it), ``buildx du`` / ``buildx prune`` / ``system df``
+(the build cache, above), ``tag SOURCE TARGET`` (TARGET names
 SOURCE's image), ``rmi`` / ``image rm`` (removes the tags) and ``pull``
 (only records and succeeds: nothing is fetched). Inside
 ``exec`` the fake answers ``ps`` (always ``pid args`` rows with no header,
@@ -92,6 +122,10 @@ CMD); any other program succeeds with no output. A tmux session whose
 command names ``pseudocron.py`` starts a scheduler process and, when the
 scenario's ``scheduler.log`` is set, appends pseudocron's startup banner
 and -- when ``scheduler.fires`` is true -- one ``fired (minute=NN)`` line.
+With ``scheduler.refused`` true the start is refused the way another
+scheduler of the root holding the lock refuses it: the log gets a
+``pseudocron.already_running`` line, and neither the process nor its session
+stays.
 Any other engine command fails with exit 125 naming itself, so a script
 reaching for something the fake does not model is told so.
 
@@ -189,12 +223,14 @@ def container(
     processes: Iterable[dict] = (),
     tmux_sessions: Iterable[str] = (),
     mounts: Iterable[dict] = (),
+    env: Iterable[str] = (),
 ) -> dict:
     """A scenario container entry. A running container always has pid 1
     (``bash -l``, what the image's entrypoint leaves running); a scheduler
     process in *processes* puts its tmux session in ``tmux_sessions``.
     *mounts* (built with :func:`bind_mount`) is what ``inspect`` reports as
-    the container's ``Mounts``; an entry without any carries no key."""
+    the container's ``Mounts``, and *env* (``NAME=value`` strings) as its
+    ``Config.Env``; an entry without either carries no key for it."""
     procs = [dict(p) for p in processes]
     if status == "running" and not any(p.get("pid") == 1 for p in procs):
         procs.insert(0, {"pid": 1, "args": "bash -l"})
@@ -212,6 +248,8 @@ def container(
     }
     if mounts:
         entry["mounts"] = [dict(m) for m in mounts]
+    if env:
+        entry["env"] = list(env)
     return entry
 
 
@@ -415,6 +453,8 @@ def _command_key(argv: list[str]) -> tuple[str, list[str]]:
         return f"image {words[1]}", words[2:]
     if words[0] == "exec":
         return "exec", words[1:]
+    if words[0] in ("buildx", "builder", "system") and len(words) > 1:
+        return f"{words[0]} {words[1]}", words[2:]
     return words[0], words[1:]
 
 
@@ -491,7 +531,11 @@ class _Engine:
                 "Running": running,
                 "StartedAt": c.get("started_at") or "0001-01-01T00:00:00Z",
             },
-            "Config": {"Image": c.get("image", ""), "Entrypoint": self._container_entrypoint(c)},
+            "Config": {
+                "Image": c.get("image", ""),
+                "Entrypoint": self._container_entrypoint(c),
+                **({"Env": list(c["env"])} if c.get("env") else {}),
+            },
             "Mounts": list(c.get("mounts", [])),
         }
 
@@ -559,14 +603,38 @@ class _Engine:
             "entrypoint": list(KANBAN_ENTRYPOINT) if entrypoint is None else entrypoint,
         }
 
+    def _dangling(self) -> list[str]:
+        """The IDs of the untagged images no other untagged image names as its parent."""
+        untagged = self.s.get("untagged") or []
+        parents = {entry.get("parent") for entry in untagged}
+        return [entry["id"] for entry in untagged if entry["id"] not in parents]
+
+    def _leave_untagged(self, flavor: str, count: int) -> None:
+        """Add a chain of *count* untagged images, each the parent of the next."""
+        untagged = self.s.setdefault("untagged", [])
+        parent = None
+        for _ in range(count):
+            image_id = "sha256:" + hashlib.sha256(f"untagged:{len(untagged)}:{flavor}".encode()).hexdigest()
+            untagged.append({"id": image_id, "parent": parent})
+            parent = image_id
+
     def images(self, args: list[str]) -> int:
         refs = list(self.s["images"])
         flt = _flag_value(args, "--filter", "-f")
+        if flt == "dangling=true":
+            self.out.extend(self._dangling())
+            return 0
         if flt and flt.startswith("reference="):
             pattern = flt[len("reference=") :]
             refs = [
                 r for r in refs if fnmatch.fnmatchcase(r, pattern) or fnmatch.fnmatchcase(_split_ref(r)[0], pattern)
             ]
+        if not flt and any(a in ("-q", "--quiet") for a in args):
+            show_all = any(a in ("-a", "--all") for a in args)
+            untagged = [entry["id"] for entry in self.s.get("untagged") or []] if show_all else self._dangling()
+            ids = [self._image_meta(ref)["id"] for ref in refs] + untagged
+            self.out.extend(dict.fromkeys(ids))
+            return 0
         fmt = _flag_value(args, "--format")
         if not fmt:
             self.out.extend(refs)
@@ -613,6 +681,7 @@ class _Engine:
     def run(self, args: list[str]) -> int:
         detached = False
         name = None
+        env: dict[str, str] = {}
         i = 0
         while i < len(args):
             arg = args[i]
@@ -624,6 +693,9 @@ class _Engine:
             if arg in _RUN_VALUE_OPTIONS:
                 if arg == "--name" and i + 1 < len(args):
                     name = args[i + 1]
+                if arg in ("-e", "--env") and i + 1 < len(args):
+                    key, _, value = args[i + 1].partition("=")
+                    env[key] = value
                 i += 2
                 continue
             if arg.startswith("--name="):
@@ -641,9 +713,11 @@ class _Engine:
         if name and name in self.s["containers"]:
             raise _Exit(UNSUPPORTED_EXIT, stderr=f'Conflict. The container name "/{name}" is already in use')
         if not detached:
+            for line in self.s.get("run_stdout") or []:
+                self.out.append(re.sub(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: env.get(m.group(1), ""), line))
             return 0
         name = name or f"fake_{len(self.s['containers']) + 1}"
-        entry = container(image=image, started_at=_now_iso())
+        entry = container(image=image, started_at=_now_iso(), env=[f"{k}={v}" for k, v in env.items()])
         entry["processes"][0]["args"] = " ".join(command) or "bash -l"
         entry["run_argv"] = ["run"] + args
         self.s["containers"][name] = entry
@@ -693,10 +767,12 @@ class _Engine:
         tags += [arg.split("=", 1)[1] for arg in args if arg.startswith("--tag=")]
         dockerfile = _flag_value(args, "-f", "--file") or ""
         flavor = pathlib.PurePath(dockerfile).parent.name if dockerfile else ""
+        self._add_build_cache(flavor)
         failing = self.s.get("build_failures") or []
         if flavor and flavor in failing:
             forced = failing.get(flavor) if isinstance(failing, dict) else None
             forced = forced if isinstance(forced, dict) else {}
+            self._leave_untagged(flavor, int(forced.get("untagged", 0)))
             raise _Exit(
                 int(forced.get("exit", 1)),
                 forced.get("stdout", ""),
@@ -708,6 +784,47 @@ class _Engine:
         builds.append({"flavor": flavor, "tags": tags, "id": image_id})
         for ref in tags:
             self._add_image(ref, image_id, created)
+        layers = int(self.s.get("layers_per_build") or 0)
+        if layers:
+            self._leave_untagged(f"layers:{len(builds)}:{flavor}", layers)
+        return 0
+
+    def _add_build_cache(self, flavor: str) -> None:
+        count = int(self.s.get("build_cache_per_build") or 0)
+        if not count:
+            return
+        records = self.s.setdefault("build_cache", [])
+        for _ in range(count):
+            records.append(hashlib.sha256(f"cache:{len(records)}:{flavor}".encode()).hexdigest()[:25])
+
+    def buildx_du(self, args: list[str]) -> int:
+        records = self.s.get("build_cache") or []
+        if _flag_value(args, "--format") == "json":
+            self.out.extend(json.dumps({"ID": record, "Size": "1048576", "Reclaimable": True}) for record in records)
+            return 0
+        self.out.append("ID\tRECLAIMABLE\tSIZE\tLAST ACCESSED")
+        self.out.extend(f"{record}\ttrue\t1MB\t1 second ago" for record in records)
+        return 0
+
+    def buildx_prune(self, args: list[str]) -> int:
+        filters = [arg for i, arg in enumerate(args[1:], 1) if args[i - 1] == "--filter"]
+        ids = [value.split("=", 1)[1] for value in filters if value.startswith("id=")]
+        records = self.s.get("build_cache") or []
+        removed = [record for record in records if all(record == wanted for wanted in ids)]
+        self.s["build_cache"] = [record for record in records if record not in removed]
+        self.out.extend(f"ID {record}" for record in removed)
+        self.out.append(f"Total:\t{len(removed)}MB")
+        return 0
+
+    def system_df(self, args: list[str]) -> int:
+        fmt = _flag_value(args, "--format") or "{{.Type}}\t{{.Size}}"
+        rows = [
+            {"Type": "Images", "Size": f"{len(self.s.get('images') or [])}MB"},
+            {"Type": "Containers", "Size": "0B"},
+            {"Type": "Local Volumes", "Size": "0B"},
+            {"Type": "Build Cache", "Size": f"{len(self.s.get('build_cache') or [])}MB"},
+        ]
+        self.out.extend(_render_template(fmt, row) for row in rows)
         return 0
 
     def pull(self, args: list[str]) -> int:
@@ -727,6 +844,13 @@ class _Engine:
     def rmi(self, args: list[str]) -> int:
         force = any(a in ("-f", "--force") for a in args)
         for ref in _positionals(args):
+            untagged = self.s.get("untagged") or []
+            if any(entry["id"] == ref for entry in untagged):
+                if any(entry.get("parent") == ref for entry in untagged):
+                    raise _Exit(1, stderr=f"Error: image {ref} has dependent child images")
+                self.s["untagged"] = [entry for entry in untagged if entry["id"] != ref]
+                self.out.append(f"Deleted: {ref}")
+                continue
             if ref not in self.s["images"]:
                 if force:
                     continue
@@ -804,13 +928,18 @@ class _Engine:
         target = _flag_value(args, "-s") if verb in ("new", "new-session") else _flag_value(args, "-t")
         if verb in ("new", "new-session"):
             target = target or "0"
+            if self.s.get("tmux_new_error"):
+                raise _Exit(1, stderr=str(self.s["tmux_new_error"]))
             if target in sessions:
                 raise _Exit(1, stderr=f"duplicate session: {target}")
             sessions.append(target)
             cmd = " ".join(a for a in args if a not in ("-d", "-s", target))
             if "pseudocron.py" in cmd:
                 script = next((t for t in _command_words(cmd) if t.endswith("pseudocron.py")), "pseudocron.py")
-                c["processes"].append({"pid": self._next_pid(c), "args": f"python3 {script}", "session": target})
+                if (self.s.get("scheduler") or {}).get("refused"):
+                    sessions.remove(target)
+                else:
+                    c["processes"].append({"pid": self._next_pid(c), "args": f"python3 {script}", "session": target})
                 self._scheduler_started()
             elif cmd:
                 c["processes"].append({"pid": self._next_pid(c), "args": cmd, "session": target})
@@ -840,7 +969,9 @@ class _Engine:
             f"pseudocron starting: 5 jobs loaded from {path.parent.parent / 'pseudocron.cfg'}",
             f"pseudocron starting: 3 vars loaded from {path.parent.parent / 'pseudocron.env'}",
         ]
-        if sched.get("fires"):
+        if sched.get("refused"):
+            lines.append("error:   pseudocron.already_running")
+        elif sched.get("fires"):
             lines.append(
                 f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')} fired (minute={now.minute:02d}): scripts/wake-batch.sh --agent=pm --sleep=0"
             )
@@ -880,6 +1011,11 @@ class _Engine:
             "image rm": self.rmi,
             "image tag": self.tag,
             "image build": self.build,
+            "buildx du": self.buildx_du,
+            "builder du": self.buildx_du,
+            "buildx prune": self.buildx_prune,
+            "builder prune": self.buildx_prune,
+            "system df": self.system_df,
         }.get(key)
         if handler is None:
             raise _Exit(

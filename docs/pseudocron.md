@@ -6,11 +6,23 @@ framework touching the system crontab. It is a small foreground Python loop
 that fires the same wake jobs the crontab would, on the same tiers.
 
 Use exactly one scheduler at a time. If cron is installed, pseudocron is
-redundant; if you are testing pseudocron, remove the crontab first:
+redundant; if you are testing pseudocron, first remove this kanban root's
+jobs from your crontab. The block below saves the crontab, then reinstalls
+it without this root's wake, `overwatch-sweep.sh` and `scripts/cleanup/`
+job lines; comments, environment lines, another kanban root's jobs and your
+own jobs are kept. The pattern comes from the same lifecycle verb
+`container-up.sh` uses:
 
 ```bash
-crontab -l > ~/crontab-backup.txt && crontab -r
+KANBAN_ROOT="$HOME/pgai_agent_kanban"   # this install's root
+crontab -l > ~/crontab-backup.txt &&
+pattern="$(PYTHONPATH="$KANBAN_ROOT" python3 -P -m pgai_agent_kanban.container.lifecycle \
+    crontab-removal-pattern --kanban-root "$KANBAN_ROOT" < ~/crontab-backup.txt)" &&
+[ -n "$pattern" ] &&
+grep -Ev "$pattern" ~/crontab-backup.txt | crontab -
 ```
+
+`~/crontab-backup.txt` is the way back: `crontab ~/crontab-backup.txt`.
 
 Note that a fresh `install.sh` installs a crontab by default: pass
 `--no-system-cron` when pseudocron is your scheduler. Over an existing
@@ -35,6 +47,19 @@ file sets nothing, so the jobs get the launch environment unchanged; edit it
 only for a value that environment lacks. **Literal values only — no `$VAR`
 references.** The parser performs no shell expansion; a value like
 `$HOME/pgai_agent_kanban` is passed through as a literal dollar-sign string.
+
+The scheduler flags such a value at start: one a shell would expand in
+`NAME=value`. That is a value holding, outside single quotes, a `$` followed
+by a name, a digit, `$`, `{` or `(` (`$NAME`, `$1`, `$$`, `${...}`,
+`$(...)`) or a backquote, or a value beginning with `~/` or that is a bare
+`~`. For each one it prints one `WARNING` line on stderr naming the file, the
+line number and the variable, with the remedy: write the literal value
+(expand it once in a shell and paste the result). The value is still passed
+to every job as written.
+
+What a shell leaves alone is not flagged: a single-quoted value such as
+`'$literal'`, and a `$` or backquote behind a backslash, such as `a\$b`.
+
 The two that most often need setting, for a scheduler a system init starts:
 
 ```ini
@@ -60,10 +85,11 @@ plain relative path starting from the kanban root — for example:
 0 scripts/wake-batch.sh --agent=pm --sleep=0 >> logs/cron-pm.log 2>&1
 ```
 
-No absolute paths. No `__KANBAN_ROOT__` placeholder. No `$VAR` expansion.
-The command is the literal string the parser reads; `pseudocron.py` runs
-it verbatim, and the paths inside it resolve because the loop launches
-each job with `cwd` set to the resolved kanban root.
+No absolute paths. No `__KANBAN_ROOT__` placeholder. The cfg parser
+expands nothing: the command is the literal string the parser reads, and
+`pseudocron.py` hands it unchanged to `bash -c`. The paths inside it
+resolve because the loop launches each job with `cwd` set to the resolved
+kanban root.
 
 This is a runtime guarantee, not a config-time trick. `pseudocron.py`
 resolves the root once at startup via `resolve_kanban_root()`
@@ -80,11 +106,16 @@ pseudocron. The install is relocation-safe: bind-mounting the root at a
 different path inside a container, moving it to another disk, or renaming
 the directory does not require touching `pseudocron.cfg`.
 
-The literal-only cfg parser is preserved by design. If you need a value
-expanded (a `HOME`, a `PATH`, a per-role model override), put it in
-`pseudocron.env` where the env parser reads it as a key/value pair. Do
-not try to `$VAR`-substitute inside cfg lines; the parser will pass the
-dollar-sign literal through and the job will fail at run time.
+The literal-only cfg parser is preserved by design. A value your jobs
+need that differs from the scheduler's launch environment (a `HOME`, a
+`PATH`, a per-role model override) is written in `pseudocron.env` as a
+literal value: the env parser reads it as a key/value pair and passes it
+to every job as written, expanding nothing (see "Setup").
+
+A `$VAR` in a cfg command is kept as a literal string by the cfg parser.
+When the job runs, `bash -c` expands it from the job environment, like any
+other shell syntax in the command. Write paths root-relative anyway, not
+through a `$VAR`: that is the convention every shipped command follows.
 
 Templates ship this form. `team/templates/install/pseudocron-{small,
 medium,large}.cfg.example` all use ROOT-RELATIVE commands, and
@@ -114,13 +145,19 @@ team/scripts/install-pseudocron.sh --wake-tier <small|medium|large> --yes
 Passing `--wake-tier` explicitly over an existing `pseudocron.cfg` backs
 the file up to `~/.pseudocron.cfg.before-install-<timestamp>.bak` and
 rewrites it from the tier template (a file the rewrite would not change is
-left alone):
+left alone). Only the newest `[install] pseudocron_backups_keep` (in
+`kanban.cfg`; default `10`) of those backups are kept; older ones are
+deleted:
 
 - **Kept:** an opt-in line the template ships commented out and you
   enabled (the same text, or a job writing to the same `>> <log>`) stays
   enabled in its place. Your own jobs and comments are kept as written, in
   their order, after the template under
   `# --- Operator lines kept from the previous pseudocron.cfg ---`.
+  Keep the scripts those jobs run in a folder outside the directories
+  `upgrade.sh` deposits into (`scripts/`, `roles/`, `workflows/` and the
+  rest): `upgrade.sh --force` moves a script it does not ship out of them,
+  reporting it as `Scheduled orphan` with this file's line.
 - **Replaced:** the wake lines and every other template line become the
   new tier's, in ROOT-RELATIVE form.
 - **Dropped:** the old tier's kanban jobs (a script under `scripts/` that
@@ -144,7 +181,7 @@ cleanup lines under `MAINTENANCE JOBS`:
 
 ```
 0 scripts/cleanup/cleanup.sh >> logs/cron-cleanup.log 2>&1
-30 scripts/cleanup/cleanup_logs.sh >> logs/cron-cleanup-logs.log 2>&1
+15 scripts/cleanup/cleanup_logs.sh >> logs/cron-cleanup-logs.log 2>&1
 ```
 
 A job line has only a minute field, so each fires once an hour:
@@ -152,7 +189,7 @@ A job line has only a minute field, so each fires once an hour:
 - **Minute 0, the full cleanup.** `cleanup.sh` with no `--project` runs
   once per project registered in `projects.cfg`. Its steps include the
   trivial-log purge, log retention, debug-log rotation and the temp purge.
-- **Minute 30, the log cleanup.** `cleanup_logs.sh` prunes small stale
+- **Minute 15, the log cleanup.** `cleanup_logs.sh` prunes small stale
   agent logs, rotates `logs/cron-*.log` and `logs/pseudocron.log`, caps the
   batch-log count, then runs the temp purge.
 
@@ -186,6 +223,23 @@ export PGAI_AGENT_KANBAN_ROOT_PATH=/home/you/pgai_agent_kanban
 python3 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py" >> "$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log" 2>&1
 ```
 
+**One scheduler per kanban root.** Before it reads `pseudocron.cfg` or
+`pseudocron.env`, the scheduler takes the lock
+`locks/scheduler/pseudocron.lock` under the kanban root and holds it for as
+long as it runs. A second start for the same root finds the lock held and
+exits 3 with a `pseudocron.already_running` error naming the lock and the pid
+that holds it; it has loaded no schedule and fired no job. The remedy is to
+leave the running scheduler in place, or stop it (`kill <pid>`) and start
+again. When the holder runs in another pid namespace, such as the kanban
+container, the message says this host cannot see it.
+
+The lock is released by the kernel when the scheduler ends, however it ends,
+so a lock left by a dead scheduler never refuses a start. A lock folder the
+scheduler cannot create or write exits 1 with `pseudocron.lock_unavailable`.
+Schedulers for different kanban roots hold different locks and do not affect
+each other. `scripts/release-locks.sh` lists the lock with its holder, read as
+`live (held for as long as the scheduler runs)` however long that is.
+
 It is a foreground process; wrap it in tmux, a container entrypoint, or
 systemd. In tmux, use the session command `container-up.sh` runs in the
 kanban container: the scheduler's output shows in the session's pane
@@ -202,12 +256,15 @@ tmux new -d -s pseudocron -e PGAI_AGENT_KANBAN_ROOT_PATH="$PGAI_AGENT_KANBAN_ROO
 ```
 
 On startup it prints two banner lines — `N jobs loaded` (the tier's job
-count) and `N vars loaded` (the active lines in `pseudocron.env`). A fresh
-install logs `0 vars loaded`, and that is not a fault: the installed file sets
-nothing, and the jobs run on the scheduler's own environment. A fault shows as
-an `ERROR pseudocron` line (an unresolved kanban root or a missing
-`pseudocron.cfg`, and the scheduler exits) or as `0 jobs loaded` (nothing is
-scheduled). Each minute a job is due, it then logs one
+count) and `N vars loaded from <file>, K flagged as not expanded` (the active
+lines in `pseudocron.env`, and how many of them got a `WARNING` line for
+shell expansion syntax, as "Setup" above describes). A fresh install logs
+`0 vars loaded`, and that is not a fault: the installed file sets nothing,
+and the jobs run on the scheduler's own environment. A fault shows as an
+`ERROR pseudocron` line (an unresolved kanban root or a missing
+`pseudocron.cfg`, and the scheduler exits), as a `pseudocron.already_running`
+or `pseudocron.lock_unavailable` error (the start was refused), or as
+`0 jobs loaded` (nothing is scheduled). Each minute a job is due, it then logs one
 `<timestamp> fired (minute=NN): <command>` heartbeat line per job due that
 minute.
 
@@ -232,10 +289,16 @@ WantedBy=multi-user.target
 ## Verifying it is the sole driver
 
 ```bash
-crontab -l                        # "no crontab" — nothing else is ticking
+crontab -l                        # no wake-batch.sh, overwatch-sweep.sh or scripts/cleanup/ line for this root
+scripts/release-locks.sh          # the pseudocron lock, held by the one running scheduler
 tail -f logs/pseudocron.log       # fired lines at the tier cadence
 tail -f logs/cron-pm.log          # the jobs land in the same wake logs cron used
 ```
+
+The lock refuses a second pseudocron for the same root; it does not see a
+crontab. A crontab driving the same root alongside pseudocron is still two
+schedulers, which is why `crontab -l` comes first. Your own lines and another
+kanban root's job lines may still be listed; only this root's must be gone.
 
 The wake logs are identical between schedulers by design — pseudocron
 dispatches the same `wake-batch.sh` commands the crontab lines contain.

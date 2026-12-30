@@ -62,7 +62,10 @@
 #   why_details_render_providers
 #       One line per provider in kanban.cfg [providers] available, the
 #       active one marked: its CLI version, login state and method, model,
-#       effort and running agent sessions. Rendered by render_summary in
+#       effort and running agent sessions; then one "scheduler:" line naming
+#       the scheduler that drives the root and, for the bundled scheduler,
+#       whether it runs (with its pid) and the age of its last "fired" line.
+#       Rendered by render_summary in
 #       pgai_agent_kanban.ops.provider_status, from the provider_status
 #       function provider-status.sh and GET /providers report through, so
 #       the tools are asked in the wake's environment and no account or

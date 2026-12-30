@@ -60,15 +60,42 @@ to its target).
 
 The resolver is read-only: it never creates the directory it names.
 
+Private root
+------------
+The temp root belongs to the one OS user the kanban runs as.
+:func:`ensure_temp_root` is the Python twin of temp.sh's
+``pgai_temp_root_ensure`` (behind ``pgai_temp_dir``) and applies its three
+rules: an absent root is created mode 0700; an existing root owned by this
+user loses any group or other permission bit; a root owned by another user,
+or a shared sticky folder such as a bare ``/tmp``, is refused with
+:class:`TempRootRefusedError`, its message the line temp.sh prints.
+:func:`temp_root_problem` asks the same questions without changing
+anything, plus whether the root can be written, for a read-only reader (the
+lane verdict).
+
 Project subtree owner marker
 ----------------------------
 Several installs may share one temp root, so a project subtree
 (``<temp root>/projects/<name>/``) records which install made it: the file
-:data:`PROJECT_OWNER_MARKER` in the subtree holds one line, the canonical
-path of the kanban root it was created for. temp.sh's
-``pgai_project_temp_dir`` writes it when it creates the subtree and never
-rewrites one that exists; a cleanup removes a subtree only when the marker
-names its own kanban root (:mod:`pgai_agent_kanban.cleanup.unregistered`).
+:data:`PROJECT_OWNER_MARKER` in the subtree holds two lines, the canonical
+path of the kanban root it was created for and that install's id. The
+install id is one short random line in ``<kanban root>/``:data:`INSTALL_ID_FILE`
+(:func:`install_id`); it stays the same when the install is moved, so a
+folder belongs to the install that made it wherever that install is now.
+temp.sh's ``pgai_project_temp_dir`` writes the marker (and the id file when
+it is missing), and rewrites a marker of its own install that names another
+kanban root or no id. Whose a folder is, is :func:`marker_verdict`: the
+marker's id is this install's and the kanban root in it is this one or no
+longer holds that id (a copy of an install has the same id at two paths; the
+path then decides). A marker without an id is read as the kanban root it
+names. A cleanup removes a subtree only when the marker names its own
+install (:mod:`pgai_agent_kanban.cleanup.unregistered`).
+
+When two installs have a project of the same name, the marker also decides
+whose folder ``<temp root>/projects/<name>`` is: the install it names keeps
+it, and the other uses ``<temp root>/projects/<name>@<hash of its own install
+id>`` (:func:`project_temp_dir`, the twin of temp.sh's
+``pgai_project_temp_path_into``), found again by its marker, never by its name.
 
 Public API:
     TEMP_DIR_ENV_VAR
@@ -77,13 +104,28 @@ Public API:
     DEFAULT_TMP_SUBDIR
     FALLBACK_TEMP_ROOT
     PROJECT_OWNER_MARKER
+    INSTALL_ID_FILE
+    OWNER_ABSENT, OWNER_NONE, OWNER_OWN, OWNER_MOVED, OWNER_FOREIGN
     resolve_temp_root(kanban_root=None, *, honour_override=True) -> str
+    install_id(kanban_root) -> str
+    owner_identity(kanban_root=None) -> tuple[str, str]
+    read_owner_marker(folder) -> tuple[str, str] | None
+    marker_verdict(named_root, named_id, own_root, own_id) -> str
+    owner_verdict(folder, own_root, own_id) -> str
+    project_temp_dir(temp_root, project, kanban_root=None) -> str
+    TempRootRefusedError
+    ensure_temp_root(path=None) -> str
+    temp_root_problem(path) -> str | None
 """
 
 from __future__ import annotations
 
+import glob
 import os
 import pathlib
+import re
+import secrets
+import stat
 from typing import Union
 
 from pgai_agent_kanban.env import resolve_kanban_root
@@ -93,10 +135,25 @@ __all__ = [
     "DEFAULT_TMP_ROOT",
     "DEFAULT_TMP_SUBDIR",
     "FALLBACK_TEMP_ROOT",
+    "INSTALL_ID_FILE",
+    "OWNER_ABSENT",
+    "OWNER_FOREIGN",
+    "OWNER_MOVED",
+    "OWNER_NONE",
+    "OWNER_OWN",
     "PROJECT_OWNER_MARKER",
     "TEMP_DIR_ENV_VAR",
     "TEST_TEMP_PARENT_ENV_VAR",
+    "TempRootRefusedError",
+    "ensure_temp_root",
+    "install_id",
+    "marker_verdict",
+    "owner_identity",
+    "owner_verdict",
+    "project_temp_dir",
+    "read_owner_marker",
     "resolve_temp_root",
+    "temp_root_problem",
 ]
 
 #: The environment override, tier 1.
@@ -115,9 +172,27 @@ DEFAULT_TMP_SUBDIR = "pgai_kanban_tmp"
 #: that names the filesystem root: the two per-key defaults joined.
 FALLBACK_TEMP_ROOT = f"{DEFAULT_TMP_ROOT}/{DEFAULT_TMP_SUBDIR}"
 
-#: The file in a project subtree naming the kanban root that created it
-#: (temp.sh's ``_PGAI_PROJECT_OWNER_MARKER``).
+#: The file in a project subtree naming the install that created it: its
+#: kanban root and install id (temp.sh's ``_PGAI_PROJECT_OWNER_MARKER``).
 PROJECT_OWNER_MARKER = ".kanban-root"
+
+#: The file in a kanban root holding the install's id (temp.sh's ``_PGAI_INSTALL_ID_FILE``).
+INSTALL_ID_FILE = ".install-id"
+
+#: What :func:`marker_verdict` says of a folder, for one install: no marker file;
+#: a marker that tells nothing (unreadable, or without an id naming no kanban root
+#: or one that is gone); this install's where it is; this install's from before it
+#: moved; another install's.
+OWNER_ABSENT = "absent"
+OWNER_NONE = "none"
+OWNER_OWN = "own"
+OWNER_MOVED = "moved"
+OWNER_FOREIGN = "foreign"
+
+# An install id: what temp.sh's _pgai_temp_install_id_into accepts.
+_INSTALL_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# The blanks bash's [:space:] drops around a value (str.strip() would drop more).
+_BLANKS = " \t\n\r\v\f"
 
 _CFG_FILENAME = "kanban.cfg"
 _PATHS_SECTION = "paths"
@@ -136,9 +211,22 @@ def _own_install_root() -> pathlib.Path:
 
 
 def _paths_pair(cfg: pathlib.Path) -> tuple[str, str]:
-    """``(tmp_root, tmp_subdir)`` from *cfg*'s ``[paths]``; ``""`` for each one absent or unreadable."""
-    tmp_root = (ini.read_line_value(cfg, _PATHS_SECTION, "tmp_root") or "").strip()
-    tmp_subdir = (ini.read_line_value(cfg, _PATHS_SECTION, "tmp_subdir") or "").strip()
+    """``(tmp_root, tmp_subdir)`` from *cfg*'s ``[paths]``; ``""`` for each one absent or unreadable.
+
+    ``tmp_root`` comes back absolute, so every working directory gets the
+    same root: ``~`` or ``~/...`` starts at the home folder (``$HOME``, else
+    the home of the user the process runs as; ``~name`` is not expanded),
+    and any other relative value is joined to the folder *cfg* is in. Only
+    ASCII blanks are cut from either value, and a byte that is not UTF-8
+    comes back as that byte when the path is used, as temp.sh reads them.
+    The twin of temp.sh's ``_pgai_temp_read_pair``.
+    """
+    tmp_root = (ini.read_line_value(cfg, _PATHS_SECTION, "tmp_root") or "").strip(_BLANKS)
+    tmp_subdir = (ini.read_line_value(cfg, _PATHS_SECTION, "tmp_subdir") or "").strip(_BLANKS)
+    if tmp_root == "~" or tmp_root.startswith("~/"):
+        tmp_root = os.path.expanduser(tmp_root)
+    elif tmp_root and not os.path.isabs(tmp_root):
+        tmp_root = os.path.join(os.path.dirname(os.path.abspath(cfg)), tmp_root)
     return tmp_root, tmp_subdir
 
 
@@ -223,3 +311,295 @@ def resolve_temp_root(kanban_root: PathLike | None = None, *, honour_override: b
         if _names_filesystem_root(value):
             value = FALLBACK_TEMP_ROOT
     return _under_test_temp_parent(value)
+
+
+def _owner_root(kanban_root: PathLike | None) -> str:
+    """The canonical kanban root a project folder is named for, or ``""`` when none is known.
+
+    *kanban_root* when given and not blank, else the environment's root
+    (:func:`resolve_kanban_root`, the root :func:`_configured_pair` reads
+    kanban.cfg from), else this module's own install root when it holds a
+    kanban.cfg -- the root temp.sh's ``_pgai_temp_owner_root_into`` gives -- with
+    symlinks resolved; ``""`` when that is not an existing directory.
+    """
+    root = str(kanban_root).strip() if kanban_root is not None else ""
+    if not root:
+        try:
+            root = str(resolve_kanban_root())
+        except RuntimeError:
+            root = ""  # no root in the environment: fall back to the self-located install.
+    if not root:
+        own = _own_install_root()
+        if not (own / _CFG_FILENAME).is_file():
+            return ""
+        root = str(own)
+    return os.path.realpath(root) if os.path.isdir(root) else ""
+
+
+def _root_hash(text: str) -> str:
+    """The 32-bit FNV-1a hash of *text*'s bytes as eight hex digits (temp.sh's ``_pgai_temp_root_hash_into``)."""
+    value = 0x811C9DC5
+    for byte in text.encode("utf-8", "surrogateescape"):
+        value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return f"{value:08x}"
+
+
+def install_id(kanban_root: PathLike) -> str:
+    """The install id in ``<kanban_root>/.install-id``, or ``""``.
+
+    The file's first line with surrounding blanks dropped; ``""`` when
+    *kanban_root* is empty, the file is missing or unreadable, or the line is
+    not 1 to 64 letters, digits, ``_`` or ``-``. temp.sh's
+    ``_pgai_temp_install_id_into``.
+    """
+    root = os.fspath(kanban_root)
+    if not root:
+        return ""
+    try:
+        with open(os.path.join(root, INSTALL_ID_FILE), encoding="utf-8", errors="surrogateescape") as handle:
+            value = handle.readline().rstrip("\n").strip(_BLANKS)
+    except OSError:
+        return ""
+    return value if _INSTALL_ID_PATTERN.fullmatch(value) else ""
+
+
+def _ensure_install_id(kanban_root: str) -> str:
+    """:func:`install_id`, first writing a new id when *kanban_root* is a directory without the file.
+
+    Sixteen random hex digits; the file is created exclusively, so of two
+    writers racing the first wins, then read back. ``""`` when it cannot be
+    written. temp.sh's ``_pgai_temp_install_id_ensure_into``.
+    """
+    current = install_id(kanban_root)
+    path = os.path.join(kanban_root, INSTALL_ID_FILE)
+    if current or not kanban_root or not os.path.isdir(kanban_root) or os.path.lexists(path):
+        return current
+    try:
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except OSError:
+        return install_id(kanban_root)
+    with os.fdopen(handle, "w", encoding="ascii") as stream:
+        stream.write(f"{secrets.token_hex(8)}\n")
+    return install_id(kanban_root)
+
+
+def owner_identity(kanban_root: PathLike | None = None) -> tuple[str, str]:
+    """``(canonical kanban root, install id)`` of the install a folder is judged for.
+
+    ``("", "")`` when no kanban root is known.
+
+    The root is :func:`_owner_root` of *kanban_root* (the environment's when
+    None), the id :func:`install_id` of that root.
+    """
+    own = _owner_root(kanban_root)
+    return own, install_id(own) if own else ""
+
+
+def read_owner_marker(folder: PathLike) -> tuple[str, str] | None:
+    """The kanban root and install id the owner marker in *folder* records, blanks dropped.
+
+    ``None`` when *folder* holds no marker file; ``""`` for a line the
+    marker lacks (a marker written before markers held an id has one line).
+
+    Raises:
+        OSError: The marker exists but cannot be read.
+    """
+    path = os.path.join(os.fspath(folder), PROJECT_OWNER_MARKER)
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8", errors="surrogateescape") as handle:
+        lines = handle.read().split("\n")
+    root = lines[0].strip(_BLANKS)
+    named_id = lines[1].strip(_BLANKS) if len(lines) > 1 else ""
+    return root, named_id
+
+
+def marker_verdict(named_root: str, named_id: str, own_root: str, own_id: str) -> str:
+    """Whose folder a marker recording *named_root* and *named_id* says it is, for the install at *own_root*.
+
+    *own_root* is the install's canonical kanban root, *own_id* its install
+    id (``""`` when it has none). One of:
+
+    * :data:`OWNER_FOREIGN` -- another install: another id; this id at a
+      kanban root that still holds it (one of two copies of an install); or,
+      without an id, another kanban root that exists.
+    * :data:`OWNER_OWN` -- this install where it is: this id with this root,
+      or, without an id, this root.
+    * :data:`OWNER_MOVED` -- this id at a kanban root that no longer holds
+      it: this install, moved since the marker was written.
+    * :data:`OWNER_NONE` -- no id and no kanban root, or one that is gone.
+
+    temp.sh's ``_pgai_temp_marker_verdict_into``.
+    """
+
+    def is_own_root() -> bool:
+        if not named_root:
+            return False
+        if own_root and named_root == own_root:
+            return True
+        return os.path.isdir(named_root) and os.path.realpath(named_root) == own_root
+
+    if named_id:
+        if not own_id or named_id != own_id:
+            return OWNER_FOREIGN
+        if is_own_root():
+            return OWNER_OWN
+        return OWNER_FOREIGN if install_id(named_root) == own_id else OWNER_MOVED
+    if is_own_root():
+        return OWNER_OWN
+    return OWNER_FOREIGN if named_root and os.path.isdir(named_root) else OWNER_NONE
+
+
+def owner_verdict(folder: PathLike, own_root: str, own_id: str) -> str:
+    """:func:`marker_verdict` of the owner marker in *folder*.
+
+    :data:`OWNER_ABSENT` when *folder* holds none, :data:`OWNER_NONE` when it cannot be read.
+    """
+    try:
+        fields = read_owner_marker(folder)
+    except OSError:
+        return OWNER_NONE
+    if fields is None:
+        return OWNER_ABSENT
+    return marker_verdict(*fields, own_root, own_id)
+
+
+def project_temp_dir(temp_root: PathLike, project: str, kanban_root: PathLike | None = None) -> str:
+    """This install's temp folder for *project* under *temp_root*; no folder is created.
+
+    With ``plain = <temp_root>/projects/<project>`` and each folder's owner
+    marker judged by :func:`owner_verdict` for :func:`owner_identity` of
+    *kanban_root*, the first match wins:
+
+    1. ``plain`` is this install's where it is (:data:`OWNER_OWN`): ``plain``.
+    2. A ``<plain>@*`` folder is (the first in byte order): that one.
+    3. ``<plain>@<hash of the kanban root>`` or ``<plain>@<hash of the id>``
+       has no marker, or a :data:`OWNER_NONE` one: that one.
+    4. ``plain`` was made by this install before it moved (:data:`OWNER_MOVED`): ``plain``.
+    5. A ``<plain>@*`` folder was (the first in byte order): that one.
+    6. ``plain`` has no marker or a :data:`OWNER_NONE` one, no kanban root is
+       known, or *project* is blank: ``plain``.
+    7. ``plain`` is another install's: a new folder of this install,
+       ``<plain>@<hash of the install id>`` (of the kanban root when no id can
+       be had), or, when another folder has that name, the same with ``-2``,
+       ``-3``, ... appended.
+
+    Creates nothing but the install's id file, and that only in case 7 when
+    there is none, so that the name given there is the one later calls find.
+    The twin of temp.sh's ``pgai_project_temp_path_into``; both give the same
+    path for the same temp root, project and kanban root.
+    """
+    plain = os.path.join(os.fspath(temp_root), "projects", project)
+    own = _owner_root(kanban_root) if project else ""
+    if not own:
+        return plain
+    own_id = install_id(own)
+    plain_verdict = owner_verdict(plain, own, own_id)
+    if plain_verdict == OWNER_OWN:
+        return plain
+    by_name = {f"{plain}@{_root_hash(own)}"}
+    if own_id:
+        by_name.add(f"{plain}@{_root_hash(own_id)}")
+    unmarked = moved = ""
+    for alternate in sorted(glob.glob(f"{glob.escape(plain)}@*")):
+        if not os.path.isdir(alternate):
+            continue
+        verdict = owner_verdict(alternate, own, own_id)
+        if verdict == OWNER_OWN:
+            return alternate
+        if verdict == OWNER_MOVED and not moved:
+            moved = alternate
+        if verdict in (OWNER_ABSENT, OWNER_NONE) and alternate in by_name and not unmarked:
+            unmarked = alternate
+    if unmarked:
+        return unmarked
+    if plain_verdict == OWNER_MOVED:
+        return plain
+    if moved:
+        return moved
+    if plain_verdict != OWNER_FOREIGN:
+        return plain
+    stem = f"{plain}@{_root_hash(own_id or _ensure_install_id(own) or own)}"
+    name, number = stem, 2
+    while os.path.lexists(name):
+        name, number = f"{stem}-{number}", number + 1
+    return name
+
+
+#: The fix every refusal names.
+_OWN_FOLDER_FIX = "point PGAI_AGENT_KANBAN_TEMP_DIR or kanban.cfg [paths] tmp_root at a folder of your own"
+
+
+class TempRootRefusedError(PermissionError):
+    """The temp root is another user's folder, or a shared sticky folder; the message is the one line to show."""
+
+
+def _ownership_refusal(path: str, st: os.stat_result) -> str | None:
+    """The refusal line for a root of another user or a sticky folder, else None."""
+    uid = os.geteuid()
+    if st.st_uid != uid:
+        return f"temp root {path} is owned by uid {st.st_uid}, not by this user (uid {uid}); {_OWN_FOLDER_FIX}"
+    if st.st_mode & stat.S_ISVTX:
+        return f"temp root {path} is a shared folder (sticky bit set); {_OWN_FOLDER_FIX}"
+    return None
+
+
+def ensure_temp_root(path: PathLike | None = None) -> str:
+    """Create or make private the temp root *path* (default :func:`resolve_temp_root`) and return it.
+
+    The rules of temp.sh's ``pgai_temp_root_ensure`` (module docstring,
+    "Private root"): absent, it is created with its parents, the root itself
+    mode 0700; an existing directory owned by this user (effective uid)
+    loses any group or other bit, owner bits untouched (755 -> 700); one
+    already 0700 is returned as it is.
+
+    Raises:
+        TempRootRefusedError: The root is owned by another user, or has the
+            sticky bit set; nothing is written there.
+        OSError: The root cannot be created or changed.
+    """
+    root = os.fspath(path) if path is not None else resolve_temp_root()
+    if not os.path.lexists(root):
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        return root
+    st = os.stat(root)
+    if not stat.S_ISDIR(st.st_mode):
+        return root  # the caller's write names it
+    refusal = _ownership_refusal(root, st)
+    if refusal is not None:
+        raise TempRootRefusedError(refusal)
+    if st.st_mode & 0o077:
+        os.chmod(root, stat.S_IMODE(st.st_mode) & 0o700)
+    return root
+
+
+def temp_root_problem(path: PathLike) -> str | None:
+    """Why the temp root *path* cannot be used by this user, or None when it can. Read-only.
+
+    Unusable: another user's folder or a sticky folder (what
+    :func:`ensure_temp_root` refuses), a directory this user cannot write
+    and search (``os.access``; no file is created), a path that is not a
+    directory, or an absent root whose nearest existing parent this user
+    cannot write and search, so it cannot be created. A root of this user
+    that is merely open to others is usable: the next call makes it private.
+    """
+    root = os.fspath(path)
+    try:
+        st = os.stat(root)
+    except FileNotFoundError:
+        parent = os.path.dirname(os.path.abspath(root))
+        while parent != os.sep and not os.path.exists(parent):
+            parent = os.path.dirname(parent)
+        if os.path.isdir(parent) and os.access(parent, os.W_OK | os.X_OK):
+            return None
+        return f"temp root {root} does not exist and cannot be created: {parent} is not writable by this user"
+    except OSError as exc:
+        return f"temp root {root} cannot be read: {exc.strerror or exc}"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"temp root {root} is not a directory"
+    refusal = _ownership_refusal(root, st)
+    if refusal is not None:
+        return refusal
+    if not os.access(root, os.W_OK | os.X_OK):
+        return f"temp root {root} is not writable by this user"
+    return None

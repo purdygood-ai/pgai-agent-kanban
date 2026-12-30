@@ -56,11 +56,14 @@
 #                             kept forever. The log line names the absent
 #                             record so the decision is never silent.
 #         3. An orphaned task has any worktree the interrupted attempt left
-#            behind torn down first, then goes through
+#            torn down first, its uncommitted changes saved in the task's
+#            artifacts/block-evidence/ (kept when they cannot be), then goes through
 #            zero_progress_advance_or_escalate: BACKLOG below the cap,
-#            BLOCKED + Needs Human at it. Its feature branch is deleted
+#            BLOCKED + Needs Human at it; one ended from outside
+#            (task_liveness_stop_cause, wake_task_liveness_stop.sh) goes to
+#            BACKLOG uncounted. Its feature branch is deleted
 #            when every commit on it is reachable from another branch, a
-#            tag or the dev tree's HEAD. A branch holding commits nothing
+#            tag or a remote-tracking ref. A branch holding commits nothing
 #            else reaches (the reset path's test, ops
 #            unmerged_branch_commits) is kept, one log line names its tip
 #            and commit count, and resume mode branch is recorded
@@ -123,8 +126,9 @@
 #   worktree.sh, project_paths.sh — pgai_worktree_path, pgai_worktree_base,
 #     teardown_task_worktree, pp_prefix_branch (reconcile_stale_active's git
 #     teardown and reconcile_terminal_worktrees' own sweep); sourced by the
-#     calling wake script before run_project_chain invokes either function —
-#     pre-existing, unchanged by this move.
+#     calling wake script before run_project_chain invokes either function;
+#     wake_worktree_save_uncommitted (wake_worktree_dirty.sh) saves first.
+#   wd_pm_materialize_or_block (wake_pm_materialize.sh, via wake_driver.sh).
 #   pp_run_ops (wake_bootstrap.sh) — the queue snapshot and the committed-work
 #     test that decides whether an orphaned task's feature branch is kept.
 #   wake_task_budget.sh — wd_record_branch_resume, the resume mode a kept
@@ -133,6 +137,8 @@
 #
 # python3 must be on PATH (reconcile_stale_active's pp_run_ops module calls).
 # Sourced by wake_common.sh immediately after wake_task_state.sh.
+
+declare -F task_liveness_stop_cause >/dev/null || source "${BASH_SOURCE[0]%/*}/wake_task_liveness_stop.sh"
 
 # ---------------------------------------------------------------------------
 # The finalize record: <task_dir>/logs/finalize.record
@@ -149,8 +155,8 @@
 # ## State reads DONE but that has no record reached DONE without the
 # wake's finalize: the wake was stopped while the agent ran, or lost its
 # repo lock before the queue write. Its done-claim never met the
-# completion gate, so _sweep_gate_unfinalized_done runs that same gate
-# before the marker can become [x] or the worktree is torn down.
+# completion gate (or a PM task's plan step), so _sweep_gate_unfinalized_done
+# runs that same check before the marker can become [x] or the worktree goes.
 #
 #   task_finalize_record_path <task_dir>     echo the record's path
 #   task_finalize_record_write <task_dir> <final_state>
@@ -188,23 +194,16 @@ task_finalize_record_present() {
 # _sweep_gate_unfinalized_done <task_id> <task_status> <prefix>
 #
 # Called by both sweeps for a task whose ## State reads DONE, before either
-# one renders [x] or tears the worktree down. Echoes the state the sweep must
-# act on:
-#   DONE     -- a finalize record exists (the wake's finalize already ran the
-#               gate), or the completion gate passed now.
-#   BLOCKED  -- the completion gate refused the done-claim now. The gate has
-#               already written ## State BLOCKED, ## Blockers, Needs Human
-#               and the Block Record; the caller derives the [B] marker.
-#
-# The gate is coder_writer_completion_gate (wake_lifecycle.sh), called with
-# the same six arguments wd_finalize_task gives it, resolved the way
-# wd_setup_task_worktree resolves them: the role from the task README's
-# ## Role, the source branch from its ## Source Branch, the feature branch
-# from pp_prefix_branch, the worktree from pgai_worktree_path. The gate's own
-# scope rules decide what passes trivially (a role other than CODER/WRITER,
-# no branch to verify, a worktree that is already gone). A task folder with
-# no README.md names neither a role nor a branch, so there is nothing to
-# verify and it passes the same way. Each outcome is one log line.
+# renders [x] or tears the worktree down. Echoes DONE when a finalize record
+# exists or the check below passes now, BLOCKED when it refused the claim
+# (## State, ## Blockers and the Block Record are already written; the caller
+# derives [B]). A PM task's plan step is run here (wd_pm_materialize_or_block,
+# wake_pm_materialize.sh): a plan that became tasks keeps DONE, a refused or
+# missing one blocks. Any other role meets coder_writer_completion_gate
+# (wake_lifecycle.sh) with wd_finalize_task's six arguments: the role and
+# source branch from the README, pp_prefix_branch, the existing worktree. The
+# gate's own scope rules pass what it cannot verify; a task folder with no
+# README.md passes the same way. Each outcome is one log line.
 # ---------------------------------------------------------------------------
 _sweep_gate_unfinalized_done() {
   local task_id="$1" task_status="$2" prefix="$3"
@@ -224,6 +223,11 @@ _sweep_gate_unfinalized_done() {
 
   local role source_branch="" feature_branch="" worktree_path=""
   role="$(get_role_from_readme "$readme" 2>/dev/null || true)"
+  if [[ "${role^^}" == "PM" ]]; then
+    log "${prefix}: ${task_id} is DONE with no finalize record (its wake did not finalize this dispatch); running its plan step" >/dev/null
+    wd_pm_materialize_or_block "$task_id" "$task_dir" "${task_dir}/artifacts" "$task_status" >/dev/null && printf 'DONE\n' || printf 'BLOCKED\n'
+    return 0
+  fi
   source_branch="$(get_source_branch_from_readme "$readme" 2>/dev/null || true)"
   feature_branch="$(pp_prefix_branch "${_CURRENT_PROJECT:-}" "feature/${task_id}" 2>/dev/null || true)"
   worktree_path="$(pgai_worktree_existing_path "$task_id" "${PP_dev_tree_path:-${PGAI_DEV_TREE_PATH:-}}" 2>/dev/null || true)"
@@ -251,7 +255,7 @@ _sweep_gate_unfinalized_done() {
 _sweep_mark_gate_refused() {
   local task_id="$1" prefix="$2"
   if [[ -n "${BACKLOG:-}" && -f "${BACKLOG:-}" ]] && mark_backlog "$task_id" "B" 2>/dev/null; then
-    log "${prefix}: ${task_id} marker set to [B] after the completion gate refused its done-claim"
+    log "${prefix}: ${task_id} marker set to [B] after its done-claim was refused (see its ## Blockers)"
   else
     log "${prefix}: ${task_id} has no entry in ${BACKLOG:-the queue file of this agent}; its BLOCKED marker is left to the owning agent's wake"
   fi
@@ -283,9 +287,9 @@ _sweep_queue_marker() {
 # own final transition and wake prep's marker normalization make — so the
 # marker is derived from ## State by the one shared write path and never
 # chosen here; ## State is re-written with its current value (a no-op on the
-# state, which leaves every other section as it was) and
-# normalize_status_file tidies the spacing that re-write leaves behind.
-#
+# state, which leaves every other section as it was; a BLOCKED with a remark
+# after it, "BLOCKED: why", becomes the plain word and the log line keeps the
+# remark) and normalize_status_file tidies the spacing that re-write leaves behind.
 # Only this agent's own queue file ($BACKLOG) is examined: a task whose
 # entry lives in another agent's queue is left for that agent's own sweep.
 # <prefix> is the log-line prefix of the calling sweep.
@@ -297,7 +301,7 @@ _sweep_queue_marker() {
 # atomicity contract, with a WARNING log line.
 # ---------------------------------------------------------------------------
 _sweep_correct_marker() {
-  local task_id="$1" task_status="$2" task_state="$3" prefix="$4" from to
+  local task_id="$1" task_status="$2" task_state="$3" prefix="$4" from to written=""
   case "$task_state" in
     DONE|WONT-DO) to="x" ;;
     BLOCKED) to="B" ;;
@@ -306,9 +310,11 @@ _sweep_correct_marker() {
   esac
   from="$(_sweep_queue_marker "$task_id")" || return 1
   [[ "$from" != "$to" ]] || return 1
+  [[ "$task_state" != BLOCKED ]] || written="$(read_md_field --drop-comments "$task_status" State 2>/dev/null)" || written=""
+  [[ "${written^^}" != BLOCKED ]] || written=""
   if transition_task_state "$task_id" "$task_status" "$task_state"; then
     normalize_status_file "$task_status"
-    log "${prefix}: ${task_id} is ${task_state} in status.md; corrected marker [${from}] -> [${to}]"
+    log "${prefix}: ${task_id} is ${task_state} in status.md${written:+ (it read \"${written//$'\n'/ }\")}; corrected marker [${from}] -> [${to}]"
     return 0
   fi
   log "${prefix}: ${task_id} WARNING: marker correction [${from}] -> [${to}] failed; status.md/marker left as they were (no partial update)"
@@ -422,22 +428,21 @@ reconcile_stale_active() {
       continue
     fi
 
-    log "stale-active: ${task_id} has no active process, resetting to [ ]/BACKLOG"
+    # A dispatch ended from outside (a signal to the wake, a restarted host) is not counted.
+    local _sa_stop_cause=""
+    [[ "$verdict" != "stale" ]] || _sa_stop_cause="$(task_liveness_stop_cause "$task_id" 2>/dev/null)" || _sa_stop_cause=""
+    log "stale-active: ${task_id} has no active process, resetting to [ ]/BACKLOG${_sa_stop_cause:+ (${_sa_stop_cause}; not counted as a zero-progress cycle)}"
 
     # --- Teardown prior worktree/branch before BACKLOG reset ---
-    # The interrupted attempt may have left a worktree/branch on disk; tear
-    # them down (teardown_task_worktree from worktree.sh, pp_prefix_branch
-    # from project_paths.sh — both sourced by the caller before
-    # reconcile_stale_active runs) so the next create_task_worktree call gets
-    # a clean slate instead of hard-blocking on "branch already exists" —
-    # except a branch holding committed work, which is kept for the next
-    # dispatch to attach (Step 2).
-    # PP_dev_tree_path (falls back to PGAI_DEV_TREE_PATH) locates the dev
-    # tree. Best-effort: failures WARN but never block the state reset.
+    # The interrupted attempt's worktree is removed once its uncommitted
+    # changes are saved in the task's artifacts/block-evidence/ (kept, with the
+    # reason logged, when they cannot all be saved), and its branch deleted
+    # unless it holds committed work, kept for the next dispatch (Step 2).
+    # Best-effort: failures WARN but never block the state reset.
     # Set by Step 2 below when the feature branch is kept; reset per task.
     local _sa_unique="" _sa_uc_exit=0
     local _sa_dev_tree="${PP_dev_tree_path:-${PGAI_DEV_TREE_PATH:-}}"
-    if [[ -n "$_sa_dev_tree" && -d "$_sa_dev_tree/.git" ]]; then
+    if [[ -n "$_sa_dev_tree" && -e "$_sa_dev_tree/.git" ]]; then
       # Compute the prefix-aware feature branch name (mirrors reset.sh Step 4).
       local _sa_feature_branch=""
       local _sa_fb_exit=0
@@ -453,15 +458,17 @@ reconcile_stale_active() {
       local _sa_wt_path=""
       if _sa_wt_path="$(pgai_worktree_existing_path "$task_id" "$_sa_dev_tree" 2>/dev/null)" && [[ -d "$_sa_wt_path" ]]; then
         log "stale-active: ${task_id} tearing down prior worktree at ${_sa_wt_path}"
-        if ! teardown_task_worktree "$task_id" "$_sa_dev_tree" 2>/dev/null; then
+        if ! wake_worktree_save_uncommitted "${TASKS_ROOT}/${task_id}" "$_sa_wt_path" stale-active; then
+          log "stale-active: ${task_id} WARNING: ${WAKE_WORKTREE_KEPT_REASON}"
+        elif ! teardown_task_worktree "$task_id" "$_sa_dev_tree" 2>/dev/null; then
           log "stale-active: ${task_id} WARNING: worktree teardown failed (non-fatal; create_task_worktree will retry idempotently)"
         else
           log "stale-active: ${task_id} prior worktree removed"
         fi
       fi
 
-      # Step 2: a feature branch holding commits no other branch, tag or the
-      # dev tree's HEAD reaches is kept, and the task resumes from it (the
+      # Step 2: a feature branch holding commits no other branch, tag or
+      # remote-tracking ref reaches is kept, and the task resumes from it (the
       # reset path's committed-work test, ops unmerged_branch_commits, prints
       # "<count> <tip>" for such a branch and nothing otherwise). A check
       # that fails keeps the branch too: an unknown answer never deletes work.
@@ -480,7 +487,7 @@ reconcile_stale_active() {
         local _sa_count="" _sa_tip=""
         read -r _sa_count _sa_tip _ <<< "$_sa_unique" || true
         [[ "$_sa_count" =~ ^[0-9]+$ ]] || _sa_count="an unknown number of"
-        log "stale-active: ${task_id} keeping feature branch ${_sa_feature_branch} at ${_sa_tip}: it holds ${_sa_count} commit(s) no other branch, tag or the dev tree's HEAD reaches; the next dispatch resumes from it"
+        log "stale-active: ${task_id} keeping feature branch ${_sa_feature_branch} at ${_sa_tip}: it holds ${_sa_count} commit(s) no other branch, tag or remote-tracking ref reaches; the next dispatch resumes from it"
       elif git -C "$_sa_dev_tree" rev-parse --verify "refs/heads/${_sa_feature_branch}" >/dev/null 2>&1; then
         log "stale-active: ${task_id} deleting prior feature branch ${_sa_feature_branch}"
         # Suppress stdout as well as stderr — git branch -D emits "Deleted branch ..."
@@ -499,7 +506,9 @@ reconcile_stale_active() {
     # overwatch_protocol.sh's zero_progress_* header): below cap, keep
     # resetting to BACKLOG; at cap, escalate instead. Mechanics shared with
     # handle_working_after_exit's fallback via zero_progress_advance_or_escalate.
-    if zero_progress_advance_or_escalate "$task_id" "$task_status" \
+    if [[ -n "$_sa_stop_cause" ]]; then
+      ! requeue_after_outside_stop "$task_id" "$task_status" "$_sa_stop_cause" >/dev/null || reconciled=$((reconciled + 1))
+    elif zero_progress_advance_or_escalate "$task_id" "$task_status" \
         "stale_active_orphan" "orphaned WORKING task, no live process" \
         "wake.reconcile.zero-progress-cap" >/dev/null; then
       reconciled=$((reconciled + 1))
@@ -568,7 +577,8 @@ reconcile_stale_active() {
 #     skipped, via the shared task_liveness_is_alive predicate that also
 #     backs reconcile_stale_active's own live-process guard — never race a
 #     task that is still actually running.
-#   - Torn down only when the task's own ## State is DONE or WONT-DO.
+#   - Torn down only when the task's own ## State is DONE or WONT-DO, its uncommitted changes saved first;
+#     a kept folder git cannot read for want of a .git has its registration pruned, its files left.
 #   - BLOCKED is deliberately left alone: wd_finalize_task itself retains
 #     a BLOCKED worktree for TESTER and for a completion-gate refusal so an
 #     operator can inspect it, and this sweep cannot tell those apart from
@@ -585,7 +595,7 @@ reconcile_stale_active() {
 #     WARNING naming the dev tree and git's exit code, and the sweep
 #     returns 0 — under the wake's set -euo pipefail the chain goes on.
 #
-# Dependencies: pgai_worktree_base, teardown_task_worktree (worktree.sh);
+# Dependencies: pgai_worktree_base, teardown_task_worktree (worktree.sh); wake_worktree_save_uncommitted (wake_worktree_dirty.sh);
 # task_liveness_is_alive, task_liveness_record_path (wake_task_state.sh);
 # read_md_fields (md_field.sh); _sweep_correct_marker (this file);
 # TASKS_ROOT, BACKLOG, log() (wake_bootstrap.sh); PP_dev_tree_path /
@@ -594,7 +604,7 @@ reconcile_stale_active() {
 # ---------------------------------------------------------------------------
 reconcile_terminal_worktrees() {
   local dev_tree="${PP_dev_tree_path:-${PGAI_DEV_TREE_PATH:-}}"
-  if [[ -z "$dev_tree" || ! -d "${dev_tree}/.git" ]]; then
+  if [[ -z "$dev_tree" || ! -e "${dev_tree}/.git" ]]; then
     return 0
   fi
 
@@ -664,19 +674,18 @@ reconcile_terminal_worktrees() {
     case "$task_state" in
       DONE|WONT-DO)
         log "reconcile-terminal-worktrees: ${task_id} is ${task_state} with a registered worktree at ${wt_path} (finalize teardown did not run for it); tearing down"
-        if teardown_task_worktree "$task_id" "$dev_tree" 2>/dev/null; then
+        if wake_worktree_save_uncommitted "${TASKS_ROOT}/${task_id}" "$wt_path" reconcile-terminal-worktrees && teardown_task_worktree "$task_id" "$dev_tree" 2>/dev/null; then
           log "reconcile-terminal-worktrees: ${task_id} worktree removed"
           reaped=$((reaped + 1))
-          # Best-effort housekeeping: this task_id will never be dispatched
-          # again (task ids are unique forever), so its liveness record can
-          # never usefully answer a future query — remove it rather than
-          # leaving a permanently-dead record behind. Only after a
-          # successful teardown: a record that still names a dead pid is
-          # what lets the next cycle retry a failed teardown, since an
-          # absent record reads as alive above. Never fatal to the sweep.
+          # Best-effort housekeeping: a task id is never dispatched again, so
+          # its liveness record goes -- only after a successful teardown, since
+          # a record naming a dead pid is what lets the next cycle retry a
+          # failed one (an absent record reads as alive above).
           rm -f "$(task_liveness_record_path "$task_id" 2>/dev/null)" 2>/dev/null || true
         else
-          log "reconcile-terminal-worktrees: WARNING: worktree teardown failed for ${task_id} (non-fatal; will retry next cycle)"
+          log "reconcile-terminal-worktrees: WARNING: ${WAKE_WORKTREE_KEPT_REASON:-worktree teardown failed for ${task_id}} (non-fatal; will retry next cycle)"
+          # A folder with no .git (a removal stopped half way) still holds its branch: drop the entry, keep the files.
+          [[ ! -d "$wt_path" || -e "$wt_path/.git" ]] || git -C "$dev_tree" worktree prune 2>/dev/null || true
         fi
         # Same pass, same knowledge: the task is terminal and finalize never
         # ran for it, so the marker its wake wrote is still there whenever

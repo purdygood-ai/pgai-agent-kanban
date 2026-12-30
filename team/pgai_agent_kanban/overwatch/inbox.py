@@ -40,8 +40,9 @@ Reading is liberal. Section headings are found by the one section reader,
 be bold or plain, in any case, with ``-``, ``*`` or ``+`` bullets; a few
 longer spellings are accepted (``Source task or RC``, ``What OVERWATCH did
 meanwhile``). CRLF line endings read as LF. Text the reader does not
-recognise -- notes above the first entry, an extra bullet inside one -- is
-kept in place when the file is rewritten. Writing is canonical: one shape,
+recognise is kept when the file is rewritten: notes above the first entry
+stay in place; the words of extra text inside an entry are kept and written
+after its fields. Writing is canonical: one shape,
 LF endings, no trailing whitespace. Only the ``## Open`` and ``## Done``
 bodies are rewritten; the title and anything outside those two sections are
 left byte-for-byte.

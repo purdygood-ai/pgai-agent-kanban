@@ -25,6 +25,10 @@
 #   │   CLAUDE-CODER-...-005-task    started: 14:23:14    elapsed: 3m 47s     │
 #   └─────────────────────────────────────────────────────────────────────────┘
 #
+# With pseudocron.cfg as the schedule and the bundled scheduler not running,
+# the line under "Next cron firings:" says so and names the command that
+# starts it, in place of the times.
+#
 # Usage:
 #   show-status-window.sh [--kanban-root <path>] [-h|--help]
 #
@@ -188,7 +192,11 @@ for (( i=0; i<EMPTY; i++ ));  do BAR="${BAR}${EMPTY_CHAR}"; done
 declare -A CRON_FIRINGS
 CRON_FIRINGS_AVAILABLE=false
 CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "${KANBAN_ROOT}/pm-agent/lib/cron_parser.py")"
-if [[ -n "$CRONTAB_TEXT" ]]; then
+# A pseudocron schedule the bundled scheduler is not running has no next
+# firing: the column shows the notice instead, and no firing is computed.
+if dashboard_schedule_stopped_notice "$CRONTAB_TEXT"; then
+  :
+elif [[ -n "$CRONTAB_TEXT" ]]; then
   # cron_parser.py is resolved from the live-install anchor only.
   # The dev tree is DATA to the live runtime; executing python code under
   # PGAI_DEV_TREE_PATH is prohibited for live-runtime scripts.
@@ -264,7 +272,10 @@ LEFT_LINES+=("Progress: ${C_GREEN}${BAR}${RESET} ${PCT}%  (${PROG_DETAIL})")
 # Right column: cron firings
 RIGHT_LINES=()
 CRON_AGENTS=("pm" "coder" "writer" "tester" "cm" "cleanup")
-if [[ "$CRON_FIRINGS_AVAILABLE" == "true" ]]; then
+if [[ -n "$DASHBOARD_SCHEDULE_STOPPED_NOTICE" ]]; then
+  RIGHT_LINES+=("${C_CYAN}Next cron firings:${RESET}")
+  RIGHT_LINES+=("  ${C_YELLOW}${DASHBOARD_SCHEDULE_STOPPED_NOTICE}${RESET}")
+elif [[ "$CRON_FIRINGS_AVAILABLE" == "true" ]]; then
   RIGHT_LINES+=("${C_CYAN}Next cron firings:${RESET}")
   for agent in "${CRON_AGENTS[@]}"; do
     firing="${CRON_FIRINGS[$agent]:-}"

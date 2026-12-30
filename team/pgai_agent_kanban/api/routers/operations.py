@@ -348,9 +348,11 @@ Request-field confinement (every action route):
   the same functions the scripts reach through the ops layer) before the
   dry-run description: a ``workflow_type`` that is not one plain name, a
   ``git_remote``, ``dev_tree`` or ``git_repo`` holding a newline or other
-  control character, a relative or ``..``-containing ``dev_tree``, or an
-  add-project name a registry section cannot hold, is refused at HTTP 422
-  by ``_project_value_refusal`` under ``<verb>.<field>_invalid``
+  control character, a ``git_remote`` that is not a valid git remote name
+  (``my remote``, ``my/remote``; ``create_project.git_remote_invalid``), a
+  relative or ``..``-containing ``dev_tree``, or an add-project name a
+  registry section cannot hold, is refused at HTTP 422 by
+  ``_project_value_refusal`` under ``<verb>.<field>_invalid``
   (``create_project.dev_tree_invalid``), naming the field.
 
 Envelope format (from adapter.py):
@@ -409,7 +411,7 @@ from ..adapter import (
 )
 from ...archive import run as archive_run
 from ...halt_after.token import describe_token
-from ...lib import container_images, dev_tree, semver
+from ...lib import container_images, dev_tree
 from ...cm import cancel as cm_cancel
 from ...cm import ship as cm_ship
 from ...cm import unwind as cm_unwind
@@ -1290,8 +1292,12 @@ class ResetBody(BaseModel):
         discard_branch: When True, a feature branch holding unmerged commits
                         is deleted ("discarding N commits at <hash>") instead
                         of kept for the next dispatch to resume from
-                        (reset.sh's ``--discard-branch``).  Agent-task resets
-                        only.
+                        (reset.sh's ``--discard-branch``).  It also deletes
+                        the saved uncommitted-work patches in the task's
+                        artifacts/block-evidence/ (``dirty*.patch*``,
+                        ``untracked*.txt*``) with the rest of artifacts/; a
+                        reset without it keeps them.
+                        Agent-task resets only.
         dry_run:        When True, short-circuits dispatch — nothing is reset.
 
     Required fields are declared Optional so a body that omits one is refused
@@ -1555,9 +1561,11 @@ class CreateProjectBody(BaseModel):
     Note on path flags: ``dev_tree`` (``--dev-tree``) and ``git_repo`` (``--git-repo``)
     are written verbatim into the generated project.cfg's ``dev_tree_path``/
     ``git_repo_url`` fields when supplied. Neither may be empty or hold a
-    newline or other control character (nor may ``git_remote``), and
-    ``dev_tree`` must be an absolute path with no ``..`` segment; each is
-    refused 422 naming the field otherwise. A ``dev_tree`` path that does
+    newline or other control character (nor may ``git_remote``, which must
+    also be a valid git remote name -- ``my remote`` or ``my/remote`` is
+    refused under ``create_project.git_remote_invalid``), and ``dev_tree``
+    must be an absolute path with no ``..`` segment; each is refused 422
+    naming the field otherwise. A ``dev_tree`` path that does
     not currently exist on the host produces a WARN in the envelope's
     stderr but the value is still written and the call still exits 0.
 
@@ -2194,7 +2202,12 @@ def _halt_after_result(request: Request, project_raw: str, key_raw: str, until_r
     refused by ``ops.write.halt_after`` itself (``halt-after.token_invalid``,
     exit code 2, as the script exits) and nothing is written.
     """
-    if until_raw and key_raw and key_raw.lower() != "rc":
+    # An empty until is no --until (build_argv omits it); any other is read
+    # as the script reads it (ops.write.written_until), line breaks at its
+    # end dropped, and must then be vX.Y.Z -- one of only line breaks too.
+    until_given = bool(until_raw)
+    until_value, until_normalised = ops_write.written_until(until_raw)
+    if until_given and key_raw and key_raw.lower() != "rc":
         # BLOCK-WORTHY (docs/blocking-site-census.md): --until names a release
         # boundary and the role scopes drain on task state with none to bind
         # to; honouring the request would reinterpret it, as halt-after.sh's
@@ -2204,34 +2217,22 @@ def _halt_after_result(request: Request, project_raw: str, key_raw: str, until_r
             "halt-after.until_scope_mismatch",
             f"halt-after.sh: --until targets a release boundary; scope '{key_raw}' has none.",
             f"Drop --until to arm the {key_raw} scope's own drain "
-            f"({_installed_command(request, 'halt-after.sh', '--key', key_raw)}), "
+            f"({_installed_command(request, 'halt-after.sh', '--project', project_raw, '--key', key_raw)}), "
             f"or drop --key {key_raw} to arm the versioned rc scope "
-            f"({_installed_command(request, 'halt-after.sh', '--project', 'your-project', '--until', 'vX.Y.Z')}).",
+            f"({_installed_command(request, 'halt-after.sh', '--project', project_raw, '--until', until_value)}).",
         )
 
-    until_normalised = ""
-    if until_raw:
-        # One optional leading 'v', then one optional 'V', exactly as the
-        # script strips them, then a strict vX.Y.Z check.
-        bare = until_raw[1:] if until_raw.startswith("v") else until_raw
-        bare = bare[1:] if bare.startswith("V") else bare
-        until_normalised = f"v{bare}"
-        try:
-            well_formed = until_normalised.isascii() and until_normalised == until_normalised.strip()
-            semver.parse(until_normalised)
-        except ValueError:
-            well_formed = False
-        if not well_formed:
-            # BLOCK-WORTHY (docs/blocking-site-census.md): a malformed release
-            # boundary is refused before anything is written rather than
-            # resolved to a guessed version, as halt-after.sh's own
-            # until_malformed site refuses.
-            # CENSUS-ANCHOR: operations-halt-after-until-malformed-01
-            return _contract_refusal(
-                "halt-after.until_malformed",
-                f"halt-after.sh: --until value '{until_raw}' is not well-formed semver (expected vX.Y.Z).",
-                "Re-run with a well-formed version, e.g. --until v1.2.3.",
-            )
+    if until_given and not until_normalised:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): a malformed release
+        # boundary is refused before anything is written rather than
+        # resolved to a guessed version, as halt-after.sh's own
+        # until_malformed site refuses.
+        # CENSUS-ANCHOR: operations-halt-after-until-malformed-01
+        return _contract_refusal(
+            "halt-after.until_malformed",
+            f"halt-after.sh: --until value '{until_value}' is not well-formed semver (expected vX.Y.Z).",
+            "Re-run with a well-formed version, e.g. --until v1.2.3.",
+        )
 
     ctx = _ops_context(request)
     project, outcome = _resolve_project(ctx, project_raw)
@@ -2684,7 +2685,11 @@ def post_reset(body: ResetBody, request: Request) -> JSONResponse:
     - ``discard_branch`` (optional, bool) — when True, passes ``--discard-branch``: a
                                             feature branch holding unmerged commits is
                                             deleted instead of kept for the task to
-                                            resume from.
+                                            resume from, and the saved uncommitted-work
+                                            patches in the task's artifacts/block-evidence/
+                                            (``dirty*.patch*``, ``untracked*.txt*``) are
+                                            deleted with the rest of artifacts/; a reset
+                                            without it keeps them.
     - ``dry_run``        (optional, bool) — when True, returns the planned action description
                                             without resetting anything.
 
@@ -3277,7 +3282,7 @@ def post_intake(body: IntakeBody, request: Request) -> JSONResponse:
             request,
             "intake",
             exc,
-            '{"project": "my-app", "filename": "v1.2.3.md", ' '"content": "# Requirements v1.2.3"}',
+            '{"project": "my-app", "filename": "v1.2.3-example.md", ' '"content": "# Requirements v1.2.3"}',
             warnings,
         )
 
@@ -3285,7 +3290,7 @@ def post_intake(body: IntakeBody, request: Request) -> JSONResponse:
         request,
         "intake",
         {"project": body.project},
-        '{"project": "my-app", "filename": "v1.2.3.md", "content": "# Requirements v1.2.3"}',
+        '{"project": "my-app", "filename": "v1.2.3-example.md", "content": "# Requirements v1.2.3"}',
         warnings,
     )
     if refused is not None:
@@ -3910,8 +3915,10 @@ def post_create_project(body: CreateProjectBody, request: Request) -> JSONRespon
     Before the dry-run description, the values are checked as the script's
     ops function checks them: ``workflow_type`` must be one plain name;
     ``git_remote``, ``dev_tree`` and ``git_repo`` may hold no newline or
-    other control character; ``dev_tree`` must be absolute with no ``..``
-    segment. A refused value returns 422 with
+    other control character; ``git_remote`` must also be a valid git remote
+    name (``my remote`` and ``my/remote`` are refused under
+    ``create_project.git_remote_invalid``); ``dev_tree`` must be absolute
+    with no ``..`` segment. A refused value returns 422 with
     ``create_project.<field>_invalid`` naming the field.
 
     Body fields:
@@ -4060,8 +4067,11 @@ def post_add_project(body: AddProjectBody, request: Request) -> JSONResponse:
     an existing ``README.md`` is never overwritten, and nothing else under
     the project directory is touched; ``dry_run`` only reports the seeding.
     ``stdout`` carries the plan and result lines the script prints; a
-    project already registered at the same priority with a ``README.md``
-    present is "nothing to do" at exit 0.  The refusals (directory
+    project already registered at the same priority and the same (or no)
+    ``color``, with a ``README.md`` and a project config present, is
+    "nothing to do" at exit 0; a new ``priority`` or a new ``color`` on a
+    registered project updates it in place ("will update color to ...").
+    The refusals (directory
     not found -- exit 2 --, a colour that is not ``#RRGGBB`` -- exit 1)
     land in the envelope as the script prints them.
 

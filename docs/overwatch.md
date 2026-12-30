@@ -127,10 +127,12 @@ The first rule that applies wins:
 1. An unknown subject: **inbox**.
 2. A `halt` stop with an operator HALT present (the project's or the kanban
    root's), or no HALT at all: **none**.
-3. Any runaway counter tripped: **runaway**.
-4. A chain HALT: written by the runaway detector or an OVERWATCH repair,
+3. A chain HALT: written by the runaway detector or an OVERWATCH repair,
    **none** (its own writer clears it). A cause check passed:
    **verb** `clear-chain-halt`. Otherwise: **verb** `resolution-stage`.
+   A chain HALT is decided before a runaway trip, so a tripped counter
+   never keeps a chain HALT whose cause has cleared.
+4. Any runaway counter tripped: **runaway**.
 5. A blocked task, or one asking for a human:
    - No Block Record, an unreadable one, or a classifier table that does
      not load: **inbox**.
@@ -155,7 +157,7 @@ The first rule that applies wins:
 | Outcome | What the executor writes |
 |---|---|
 | `verb` | Under HALT-first and the repo lock: backs up every file the verb changes, then runs the verb through its existing write (see "Verbs"). |
-| `inbox` | One inbox entry (an open entry asking the same question is reused). For a task, also sets `## Needs Human` to `no` and adds a line to `## Blockers` naming the entry. The task otherwise stays as it is: a `BLOCKED` task stays `BLOCKED`. The entry's Meanwhile line says the chain carries on around the task; when every other task of its `## Release Version` is `DONE` or `WONT-DO`, it and the `## Blockers` line say instead that the release is waiting on the task, naming the version. |
+| `inbox` | One inbox entry (an open entry asking the same question is reused). For a task, also sets `## Needs Human` to `no` and adds a line to `## Blockers` naming the entry. The task otherwise stays as it is: a `BLOCKED` task stays `BLOCKED`. The entry's Meanwhile line says the chain carries on around the task; when every other task of its `## Release Version` is `DONE` or `WONT-DO`, it and the `## Blockers` line say instead that the release is waiting on the task, naming the version. The task's state is read again just before; a task that reads `DONE` or `WONT-DO` by then (closed earlier in the same sweep) gets nothing written. |
 | `runaway` | The runaway detector's stop: a project chain HALT naming the counter, and one inbox entry. A project that already has a HALT is left alone. |
 | `none` | Nothing. |
 
@@ -170,7 +172,18 @@ either, is reported in the inbox:
 - deciding the stop, or carrying out its decision, raised an error;
 - a verb `[overwatch] block_triage = false` keeps unrun while its task is
   still stopped;
-- the HALT that goes ahead of a repair could not be written.
+- the HALT that goes ahead of a repair could not be written;
+- a HALT the resolution stage decided to clear could not be removed (its
+  backup could not be written, or the file could not be deleted). Every
+  sweep tries the clear again; the entry quotes the error and says what to
+  repair, and the HALT gets one `## OVERWATCH Decision` event however many
+  sweeps find it;
+- a chain HALT whose cause check passed could not be removed by the verb
+  `clear-chain-halt` (the same two failures). Every sweep tries the clear
+  again; the entry names the HALT file, quotes the error, says that the
+  HALT's cause is resolved and what to repair, and gives the `unhalt.sh`
+  command. No `## OVERWATCH Decision` event is written for it, and the
+  first sweep that removes the HALT needs no answer to the entry.
 
 The entry names the stop, what was decided, that it did not run and why,
 the task's state now, and runnable commands that resolve the stop. Nothing
@@ -191,7 +204,7 @@ Every decision that was carried out writes three records:
 A decision that carried nothing out writes none of these. That covers
 `none`, a deferral, an inbox question already open, and a runaway on a
 project already halted. An hourly sweep that keeps finding the same stop
-adds nothing.
+adds nothing — a Lane C HALT waiting on its open question included.
 
 ### Running it by hand
 
@@ -223,7 +236,7 @@ would call; it adds no new way to change state.
 | Reset a task to `BACKLOG` with `Needs Human` cleared | `reset-to-backlog` | `task-status.sh --state BACKLOG --needs-human no` |
 | `restamp-fixed-in` | `restamp-fixed-in` | The allowlisted operator data verb (`restamp-fixed-in.sh`), with the typed arguments from the Block Record |
 | Clear a chain HALT | `clear-chain-halt` | Re-read the HALT, back it up, remove it with `ops.write.unhalt` (`unhalt.sh`) |
-| Cancel the RC, rebundle, close or wont-do its tasks | `resolution-stage` | The resolution stage's cancel-and-rebundle drill: `cm/cancel-rc.sh --yes`, then `wontdo_item`, `close_item` and `reset_item` (`wontdo.sh`, `close.sh`, `reset.sh`) |
+| Cancel the RC, rebundle, close or wont-do its tasks | `resolution-stage` | The resolution stage's cancel-and-rebundle drill: `cm/cancel-rc.sh --yes`, then `wontdo_item`, `close_item` and `reset_item` (`wontdo.sh`, `close.sh`, `reset.sh`). Only a generated bundle (a requirements file with a `## Bundled Items` section, no line of which ends in the `ride-along` marker) is closed `wont-do`, and its items go back to `open`; an operator's own requirements file, including one listing ride-along bugs, goes back to `open` through `reset_item`, so discovery plans it again, and its ride-along bugs go back to `open` |
 
 OVERWATCH has no standalone wont-do verb. A task is closed `WONT-DO` only
 inside the resolution stage's drill. For the drill's lanes and the ledger
@@ -297,7 +310,7 @@ The file has two sections, `## Open` and `## Done`. Each entry is a
 | `scripts/cm/open-rc.sh` | the measured-pace refresh outside an RC branch |
 | the project name | the decision wake, for a stop that is not a task's, or a runaway detector it found off |
 | `project:<name>` | the runaway detector's inbox-entry counter |
-| `config:ship_posture` | a project with no valid `[release] ship_posture` |
+| `config:ship_posture` | the OVERWATCH sweep and the release, for a project with no valid `[release] ship_posture` |
 | a bug or priority key | an item set to `needs-operator` (see "Answering" below) |
 | `release-state` | discovery, for a `release-state.md` it cannot read |
 | `wake-batch` | `wake-batch.sh`, for a `projects.cfg` fault it refuses |
@@ -428,7 +441,9 @@ The `runaway-event` line repeats for the counter's last 10 events, oldest
 first, and the whole `runaway-*` block repeats for each counter that
 tripped. The detector then writes one inbox entry naming the counter and
 how to resume. A project that already has a HALT, from anyone, is left
-alone: nothing is written and no trip is recorded.
+alone: nothing is written and no trip is recorded. A chain HALT is decided
+before a runaway trip: one whose cause check passes is cleared, and a
+counter still over its threshold trips on the next firing.
 
 OVERWATCH never clears a runaway HALT. To resume, read the HALT and the
 inbox entry, fix what was repeating, run `unhalt.sh --project <name>`, then
@@ -508,7 +523,9 @@ The cause checks:
 
 - **`rc-cancelled`** — `## Active RC` reads `none`, the RC was cancelled
   after the HALT was written, and none of its cargo still reads `running`
-  (it was rebundled).
+  (it was rebundled). The release's own requirements file counts too: an
+  operator's file (not a generated bundle) that still reads `running`
+  fails the check.
 - **`task-reset`** — the RC's latest TESTER task reads `BACKLOG` or
   `WAITING` again.
 - **`notes-status-green`** — the RC branch's release notes carry a
@@ -530,8 +547,11 @@ The shipped trigger rows:
 The release writes no trigger-1 HALT since verification is requeued; the
 trigger-1 row reads a HALT an earlier release wrote. Triggers after the
 squash, and the three-non-functional-releases pattern, are never cleared: cancelling the RC does not undo them. A CM HALT that
-names no trigger, or one with no row, takes the ship-policy path and is
-never cleared by a check. What each trigger means is under "CM HALT
+names no trigger, or one with no row, is handled like trigger 4: it is
+cleared once `rc-cancelled` passes, and otherwise waits for you. It never
+takes the ship-policy path, so it never cancels or rebundles the RC. A CM
+HALT from before the `# halt-writer:` line existed that names no trigger
+still takes the ship-policy path. What each trigger means is under "CM HALT
 triggers" in [OPERATIONS.md](OPERATIONS.md).
 
 Every clear takes one path: re-read the HALT and require the bytes the
@@ -617,13 +637,13 @@ requeue_reasons: none
 | Field | Meaning |
 |---|---|
 | `reason_code` | Why the task blocked; one of the closed vocabulary below |
-| `owner_role` | `CODER`, `WRITER`, `TESTER`, `CM` or `PM` |
+| `owner_role` | `CODER`, `WRITER`, `TESTER`, `CM`, `PM` or `PO` |
 | `attempts` | Triage attempts in this block epoch |
 | `first_blocked_at` | When this block epoch began |
 | `last_blocked_at` | When the latest block was written |
 | `cooldown_until` | No triage action before this time; `none` for no window |
 | `evidence` | `; `-joined `key=value` pointers (`worktree`, `branch`, `ahead`, `merged`, `batch_log`, `diag`), or `none` |
-| `resume` | `branch` re-dispatches onto the existing feature branch; `fresh` starts a new one |
+| `resume` | `branch` re-dispatches onto the existing feature branch; `fresh` starts a new one, re-creating the existing feature branch only when it holds no commits of its own — one that does is attached as in `branch` |
 | `requeues` | Times triage, or the wake after a per-task timeout that left commits on the feature branch, returned the task to its owner over the record's whole life |
 | `requeue_reasons` | The reason code of each requeue, oldest first |
 
@@ -699,8 +719,8 @@ attempt, up to the cap.
 | reason_code | Triage action | max / cool-down | Decision |
 |---|---|---|---|
 | `per_task_timeout` | `requeue_owner`: snapshot the commits ahead, `resume: branch` | 1 / 1800 | inbox: split the task or raise the timeout |
-| `provider_refusal` | `requeue_owner` after a first cool-down; resets `## Zero Progress` | 3 / 900 ×2, cap 3600 | inbox: provider login, model or usage limit |
-| `zero_progress` | `requeue_owner` with a note | 1 / 1800 | `reset-to-backlog` once, then inbox |
+| `provider_refusal` | `requeue_owner` after a first cool-down; resets `## Zero Progress` | 3 / 900 ×2, cap 3600 | inbox: provider login, model or usage limit; with `signature=auth`, log in to the provider CLI |
+| `zero_progress` | `requeue_owner` with a note; resets `## Zero Progress` | 1 / 1800 | `reset-to-backlog` once, then inbox |
 | `transient_api_error` | requeued by the transient-error handlers, not triage | 3 / 300 ×2, cap 1200 | `reset-to-backlog` once, then inbox |
 | `gate_merge_not_found` | branch already merged: `recompute_gate`, then `DONE`; else a clean merge-tree and a CODER/WRITER owner: `requeue_owner`, "merge only, then re-complete" | 1 / 0 | inbox: merge by hand or return to owner |
 | `gate_dirty_worktree` | `requeue_owner`: save `dirty.patch` and `untracked.txt` (never commit), `resume: branch` | 1 / 0 | inbox: which saved changes belong to the task |
@@ -713,6 +733,13 @@ attempt, up to the cap.
 | `invalid_state` | none | — | `reset-to-backlog` once, then inbox |
 | `missing_readme` | none | — | inbox: restore `README.md` or close the task. No operator write regenerates a task README, so OVERWATCH never rebuilds one |
 | `invalid_assignment`, `invalid_effort_config`, `branch_prefix_failed`, `workflow_type_unparseable`, `plugin_load_failed`, `source_branch_missing`, `gate_merge_evidence_not_found` | none | — | inbox, with the row's own question |
+
+A `requeue_owner` row that names no `resume` keeps a feature branch that
+holds commits of its own: when the task's feature branch holds commits no
+other branch, tag or remote-tracking ref reaches (the dev tree's HEAD never
+counts), the requeue records `resume: branch`, so the next dispatch attaches the branch
+instead of deleting it. With no such branch or commit, `resume` is left as
+it is.
 
 The two agent rows retry the agent's own block after cool-downs of 15,
 30 and 60 minutes, so a one-off failure clears without a human. A
@@ -750,8 +777,18 @@ settled against the new block:
   still allows an attempt; otherwise triage has no step left.
 - **unverified** — the row has no verification; the row decides as usual.
 
-A task whose blocks alternate between reasons passes every verification,
-so each row's `max_attempts` bounds only one epoch. `requeues` is the cap
+A block for a different `reason_code` from the one the requeue addressed
+is a new incident whatever the verification found: it is settled
+**passed** and starts a new epoch (`attempts` 0, `first_blocked_at` the new
+block, `cooldown_until` none), so a row's `max_attempts` counts the
+requeues made for that row's reason. The exception is two codes the
+verification counts as one failure: any completion-gate refusal after
+another (`gate_passes`), and `source_branch_missing` after
+`worktree_create_failed` (`next_create_succeeds`). Those settle **failed**
+and are asked, not requeued.
+
+A task whose blocks alternate between reasons starts a new epoch on every
+block, so each row's `max_attempts` bounds only one epoch. `requeues` is the cap
 that survives: once it reaches `[overwatch] requeue_budget` (default 3),
 the next block that would be requeued goes to the row's decision instead.
 `recompute_gate` closes the task rather than requeueing it and is never
@@ -767,7 +804,7 @@ before anything else, and never overwrites a file:
 | `triage-<UTC>-<outcome>.json` | Every triage write |
 | `verification.json` | Each action appends a `pending` entry, settled on the next block |
 | `commits-ahead-<UTC>.txt` | A `per_task_timeout` requeue |
-| `dirty.patch`, `untracked.txt`, `dirty.patch.sha256` | A `gate_dirty_worktree` requeue |
+| `dirty.patch`, `untracked.txt`, `dirty.patch.sha256` | A `gate_dirty_worktree` requeue; also the wake, before it removes the worktree of a closed (`DONE` or `WONT-DO`) task that holds uncommitted changes, or of a task whose session ended without `DONE` or was interrupted (one whose changes cannot all be saved stays, the log naming the reason), and a dispatch, before it replaces the worktree an earlier session of a CODER or WRITER task left at its path (one whose changes cannot all be saved is moved aside to `<path>.leftover-<UTC time>`). A patch with the same content as one already there is not written again |
 | `worktree-residue-<UTC>.txt` | A `worktree_create_failed` prune |
 | `verb-<verb>-<UTC>.txt` | An `agent_operator_data_action` run |
 
@@ -787,7 +824,9 @@ Where a fix needs git, triage requeues the task to its owner with
 `block_triage = false` keeps OVERWATCH to records, diagnoses and inbox
 entries: no verb changes a task's state, its queue line or its README.
 `requeue_budget = 0` requeues nothing. A value outside the accepted set
-is refused loud, and triage plans nothing for that project.
+is refused loud, and triage plans nothing for that project; each blocked
+task it leaves undecided gets one operator inbox entry naming the setting,
+its value, its file and the commands that resolve the block by hand.
 
 ### Acting on an OVERWATCH Diagnosis
 
@@ -808,15 +847,18 @@ applies the same rule, the section says so.
 ### The transient-error check
 
 When an agent exits with its task still `WORKING`, the wake classes the
-last 50 lines of its log against the provider-error signature table,
+provider's own error lines (listed below) among the last 50 lines of its
+own dispatch's part of the batch log (from the dispatch's start offset to
+the end of the log; the whole log when the task has no dispatch record)
+against the provider-error signature table,
 `team/config/provider-error-signatures.txt`.
 This check, `check-transient-api-error` and the block-evidence classifier
 all take their provider-error signatures from that table, whose header
 names each class and the action it takes; adding a signature is one line.
 The usage-limit pause below keeps its own line-start match.
 
-- **transient** — overload, rate limit, a 5xx, a safeguard or
-  safety-filter abort. The task is blocked as `transient_api_error`,
+- **transient** — overload, rate limit, a 5xx, a connection that failed,
+  was dropped or timed out, a safeguard or safety-filter abort. The task is blocked as `transient_api_error`,
   counted in its `## Transient Retry` record, and retried with
   `Needs Human: no` up to `[wake] transient_retry_cap`. The wake retries
   only while the task's `## Block Record` still names `transient_api_error`,
@@ -827,9 +869,9 @@ The usage-limit pause below keeps its own line-start match.
   `transient_api_error` row's decision ("The classifier table"):
   `reset-to-backlog` once, and at the next ceiling the row's inbox question,
   which clears `Needs Human`.
-- **refusal** and **billing** — authentication, an unknown model, a usage
-  limit; quota or credit exhausted. Never retried as transient, and either
-  outranks a transient signature in the same tail.
+- **refusal** and **billing** — authentication (an HTTP 401 among it), an
+  unknown model, a usage limit; quota or credit exhausted. Never retried as transient, and either
+  outranks a transient signature on another provider line in the same tail.
 
 A task its agent left `BLOCKED` with the catch-all `agent_unclassified`
 gets a narrower check, from the wake and from OVERWATCH's
@@ -838,20 +880,24 @@ own final reply, whose file names, numbers and words can match a
 transient signature (a file named "rate_limit.sh", "500 chars", an
 "HTTP 503" section), so only the provider's own error lines count:
 
-- a line that opens with `API Error:`;
+- a line that opens with `API Error:` or `Not logged in` (the Claude
+  CLI's missing-login line, `Not logged in · Please run /login`);
 - a JSON event line reporting an error: `"type": "error"`,
   `"type": "turn.failed"` or `"is_error": true`.
 
-The block becomes `transient_api_error` only when the whole tail classes
-transient (so a refusal or billing signature anywhere still outranks it)
-and those lines alone class transient too. Its Block Record is then
+The block becomes `transient_api_error` only when those lines class
+transient (a refusal or billing provider line still outranks a transient
+one). The agent's own text is never classed, for any task, in either
+direction: a refusal or billing word in it does not stop a transient
+provider line from retrying the task. Its Block Record is then
 rewritten with evidence from the log, `## Blockers` quotes the provider's
 line, and the task takes the same retry path. The sweep requeues such a
-block only under the same two conditions. Otherwise the block stands as
+block only under the same condition. Otherwise the block stands as
 the agent wrote it, for both checks: its record, its own `## Blockers`
 text and `Needs Human: yes`. The wake leaves every other agent code,
 `agent_transient_provider_error` included, as written; the sweep classes
-a block with any other code, or with no Block Record, on the whole tail.
+a block with any other code, or with no Block Record, on its provider
+lines too, and on the whole tail only when the span holds none.
 
 ### The scoped dispatch gate
 
@@ -952,6 +998,7 @@ and only while no agent holds the project's repo lock.
 | Resolver answer | What the check does |
 |---|---|
 | `push`, with `push_to_remote = true` | Pushes `<branch_prefix>main` and each missing release tag by explicit ref; logs `pushed-main-to-origin`, `pushed-tag-to-origin`, `push-main-failed` or `push-tag-failed`. While an Active RC is open and no release tag points at main's tip, whatever commit it is, leaves main unpushed until the release closes and logs `held-untagged-release`. When the remote cannot be listed, logs one `remote-unreachable` row naming the remote and the git error, measures no tag lag and pushes nothing |
+| `no-push`, with `push_to_remote` set to any other value (`True`, `on`, `yes`) | Prints a refusal on stderr naming the value and the `project.cfg`, with a remedy that sets the key to `false` and a message saying that `push_to_remote = true` is the value that pushes, then acts as for `no-push`: contacts no remote and pushes nothing |
 | `no-push`, or `push_to_remote` absent | Contacts no remote and pushes nothing. Compares `<branch_prefix>main` with its local remote-tracking ref and logs `staged-by-design` when main is ahead; tag lag against origin is not measured |
 | `unresolved` | Runs no git command, contacts no remote, prints one `skipped-unresolved-project` line naming the missing piece (`registration`, `project-cfg`, `dev-tree-path` or `resolver`) |
 
@@ -1028,8 +1075,10 @@ project while `verify_project` under `[project]` in that project's
 is in [OPERATIONS.md](OPERATIONS.md), "The project README".
 
 **The flag.** `false` turns the check off. `true`, a missing key, a missing
-config file, a blank value and any other value read `true`; a value that is neither `true` nor
-`false` adds a warning clause to the sweep line. A new `project.cfg` starts
+config file and a blank value read `true`. Any other value (`True`, `on`,
+`yes`) is refused on the sweep's stderr with the error
+`project_paths.verify_project.not_a_boolean`, naming the value and the file,
+and reads `true`, so the README is still checked. A new `project.cfg` starts
 with `verify_project = true`.
 
 **What passes.** The README exists and holds none of the placeholders the
@@ -1169,7 +1218,8 @@ fix. When the repair ends it removes its HALT only while that HALT is exactly
 as written: the marker names this repair, no operator mark was added, and the
 modification time and size are the ones recorded at creation. A HALT the
 operator touched, edited or marked with `halt.sh` during the repair is kept,
-and the sweep prints one line saying it is now the operator's.
+and the sweep prints one line saying it is now the operator's. A touched or
+edited one gets the operator mark then, so no later sweep removes it.
 
 | Situation | Set |
 |---|---|

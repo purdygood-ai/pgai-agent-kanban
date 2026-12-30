@@ -3,5 +3,4 @@
 [0;32mchain=RUNNING[0m                          [0;36mNext cron firings:[0m[K
 [0;36mProject:[0m project-a                     PM :<MM> (in <TIME>) · CODER :<MM> (in <TIME>) · WRITER :<MM> (in <TIME>) · TESTER :<MM> (in <TIME>) · CM :<MM> (in <TIME>) · CLEANUP Sun 4am[K
 Progress: [0;32m▓▓▓▓▓░░░░░░░░░░[0m 33%  [K
-<TIME> UTC                                      [K
-[J
+<TIME> UTC                                      [K[J

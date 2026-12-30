@@ -5,10 +5,11 @@
 #
 # Designed to be run under `cadence-loop.sh --interval N -- attention.sh`.
 #
-# BLOCKED TASKS section:
+# BLOCKED TASKS section (one block per blocked task across every registered
+# project; "(no blocked tasks — system running normally)" once when none):
 #   ⚠ BLOCKED TASKS
 #   ──────────────────────────────────────────────────────────────
-#   ▶ TASK-ID-HERE
+#   ▶ <project>: TASK-ID-HERE
 #     Blocked since: HH:MM:SS (Xm ago)
 #     Reason:
 #       reason text here
@@ -159,6 +160,9 @@ source "${SCRIPT_DIR}/../lib/projects.sh"
 source "${SCRIPT_DIR}/lib/helper_resolver.sh"
 # Source shared halt scope helper (single decision point for halt scope)
 source "${SCRIPT_DIR}/lib/halt_scope.sh"
+# pgai_halt_after_root_warning: the one warning a HALT-AFTER at the kanban root gets.
+# shellcheck source=../lib/halt_after_invoke.sh
+source "${SCRIPT_DIR}/../lib/halt_after_invoke.sh"
 
 # Local-only render guard: this is a dashboard render path, so it must never
 # perform a network git operation (ls-remote/fetch/pull/push/clone).
@@ -195,44 +199,15 @@ else
 fi
 
 # HALT state — via shared halt_scope.sh helper (single decision point).
-# dashboard_halt_scope returns state<TAB>scope<TAB>event; scope is GLOBAL or
-# a project name.  HALT_LABEL is the display value for the status bar header.
+# dashboard_halt_scope prints one state<TAB>scope<TAB>event row per stop in
+# force (the root HALT, then each registered project's HALT and HALT-AFTER);
+# dashboard_halt_label reads every row and prints the one label the window 0
+# header would show, by the same precedence: unknown, then HALT GLOBAL, then
+# HALT PROJECT, then a drain (HALT-AFTER PROJECT, with the event when one
+# project drains), else off.  The HALTED section below lists each row.
 # Passes empty explicit-project so ALL projects are scanned.
-_hs_state=""
-_hs_scope=""
-_hs_event=""
-IFS=$'\t' read -r _hs_state _hs_scope _hs_event \
-    < <(dashboard_halt_scope "$KANBAN_ROOT" "$PGAI_DEV_TREE_PATH" "")
-# The read above takes only the first line, while dashboard_halt_scope may
-# still be scanning the remaining projects; an un-waited process
-# substitution could outlive the renderer and be left for PID 1 to reap.
-# Waiting for it (`$!` names the process substitution) collects it here. Its
-# status is non-zero when it wrote a later line into the pipe the read had
-# already closed (SIGPIPE), which is expected, so it never fails the renderer.
-wait "$!" 2>/dev/null || true
-
-# Determine scope word for the status-bar label (GLOBAL stays GLOBAL; project
-# names collapse to PROJECT — the HALTED section below lists per-project detail).
-_hs_scope_word=""
-if [[ "$_hs_scope" == "GLOBAL" ]]; then
-    _hs_scope_word="GLOBAL"
-elif [[ -n "$_hs_scope" ]]; then
-    _hs_scope_word="PROJECT"
-fi
-
-HALT_LABEL="off"
-if [[ "$_hs_state" == "unknown" ]]; then
-    HALT_LABEL="unknown"
-elif [[ "$_hs_state" == "halted" && -n "$_hs_scope_word" ]]; then
-    HALT_LABEL="HALT ${_hs_scope_word}"
-elif [[ "$_hs_state" == "draining" && -n "$_hs_scope_word" ]]; then
-    if [[ -n "$_hs_event" ]]; then
-        HALT_LABEL="HALT-AFTER ${_hs_scope_word} ${_hs_event}"
-    else
-        HALT_LABEL="HALT-AFTER ${_hs_scope_word}"
-    fi
-fi
-unset _hs_state _hs_scope _hs_scope_word _hs_event
+_hs_rows="$(dashboard_halt_scope "$KANBAN_ROOT" "$PGAI_DEV_TREE_PATH" "")" || _hs_rows=$'unknown\t\t'
+HALT_LABEL="$(dashboard_halt_label <<< "$_hs_rows")"
 
 # Render status bar
 if [[ "$USE_COLOR" == "true" ]]; then
@@ -247,7 +222,7 @@ if [[ "$USE_COLOR" == "true" ]]; then
   elif [[ "$HALT_LABEL" == HALT\ GLOBAL || "$HALT_LABEL" == HALT\ PROJECT ]]; then
     HALT_COLOR="$C_RED"
   else
-    # draining (HALT-AFTER GLOBAL/PROJECT <event>): use yellow
+    # draining (HALT-AFTER PROJECT <event>) or unknown: use yellow
     HALT_COLOR="$C_YELLOW"
   fi
 
@@ -273,24 +248,20 @@ fi
 printf '%s\n' "$DIVIDER"
 
 # ---------------------------------------------------------------------------
-# Collect task directories for all registered projects (iterate-all).
-# scan_attention.py is called once per project so blocked/transient/stale
-# sections cover every registered project rather than silently substituting
-# the first-registered project.  On a single-project install the loop runs
-# once and behaviour is unchanged.  When no projects are registered the
-# array contains one empty-string entry so the Python script renders its
-# graceful "(no blocked tasks)" message.
+# Collect every registered project's task directory, in registry order, as
+# "--root <project> <tasks_dir>" pairs.  Each of the BLOCKED, TRANSIENT and
+# STALE WORKING sections is one scan_attention.py call over all of them: a
+# task prints as "<project>: <task id>" and the section's empty line prints
+# once, only when no project has an item in it.  With no project registered
+# the calls get no root and print the empty line.
 # ---------------------------------------------------------------------------
-_ATTN_TASK_ROOTS=()
+_ATTN_ROOT_ARGS=()
 while IFS= read -r _attn_proj; do
     [[ -z "$_attn_proj" ]] && continue
     _attn_root="$(KANBAN_ROOT="$KANBAN_ROOT" pp_tasks_dir "$_attn_proj" 2>/dev/null || true)"
-    [[ -n "$_attn_root" ]] && _ATTN_TASK_ROOTS+=("$_attn_root")
+    [[ -n "$_attn_root" ]] && _ATTN_ROOT_ARGS+=(--root "$_attn_proj" "$_attn_root")
 done < <(KANBAN_ROOT="$KANBAN_ROOT" projects_cfg_list 2>/dev/null || true)
-# Fallback: empty string so Python renders a graceful no-data message
-if [[ ${#_ATTN_TASK_ROOTS[@]} -eq 0 ]]; then
-    _ATTN_TASK_ROOTS=("")
-fi
+unset _attn_proj _attn_root
 
 _COLOR_ARG="--color"
 if [[ "$USE_COLOR" != "true" ]]; then
@@ -301,10 +272,8 @@ _SCAN_ATTENTION_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "dashboard/scan_at
 # PYTHONPATH must point at the parent of pgai_agent_kanban/ so the scanner's
 # package imports (task_status) resolve; same idiom as human-review.sh.
 _ATTN_PYTHONPATH="$(dirname "$(dirname "$(dirname "$_SCAN_ATTENTION_PY")")")"
-for _attn_root in "${_ATTN_TASK_ROOTS[@]}"; do
-    PYTHONPATH="$_ATTN_PYTHONPATH" python3 "$_SCAN_ATTENTION_PY" \
-      blocked-tasks "$_attn_root" "$_COLOR_ARG"
-done
+PYTHONPATH="$_ATTN_PYTHONPATH" python3 "$_SCAN_ATTENTION_PY" \
+  blocked-tasks ${_ATTN_ROOT_ARGS[@]+"${_ATTN_ROOT_ARGS[@]}"} "$_COLOR_ARG"
 
 # ---------------------------------------------------------------------------
 # Transient API error tasks: surface tasks blocked by transient
@@ -317,10 +286,8 @@ else
   printf '\n> TRANSIENT / RETRYABLE\n'
 fi
 printf '%s\n' "$DIVIDER"
-for _attn_root in "${_ATTN_TASK_ROOTS[@]}"; do
-    PYTHONPATH="$_ATTN_PYTHONPATH" python3 "$_SCAN_ATTENTION_PY" \
-      transient-tasks "$_attn_root" "$_COLOR_ARG"
-done
+PYTHONPATH="$_ATTN_PYTHONPATH" python3 "$_SCAN_ATTENTION_PY" \
+  transient-tasks ${_ATTN_ROOT_ARGS[@]+"${_ATTN_ROOT_ARGS[@]}"} "$_COLOR_ARG"
 
 # ---------------------------------------------------------------------------
 # Stale WORKING tasks: surface tasks stuck in WORKING longer than
@@ -346,11 +313,10 @@ else
   printf '\n~ STALE WORKING TASKS\n'
 fi
 printf '%s\n' "$DIVIDER"
-for _attn_root in "${_ATTN_TASK_ROOTS[@]}"; do
-    PYTHONPATH="$_ATTN_PYTHONPATH" python3 "$_SCAN_ATTENTION_PY" \
-      stale-working-tasks "$_attn_root" "$_COLOR_ARG" ${_MAX_TASK_ARGS[@]+"${_MAX_TASK_ARGS[@]}"}
-done
-unset _MAX_TASK_SEC _MAX_TASK_ARGS
+PYTHONPATH="$_ATTN_PYTHONPATH" python3 "$_SCAN_ATTENTION_PY" \
+  stale-working-tasks ${_ATTN_ROOT_ARGS[@]+"${_ATTN_ROOT_ARGS[@]}"} "$_COLOR_ARG" \
+  ${_MAX_TASK_ARGS[@]+"${_MAX_TASK_ARGS[@]}"}
+unset _MAX_TASK_SEC _MAX_TASK_ARGS _ATTN_ROOT_ARGS
 
 # ---------------------------------------------------------------------------
 # Quarantined files: list files in each project's rejected/ directory with
@@ -378,44 +344,31 @@ PYTHONPATH="$_ATTN_PYTHONPATH" python3 "$_SCAN_ATTENTION_PY" \
   --threshold "$PGAI_DISCOVERY_REJECT_THRESHOLD"
 
 # ---------------------------------------------------------------------------
-# HALTED section: enumerate all active halts and drains — GLOBAL entry when
-# $KANBAN_ROOT/HALT is present (or GLOBAL (draining: TOKEN) when
-# $KANBAN_ROOT/HALT-AFTER is present with a valid token), plus one entry per
-# project for HALT and HALT-AFTER.
+# HALTED section: every stop the header rows above name -- GLOBAL for the
+# root HALT, then one entry per project HALT and one per project HALT-AFTER
+# (a project with both gets both). A HALT-AFTER at the kanban root is no
+# stop: it is ignored, and the one warning that says so is shown above the
+# section while the file exists (pgai_halt_after_root_warning).
 # Section is omitted entirely when nothing is halted or draining.
 # ---------------------------------------------------------------------------
-_halted_scopes=()
-
-# Check global halt (HALT beats HALT-AFTER per halt_state.py precedence)
-if [[ -f "${KANBAN_ROOT}/HALT" ]]; then
-  _halted_scopes+=("GLOBAL")
-elif [[ -f "${KANBAN_ROOT}/HALT-AFTER" ]]; then
-  _halt_after_token="$(head -1 "${KANBAN_ROOT}/HALT-AFTER" 2>/dev/null | tr -d '[:space:]')"
-  if [[ -n "$_halt_after_token" ]]; then
-    _halted_scopes+=("GLOBAL (draining: ${_halt_after_token})")
+if _root_ha_warning="$(pgai_halt_after_root_warning "$KANBAN_ROOT")"; then
+  if [[ "$USE_COLOR" == "true" ]]; then
+    printf '\n%s%s%s\n' "$C_YELLOW" "$_root_ha_warning" "$C_RESET"
   else
-    _halted_scopes+=("GLOBAL (draining)")
+    printf '\n%s\n' "$_root_ha_warning"
   fi
-  unset _halt_after_token
 fi
+unset _root_ha_warning
 
-# Check per-project halts and drains (also checks HALT-AFTER)
-while IFS= read -r _halt_proj; do
-  [[ -z "$_halt_proj" ]] && continue
-  _halt_proj_root="$(pp_project_root "$_halt_proj" 2>/dev/null || true)"
-  [[ -z "$_halt_proj_root" ]] && continue
-  if [[ -f "${_halt_proj_root}/HALT" ]]; then
-    _halted_scopes+=("$_halt_proj")
-  elif [[ -f "${_halt_proj_root}/HALT-AFTER" ]]; then
-    _halt_after_token="$(head -1 "${_halt_proj_root}/HALT-AFTER" 2>/dev/null | tr -d '[:space:]')"
-    if [[ -n "$_halt_after_token" ]]; then
-      _halted_scopes+=("${_halt_proj} (draining: ${_halt_after_token})")
-    else
-      _halted_scopes+=("${_halt_proj} (draining)")
-    fi
-    unset _halt_after_token
-  fi
-done < <(KANBAN_ROOT="$KANBAN_ROOT" projects_cfg_list 2>/dev/null || true)
+_halted_scopes=()
+while IFS=$'\t' read -r _halt_state _halt_scope _halt_event; do
+  [[ -n "$_halt_scope" ]] || continue
+  case "$_halt_state" in
+    halted) _halted_scopes+=("$_halt_scope") ;;
+    draining) _halted_scopes+=("${_halt_scope} (draining${_halt_event:+: ${_halt_event}})") ;;
+  esac
+done <<< "$_hs_rows"
+unset _hs_rows _halt_state _halt_scope _halt_event
 
 if [[ "${#_halted_scopes[@]}" -gt 0 ]]; then
   if [[ "$USE_COLOR" == "true" ]]; then
@@ -438,7 +391,7 @@ if [[ "${#_halted_scopes[@]}" -gt 0 ]]; then
     fi
   done
 fi
-unset _halted_scopes _halt_proj _halt_proj_root _scope
+unset _halted_scopes _scope
 
 # ---------------------------------------------------------------------------
 # Stale requirements scan: scan all projects for orphaned operator-authored
@@ -477,7 +430,7 @@ for _proj in "${_stale_project_list[@]}"; do
   while IFS=$'\t' read -r _fname _tver _clive _hint; do
     [[ -z "$_fname" ]] && continue
     _stale_entries+=("${_fname}	${_tver}	${_clive}	${_hint}")
-  done < <(discovery_scan_stale_requirements "$_proj" 2>/dev/null || true)
+  done < <(discovery_scan_stale_requirements "$_proj" --registered "${_stale_project_list[@]}" 2>/dev/null || true)
 
   if [[ "${#_stale_entries[@]}" -eq 0 ]]; then
     continue

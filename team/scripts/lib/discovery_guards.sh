@@ -418,17 +418,24 @@ _disc_task_terminal() {
 # read. One python process answers the whole queue -- the per-entry reader
 # costs one process per entry, which on a queue of a few hundred entries
 # turns a "cheap" busy test into tens of seconds. Prints nothing (returns 0)
-# for a missing backlog file or a queue with no entries.
+# for a missing backlog file or a queue with no entries. A queue file that
+# exists but cannot be read returns 2 with nothing printed, so a caller
+# never takes a failed read for an empty queue; a NUL byte in the file is
+# read past (the file is read as text and the byte dropped).
 _disc_backlog_task_states() {
     local project_name="$1"
     local backlog_file="$2"
     local id_filter="${3:-}"
     [[ -f "$backlog_file" ]] || return 0
 
-    local _ids
-    _ids="$(grep -E '^\s*-\s+\[[^]]*\]\s+\S' "$backlog_file" 2>/dev/null \
-        | { if [[ -n "$id_filter" ]]; then grep -E "$id_filter" || true; else cat; fi; } \
-        | sed -E 's/^\s*-\s+\[[^]]*\]\s+([^[:space:]]+).*/\1/')" || true
+    # grep exits 1 for no entry line and 2 when it cannot read the file; the
+    # first command's status leaves the substitution, not the last one's.
+    local _ids _read_rc=0
+    _ids="$(grep -aE '^\s*-\s+\[[^]]*\]\s+\S' "$backlog_file" 2>/dev/null \
+        | { if [[ -n "$id_filter" ]]; then grep -aE "$id_filter" || true; else cat; fi; } \
+        | sed -E 's/\x00//g; s/^\s*-\s+\[[^]]*\]\s+([^[:space:]]+).*/\1/'
+        exit "${PIPESTATUS[0]}")" || _read_rc=$?
+    [[ $_read_rc -lt 2 ]] || return 2
     [[ -n "$_ids" ]] || return 0
 
     local tasks_dir
@@ -643,6 +650,8 @@ _disc_pm_ticket_in_flight() {
 #   1. Explicit dev_tree argument (passed by discovery_compute_next_patch)
 #   2. $PGAI_DEV_TREE_PATH environment variable (for callers that set it directly)
 #   3. cwd-based fallback (preserves test behavior when neither is set)
+# A dev tree named by 1 or 2 that is no repository has no tags: the answer
+# is "not found", never the current folder's repository.
 #
 # Using an explicit dev_tree keeps bump-around consistent with
 # pp_last_released_version, which reads its dev tree from project.cfg (or PROJECT.cfg).
@@ -697,8 +706,11 @@ _disc_git_tag_exists() {
         grep -q "refs/tags/$tag" <<< "$_remote_listing" && return 0
         return 1
     fi
+    # A named dev tree that is no repository: no tag, and no other
+    # repository answers for it.
+    [[ -z "$dev_tree" ]] || return 1
 
-    # Fallback: cwd-based check (preserves behavior when dev tree is not configured)
+    # Fallback: cwd-based check (only when no dev tree is configured)
     if git rev-parse --git-dir >/dev/null 2>&1; then
         grep -qx "$tag" < <(git tag -l "$tag" 2>/dev/null) && return 0
         [[ -n "$_local_only" ]] && return 1

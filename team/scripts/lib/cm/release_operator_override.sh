@@ -70,10 +70,12 @@ fi
 # any other non-matrix refusal — those always call cm_halt directly).
 # Usage: _cm_apply_matrix_trigger <error_key> <message> <remedy> <overridable:yes|no>
 #
-# When release.sh's --force flag is not set, or the caller passes
-# overridable=no, this is a plain call-through to cm_halt with the same
-# three arguments — byte-identical to the pre-existing behavior for every
-# unforced invocation and for every out-of-scope trigger.
+# When the caller passes overridable=no, this is a plain call-through to
+# cm_halt with the same three arguments. When overridable=yes and release.sh's
+# --force flag is not set, it HALTs the same way with one sentence added
+# after the remedy: the forced-ship command, with the installed path of
+# release.sh, the project and the sample reason text the empty-reason
+# refusal uses, who runs it, and what a forced ship records.
 #
 # When --force IS set (FORCE_ARG=true, validated non-empty FORCE_REASON —
 # both already enforced by release.sh before this file's entry point ever
@@ -108,5 +110,13 @@ _cm_apply_matrix_trigger() {
     return 0
   fi
 
+  # A stop --force may pass says so after its own remedy, with the command
+  # as the operator runs it; the screen, the HALT file, the HALT Event, the
+  # inbox entry and a --decide-only report all carry it through cm_halt.
+  if [[ "$overridable" == "yes" ]]; then
+    local release_cmd
+    release_cmd="$(printf '%q' "${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}/scripts/cm/release.sh") --project $(printf '%q' "${PROJECT_NAME:-}")"
+    remedy+=" Or ship ${ACTIVE_RC} as it is: the operator runs \`${release_cmd} --force --reason \"write your reason here\"\` in a shell, outside any agent wake, with a reason of their own in place of the sample text; the reason is recorded in release-state.md and the release notes are stamped SHIPPED-BY-OPERATOR-OVERRIDE."
+  fi
   cm_halt "$error_key" "$message" "$remedy"
 }

@@ -12,8 +12,8 @@
 # before the wake loop's next firing, and once it does, the wake loop's own
 # RC-close window has already closed even though the shipped version
 # already satisfied the target ("Back-to-back RCs do not defer the drain"
-# -- team/SOP.md, HALT-AFTER family). Checking both scopes here with the
-# identical evaluator the wake loop uses means every token (not just
+# -- team/SOP.md, HALT-AFTER family). Checking the project's sentinel here
+# with the identical evaluator the wake loop uses means every token (not just
 # rc:vX.Y.Z) converts immediately when THIS RC's close is what satisfies
 # it, and nothing is duplicated -- promote() is idempotent-safe to call
 # exactly once per satisfied drain, which is what rc_gate.py's latch
@@ -25,11 +25,11 @@
 #
 #     Called from release_close.sh's Step 12c, immediately after Step 12
 #     has rewritten release-state.md (Active RC=none, Last Released=the
-#     just-shipped version). Resolves the HALT-AFTER scope root exactly as
-#     the wake loop does -- project scope
-#     (<project_root>/HALT-AFTER) takes precedence over root scope
-#     (<kanban_root>/HALT-AFTER) -- and, only when a sentinel is present at
-#     the winning scope, invokes the same `python3 -m halt_after` evaluator
+#     just-shipped version). Resolves the HALT-AFTER sentinel exactly as
+#     the wake loop does -- the project's own <project_root>/HALT-AFTER;
+#     HALT-AFTER is for one project, so a file at <kanban_root> is ignored
+#     -- and, only when that sentinel is present, invokes the same
+#     `python3 -m halt_after` evaluator
 #     the wake loop calls (team/scripts/lib/wake_project.sh). When that
 #     invocation promotes (exit 0), narrates the spend on stdout using
 #     token.describe_token so the release output names the target the same
@@ -71,7 +71,7 @@ cm_release_spend_halt_after_sentinel() {
 
   local scope_root
   scope_root="$(pgai_halt_after_resolve_scope_root "$project_root" "$kanban_root" 2>/dev/null)" || {
-    echo "[cm-release] no HALT-AFTER sentinel present at either scope; nothing to spend."
+    echo "[cm-release] no HALT-AFTER sentinel present in the project; nothing to spend."
     return 0
   }
 
@@ -93,8 +93,7 @@ cm_release_spend_halt_after_sentinel() {
   if [[ "$ha_exit" -ne 0 ]]; then
     # 1/2/3/5/6 — not yet drained, invalid token, absent (shouldn't happen
     # since resolve_scope_root just confirmed presence), drained-but-
-    # still-deferred (a root-scope sentinel while this project's own RC
-    # just closed but another enabled project's RC is still open), or a
+    # still-deferred (an RC is open again), or a
     # HALT already in place (HALT-AFTER kept) — see pgai_halt_after_run's
     # own exit-code contract. Nothing more to do; the wake loop's next
     # firing re-evaluates normally.

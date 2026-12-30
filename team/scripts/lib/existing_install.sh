@@ -19,8 +19,9 @@
 #   existing_install_orphans <root> <source_repo> <dir>...
 #       Prints, one per line in sorted order, the root-relative path of every
 #       file or symlink under <root>/<dir> (each <dir> a directory the caller
-#       deposited from <source_repo>/team/<dir>, or "docs" for the docs
-#       manifest set) that the source tree does not contain -- a file left
+#       deposited from <source_repo>/team/<dir>, "docs" for the docs manifest
+#       set, or "subagents" from <source_repo>/subagents) that the source tree
+#       does not contain -- a file left
 #       behind by another release. Never listed: Python bytecode and test
 #       caches, scripts/cron-suggested.txt (install.sh renders it), and files
 #       inside an operator plugin directory (workflows/<name>/ or
@@ -80,7 +81,8 @@ _existing_install_shipped() {
         done
         return 1
     fi
-    src="${repo}/team/${rel}"
+    # subagents/ lies at the top of the source tree, as docs/ does.
+    [[ "$rel" == subagents/* ]] && src="${repo}/${rel}" || src="${repo}/team/${rel}"
     [[ -e "$src" || -L "$src" ]]
 }
 

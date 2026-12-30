@@ -397,6 +397,24 @@ def _short_tmux_tmpdir() -> Iterator[pathlib.Path]:
         yield directory
 
 
+@pytest.fixture(name="scratch_tmux_dirs")
+def _scratch_tmux_dirs(tmp_path: pathlib.Path, monkeypatch) -> dict[str, str]:
+    """
+    Pytest fixture: point TMUX_TMPDIR and PGAI_TEST_TMUX_ROOT at an empty
+    scratch folder for this test (tests.fixtures.binary_guard.scratch_tmux_env),
+    so every subprocess that inherits the environment -- a cleanup run whose
+    temp purge looks for leftover private tmux servers -- reads no tmux
+    directory of the operator's. Returns the two values, for a subprocess
+    built from an explicit environment.
+    """
+    from tests.fixtures.binary_guard import scratch_tmux_env
+
+    values = scratch_tmux_env(tmp_path)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    return values
+
+
 # Agents that have backlog queue files
 AGENTS = ["pm", "coder", "writer", "tester", "cm", "bug"]
 
@@ -561,22 +579,22 @@ def _block_live_kanban_writes(monkeypatch, tmp_path):
     PGAI_AGENT_KANBAN_ROOT_PATH above, closes that gap the same way for every
     test rather than requiring each one to remember its own override.
 
-    PGAI_PROJECT_ROOT: removed, not repointed. A wake exports it as the live
-    install's projects/<project> directory, and it outranks both root names
-    for every helper that honours it, so a sandbox that repoints the roots
-    but inherits it still resolves the operator's project folder -- the
-    sandbox recipe clears it (projects/pgai-agent-kanban/README.md,
-    "Live-install safety"). A test that exercises it sets its own value.
-
-    PGAI_DEV_TREE_PATH: removed, not repointed. The gated runners export it
-    as the operator's real checkout, whose origin is the real remote, so a
-    subprocess that inherits it can run git against that checkout -- an
-    OVERWATCH sweep check that falls back to it would ls-remote and push the
-    checkout's tags. Removing it leaves code that needs the source tree to
-    self-locate from its own file (each tree finds itself), and leaves a
-    script that needs a dev tree to read it from the sandbox's own config. A
-    test that exercises dev-tree resolution sets its own throwaway path with
-    monkeypatch.setenv or a subprocess env, on top of this removal.
+    The live names (pgai_agent_kanban.lib.sandbox_env.LIVE_NAMES, the one
+    list scripts/sandbox-run.sh reads too; the module says why each name is
+    on it): every one is removed, not repointed. Code that resolves the
+    tasks folder from the root then finds safe_root/tasks, and a test that
+    names a root of its own hands no stale task folder to a script, whose
+    shared prelude refuses a live path outside its root
+    (env.live_path_mismatch). A wake or a gated runner exports
+    them as resolved paths of the live install -- a project folder, its task
+    queues, the live temp folder, the stop file, the operator's checkout --
+    and each outranks both root names for the code that honours it, so a
+    test, or a script it starts, that inherited one would act on the live
+    install whatever root it was given. Removing PGAI_DEV_TREE_PATH leaves
+    code that needs the source tree to self-locate from its own file (each
+    tree finds itself). A test that exercises one of them sets its own
+    value with monkeypatch.setenv or a subprocess env, on top of this
+    removal.
 
     PGAI_AGENT_KANBAN_TEMP_DIR: repointed at tmp_path's parent, the session's
     own pytest temp directory (per worker under xdist). The runner exports
@@ -605,9 +623,10 @@ def _block_live_kanban_writes(monkeypatch, tmp_path):
     session inherited one. A wake exports it as the running task's own
     logs/git-boundary-guard.jsonl, and a remote verb a test runs through the
     guard -- refused on purpose or not -- must never be recorded there. It
-    is repointed rather than removed so the guard still refuses: with no
-    evidence sink it fails open. PGAI_AGENT_ROLE and PGAI_TASK_ID are left
-    as inherited; they only label the record.
+    is repointed rather than removed so a refusal still leaves its record:
+    with no evidence sink the guard refuses all the same but writes none.
+    PGAI_AGENT_ROLE and PGAI_TASK_ID are left as inherited; they only label
+    the record.
 
     PGAI_TEST_TEMP_PARENT: set to the session's value when the session
     inherited one (the unit runner's scratch root), so every subprocess a
@@ -627,13 +646,12 @@ def _block_live_kanban_writes(monkeypatch, tmp_path):
     # (including plugin subdirs) to $KANBAN_ROOT/workflows/.
     _copy_workflow_plugins(safe_root)
 
-    monkeypatch.setenv("PGAI_TASKS_DIR", str(safe_root / "tasks"))
+    from pgai_agent_kanban.lib.sandbox_env import LIVE_NAMES
+
+    for name in LIVE_NAMES:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(safe_root))
     monkeypatch.setenv("KANBAN_ROOT", str(safe_root))
-    monkeypatch.delenv("PGAI_QUEUE_DIR", raising=False)
-    monkeypatch.delenv("PGAI_RELEASE_STATE_PATH", raising=False)
-    monkeypatch.delenv("PGAI_PROJECT_ROOT", raising=False)
-    monkeypatch.delenv("PGAI_DEV_TREE_PATH", raising=False)
     safe_temp = tmp_path.parent
     monkeypatch.setenv(_PGAI_TEMP_ENV_VAR, str(safe_temp))
     if os.environ.get("PYTEST_DEBUG_TEMPROOT"):

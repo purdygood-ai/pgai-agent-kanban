@@ -23,8 +23,15 @@ Changed symbols  every definition (any node but an ``external`` one, the file's 
                  changed range; every definition in the file when it is given without
                  ranges (as a file added or deleted since the base is). A file given with
                  an empty range list changes nothing.
-Impact set       the changed symbols at depth 0, their direct callers at depth 1 and
-                 callers of callers up to *depth*, over ``calls``, ``imports``,
+Deleted files    a deleted file the graph no longer holds is in the impact set at depth 0
+                 too. A reference reaches it when the reference is unresolved and would
+                 resolve to the file, or to a name inside it, were the file still in the
+                 checkout, by the builder's own rules
+                 (:func:`~.builder.module_references`): package roots, the referring
+                 file's own directory, plain source folders and re-exports for a Python
+                 module, the root-unique file name for a bash ``source`` or invoked path.
+Impact set       the changed symbols and deleted files at depth 0, their direct callers at
+                 depth 1 and callers of callers up to *depth*, over ``calls``, ``imports``,
                  ``sources`` and ``invokes`` edges, found with one ``WITH RECURSIVE``
                  query. An edge reaches a definition by its qualified name, or by its bare
                  name when the edge is unresolved and written in a file of the
@@ -34,7 +41,17 @@ Impact set       the changed symbols at depth 0, their direct callers at depth 1
 Covering tests   every test (a ``test`` node, or any node in a test file) with a
                  ``tests``, ``calls``, ``sources`` or ``invokes`` edge into the impact set;
                  every test file that imports a changed module (an ``imports`` edge whose
-                 target is the module or a name inside it); and every changed test.
+                 target is the module or a name inside it); every test with a reference
+                 that reaches a deleted file; every changed test; and, at depth 0, every
+                 test file not already listed with an unresolved reference that reaches a
+                 name inside a changed Python module by the builder's own rules
+                 (:func:`~.builder.module_references`), one hit per file: a constant,
+                 which has no node, or a function the change renamed or removed, imported
+                 through a package root, a plain source folder or a re-export. A star
+                 import of a changed or deleted module counts as providing every name not
+                 starting with ``_`` unless the graph holds the module's literal
+                 ``__all__``. These references add nothing to the callers and are not
+                 walked further.
 
 Result fields
 -------------
@@ -102,6 +119,7 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from pgai_agent_kanban.codegraph import builder
 from pgai_agent_kanban.codegraph import changes as git_changes
 from pgai_agent_kanban.codegraph import query
 from pgai_agent_kanban.codegraph.model import Edge, EdgeKind, Node, NodeKind
@@ -318,6 +336,8 @@ class _Changes:
 
     symbols: list[Node] = dataclasses.field(default_factory=list)
     modules: list[str] = dataclasses.field(default_factory=list)
+    # The changed files whose module (or script) is among the changed symbols.
+    module_files: list[str] = dataclasses.field(default_factory=list)
     files: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     not_indexed: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
@@ -358,7 +378,10 @@ def _resolve_changes(graph: query._Graph, changes: list[ChangedFile]) -> _Change
             nodes = [node for node in graph.store.nodes(relative) if node.kind is not NodeKind.EXTERNAL]
             touched = [node for node in nodes if change.touches(node)]
             found.symbols.extend(touched)
-            found.modules.extend(node.qualified_name for node in _file_nodes(graph, relative, touched))
+            file_nodes = _file_nodes(graph, relative, touched)
+            found.modules.extend(node.qualified_name for node in file_nodes)
+            if file_nodes:
+                found.module_files.append(relative)
             entry.update(indexed=True, symbols=len(touched))
         found.files.append(entry)
     return found
@@ -385,8 +408,14 @@ def _members(graph: query._Graph, reached: dict[str, int], changed: list[Node]) 
     return members
 
 
-def _callers(graph: query._Graph, reached: dict[str, int], members: dict[str, Node]) -> list[dict[str, Any]]:
-    """Each non-test caller of the impact set, at its definition, with the edge that first reached it."""
+def _callers(
+    graph: query._Graph, reached: dict[str, int], members: dict[str, Node], via: Mapping[str, Edge]
+) -> list[dict[str, Any]]:
+    """Each non-test caller of the impact set, at its definition, with the edge that first reached it.
+
+    *via* holds, by source, the first reference that reaches a deleted file: the edge of a depth-1 caller
+    that no edge into a changed symbol reached.
+    """
     assert graph.store is not None
     by_level: dict[int, set[str]] = collections.defaultdict(set)
     bare: dict[int, set[tuple[str, str]]] = collections.defaultdict(set)
@@ -411,6 +440,8 @@ def _callers(graph: query._Graph, reached: dict[str, int], members: dict[str, No
             ),
             None,
         )
+        if edge is None and level == 1:
+            edge = via.get(qualified)
         if edge is None:
             node = members.get(qualified)
             if node is None or _is_test(graph, node):
@@ -433,8 +464,16 @@ def _tests(
     reached: dict[str, int],
     members: dict[str, Node],
     changes: _Changes,
+    deleted: Iterable[Edge] = (),
+    imported: Iterable[Edge] = (),
 ) -> list[dict[str, Any]]:
-    """Each covering test once, at its definition, by the closest symbol it covers."""
+    """Each covering test once, at its definition, by the closest symbol it covers.
+
+    *deleted* are the references that reach a deleted file (:func:`~.builder.module_references`): a test
+    holding one covers the change at depth 0. *imported* are the unresolved references that reach a name inside
+    a changed module (:func:`~.builder.module_references`): the first one in a test file no other way lists
+    covers the change at depth 0.
+    """
     found: dict[str, tuple[tuple, dict[str, Any]]] = {}
 
     def offer(node: Node, hit: dict[str, Any]) -> None:
@@ -459,6 +498,16 @@ def _tests(
             source = query._source_node(graph, edge)
             if _is_test(graph, source):
                 offer(source, query._edge_hit(graph, source, edge, 0, edge.target, at_site=False))
+    for edge in deleted:
+        source = query._source_node(graph, edge)
+        if _is_test(graph, source):
+            offer(source, query._edge_hit(graph, source, edge, 0, edge.target, at_site=False))
+    listed = {hit["file"] for _rank, hit in found.values()}
+    for edge in imported:
+        source = query._source_node(graph, edge)
+        if edge.file not in listed and _is_test(graph, source):
+            listed.add(edge.file)
+            offer(source, query._edge_hit(graph, source, edge, 0, edge.target, at_site=False))
     hits = [hit for _rank, hit in found.values()]
     hits.sort(key=lambda hit: (hit["depth"], hit["file"], hit["line"], hit["qualified_name"]))
     return hits
@@ -566,12 +615,26 @@ def _answer(
 ) -> dict[str, Any]:
     """The answered (or not_indexed) impact result for a graph that can answer."""
     found = _resolve_changes(graph, changes)
+    assert graph.store is not None
+    deleted = found.deleted_paths()
+    references, imported = (
+        builder.module_references(graph.store, deleted, found.module_files)
+        if deleted or found.module_files
+        else ([], [])
+    )
+    via: dict[str, Edge] = {}
+    for edge in references:
+        via.setdefault(edge.source, edge)
     conn = _connect(graph)
     try:
         reached = _reach(conn, (node.qualified_name for node in found.symbols), depth)
+        if via and depth > 0:
+            for qualified, level in _reach(conn, via, depth - 1).items():
+                if reached.get(qualified, level + 2) > level + 1:
+                    reached[qualified] = level + 1
         members = _members(graph, reached, found.symbols)
-        callers = _callers(graph, reached, members)
-        tests = _tests(graph, conn, reached, members, found)
+        callers = _callers(graph, reached, members, via)
+        tests = _tests(graph, conn, reached, members, found, references, imported)
     finally:
         conn.close()
     changed = []

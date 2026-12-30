@@ -7,20 +7,27 @@ The multi-project board column pane
 ``team/scripts/dashboard/column-render.sh``) narrows each project's items
 to its ``max_rows`` through this helper, and picks through it again the
 rows a block shows above its "... and N more" row when items are hidden.
+One project's own role column
+(``pgai_agent_kanban.dashboard.column_render.single``) picks its tasks to
+do through it when the pane cannot show every task.
 
 Public API
 ----------
 ``status_priority_cap(items, cap)``
-    Select up to *cap* items from *items*, pinning attention-state rows
-    (``'running'``, then ``'blocked'``) so they are never evicted by a naive
-    head-of-sorted-list truncation.
+    Select up to *cap* items from *items*, keeping rows that need attention
+    before settled ones, so a naive head-of-sorted-list truncation never
+    hides a running, blocked, needs-operator or open row behind newer
+    closed ones.
 
 Item schema
 -----------
 Each element of *items* is a dict with at minimum:
 
-    ``status``       str — one of ``'running'``, ``'blocked'``, or any other
-                     string for non-attention rows.
+    ``status``       str — a display status (``display_status`` in
+                     ``column_render.cells``): ``'running'``, ``'blocked'``,
+                     ``'needs-operator'``, ``'open'``, ``'carried'``,
+                     ``'done'``, ``'wont-do'``, ``'duplicate'``; any other
+                     string counts as unsettled.
     ``id_sort_key``  numeric — sort key used to restore visual DESC order in
                      the returned list (higher value = rendered first).
 
@@ -28,20 +35,24 @@ Any additional keys are passed through unchanged.
 
 Algorithm
 ---------
-1. Separate *items* into three buckets: running, blocked, remainder.
-2. Always include all running items.
-3. Include as many blocked items as fit within *cap*.
-4. Fill remaining slots from *remainder* (assumed already DESC-sorted).
-5. Re-sort the selected set by ``id_sort_key`` DESC to restore visual order.
+The cap is filled group by group, in this order:
+
+1. every ``running`` row (always, even past the cap);
+2. ``blocked`` rows;
+3. ``needs-operator`` rows;
+4. the other unsettled rows (``open``, ``carried`` and any unknown status);
+5. settled rows (``done``, ``wont-do``, ``duplicate``).
+
+Within each group the newest rows (highest ``id_sort_key``) are taken first.
+The selected set is then re-sorted by ``id_sort_key`` DESC to restore the
+visual order.
 
 Under-cap path (``len(items) <= cap``):
     Returns ``items[:]`` — an unchanged copy of the input, in input order.
 
-Over-cap, more pinned rows than cap (``slots_after_pin < 0``):
-    Returns all running rows plus as many blocked rows as fit (never evicts
-    running to make room for blocked).  The returned list may exceed *cap*
-    when ``len(pinned_running) > cap``; this is intentional: WORKING rows are
-    never dropped, even when pinned count alone exceeds cap.
+More running rows than cap:
+    Returns every running row and nothing else; the returned list then
+    exceeds *cap*. This is intentional: WORKING rows are never dropped.
 """
 
 from __future__ import annotations
@@ -53,17 +64,15 @@ def status_priority_cap(
     items: list[dict[str, Any]],
     cap: int,
 ) -> list[dict[str, Any]]:
-    """Select up to *cap* items, pinning ``'running'`` then ``'blocked'`` rows.
+    """Select up to *cap* items, attention rows before settled ones.
 
     Args:
         items: List of entry dicts, each containing at minimum ``'status'``
-               (str) and ``'id_sort_key'`` (numeric).  The list is assumed to
-               be sorted DESC by ``id_sort_key`` before this call, as the
-               column renderer sorts it.
+               (str) and ``'id_sort_key'`` (numeric).
         cap:   Maximum number of items to return.  The under-cap fast path
                returns exactly ``len(items)`` items (a copy); the over-cap
-               path may return up to ``len(pinned_running) + cap`` items when
-               running items alone exceed *cap* (see module docstring).
+               path returns every running row, so more than *cap* items
+               when running items alone exceed *cap* (see module docstring).
 
     Returns:
         A new list (never a mutation of *items*) of selected entries, sorted
@@ -78,24 +87,43 @@ def status_priority_cap(
         >>> result = status_priority_cap(items, cap=2)
         >>> len(result) == 2
         True
-        >>> result[0]["status"] == "running"  # running row pinned at top by sort key
-        True
+        >>> [e["status"] for e in result]  # running kept, then the newest open row
+        ['open', 'running']
     """
     if len(items) <= cap:
         return items[:]  # under-cap: an unchanged copy, nothing to evict
 
-    pinned_running = [e for e in items if e["status"] == "running"]
-    pinned_blocked = [e for e in items if e["status"] == "blocked"]
-    remainder = [e for e in items if e["status"] not in ("running", "blocked")]
+    groups: list[list[dict[str, Any]]] = [[] for _ in range(_GROUP_COUNT)]
+    for entry in items:
+        groups[_group_of(entry["status"])].append(entry)
 
-    slots_after_pin = cap - len(pinned_running) - len(pinned_blocked)
-    if slots_after_pin < 0:
-        # More pinned rows than cap — include all running, fill blocked up to cap.
-        # Running rows are never evicted even when they alone exceed cap.
-        selected = pinned_running + pinned_blocked[: max(0, cap - len(pinned_running))]
-    else:
-        selected = pinned_running + pinned_blocked + remainder[:slots_after_pin]
+    # Running rows are never evicted, even when they alone exceed cap.
+    selected = list(groups[0])
+    for group in groups[1:]:
+        free = cap - len(selected)
+        if free <= 0:
+            break
+        group.sort(key=lambda e: e["id_sort_key"], reverse=True)
+        selected.extend(group[:free])
 
     # Re-sort by id_sort_key DESC to restore visual sort order within the selected set.
     selected.sort(key=lambda e: e["id_sort_key"], reverse=True)
     return selected
+
+
+#: Groups in the order the cap fills them; an unlisted status is group 3.
+_GROUP_RANK = {
+    "running": 0,
+    "blocked": 1,
+    "needs-operator": 2,
+    "done": 4,
+    "wont-do": 4,
+    "duplicate": 4,
+}
+_UNSETTLED_GROUP = 3
+_GROUP_COUNT = 5
+
+
+def _group_of(status: str) -> int:
+    """Return the fill group (0 first) of one display status."""
+    return _GROUP_RANK.get((status or "").strip().lower(), _UNSETTLED_GROUP)

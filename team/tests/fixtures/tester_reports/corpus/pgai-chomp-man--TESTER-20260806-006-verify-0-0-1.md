@@ -18,7 +18,7 @@ and the entry point starts and runs its event loop cleanly. No bugs, gaps, or
 stale assertions were found. Recommendation: PASS.
 
 ## Environment
-- Host: headless (no DISPLAY), Rocky Linux 9.7
+- Host: headless (no DISPLAY)
 - Python 3.12.12 (meets the 3.12+ requirement)
 - pygame 2.6.1 installed (matches the requirements.txt pin exactly)
 - Worktree at HEAD c162d3c, identical to rc/v0.0.1; git status clean; no stashes.

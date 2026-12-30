@@ -19,7 +19,7 @@
 #
 #   project=<name> dir=priority
 #     PRIORITY-12-example.md  (quarantined 2026-05-17T12:31)
-#     Reason: filename does not match expected pattern (^PRIORITY-[0-9]{4}(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$)
+#     Reason: filename does not match expected pattern (^PRIORITY-(?:[0-9]{4}|[1-9][0-9]{4,5})(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$)
 #
 #   To recover: scripts/recover-rejected.sh --project <name> --file <filename> [--rename NEW]
 #
@@ -33,7 +33,7 @@
 #
 # Environment:
 #   PGAI_AGENT_KANBAN_ROOT_PATH — kanban root (when unset, read from this install's shell-env)
-#   NO_COLOR=1 — suppress ANSI codes
+#   NO_COLOR=1 — suppress ANSI codes (output that is not a terminal is never coloured)
 
 set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
@@ -106,7 +106,8 @@ fi
 # <intake>/.rejected/ directories of every project directory (or only
 # --project), derives each file's reason from its name, and prints the
 # sections above; colour is
-# off when TERM is dumb or NO_COLOR=1. A missing projects/ directory or an
+# used only when stdout is a terminal, TERM is set and not dumb, and
+# NO_COLOR is not 1. A missing projects/ directory or an
 # unknown --project exits 1 with the reason on stderr.
 # ---------------------------------------------------------------------------
 # shellcheck source=lib/pp_run_ops.sh

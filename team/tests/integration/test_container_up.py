@@ -308,6 +308,22 @@ def test_fresh_start_mounts_and_exports_the_resolved_temp_root_creating_it_mode_
     assert stat.S_IMODE(sandbox.temp_root.stat().st_mode) == 0o700
 
 
+def test_fresh_start_mounts_a_registered_projects_dev_tree_outside_the_home_folder(sandbox):
+    tree = sandbox.tmp / "srv" / "checkouts" / "demo"
+    tree.mkdir(parents=True)
+    (sandbox.root / "projects.cfg").write_text("[project:demo]\npriority = 1\n", encoding="utf-8")
+    (sandbox.root / "projects" / "demo").mkdir(parents=True)
+    (sandbox.root / "projects" / "demo" / "project.cfg").write_text(
+        f"[project]\ndev_tree_path = {tree}\n", encoding="utf-8"
+    )
+
+    result = sandbox.up("--mount", "/srv/extra:/extra")
+
+    assert result.returncode == 0, _diagnostic(result)
+    run = sandbox.calls_named("run")[0]
+    assert run[7:-1] == [*_expected_mount_args(sandbox), "-v", f"{tree}:{tree}", "-v", "/srv/extra:/extra"], run
+
+
 def test_scheduler_session_shows_its_output_in_the_pane_and_appends_it_to_the_log(sandbox):
     """The session command, run the way tmux runs it (by sh -c), writes every
     scheduler line to its own stdout (the pane) and appends the same lines to
@@ -348,6 +364,8 @@ def test_unconfirmed_heartbeat_is_reported_non_zero_within_the_bounded_wait(sand
     assert fields["remedy"] == f"tail -n 20 {sandbox.heartbeat_log}"
     assert "'ERROR pseudocron'" in fields["message"] and "'0 jobs loaded'" in fields["message"]
     assert "'0 vars loaded from' is not one" in fields["message"]
+    assert "'pseudocron.already_running'" in fields["message"]
+    assert "'pseudocron.lock_unavailable'" in fields["message"]
     assert len(sandbox.calls_named("run")) == 1
     assert len(sandbox.calls_named("exec tmux")) == 1
 
@@ -361,6 +379,54 @@ def test_heartbeat_from_an_earlier_scheduler_run_does_not_count(sandbox):
     result = sandbox.up("--heartbeat-timeout", "0")
     assert result.returncode == 1, _diagnostic(result)
     assert _contract(result.stderr).get("error") == "container_up.heartbeat_unconfirmed"
+
+
+# A heartbeat stamped after any start: the line another scheduler of the
+# root, outside the container, appends to the shared log.
+_OTHER_SCHEDULERS_HEARTBEAT = "2099-01-01T00:00:00Z fired (minute=00): scripts/wake-batch.sh --agent=pm\n"
+
+
+def test_heartbeat_of_another_scheduler_does_not_confirm_a_refused_start(sandbox):
+    sandbox.heartbeat_log.parent.mkdir(parents=True)
+    sandbox.heartbeat_log.write_text(_OTHER_SCHEDULERS_HEARTBEAT, encoding="utf-8")
+    sandbox.scenario(scheduler={"log": str(sandbox.heartbeat_log), "fires": False, "refused": True})
+
+    result = sandbox.up("--heartbeat-timeout", "2")
+
+    assert result.returncode == 1, _diagnostic(result)
+    assert "is up" not in result.stdout, _diagnostic(result)
+    fields = _contract(result.stderr)
+    assert fields.get("error") == "container_up.heartbeat_unconfirmed", _diagnostic(result)
+    assert "'pseudocron.already_running'" in fields["message"], fields
+    assert "inside the container" in fields["message"], fields
+    # Left running for inspection.
+    assert not {"stop", "rm", "kill"} & set(sandbox.commands()), sandbox.commands()
+    assert sandbox.engine.scenario()["containers"][_NAME]["status"] == "running"
+
+
+def test_heartbeat_with_this_roots_scheduler_running_in_the_container_confirms(sandbox):
+    sandbox.heartbeat_log.parent.mkdir(parents=True)
+    sandbox.heartbeat_log.write_text(_OTHER_SCHEDULERS_HEARTBEAT, encoding="utf-8")
+    sandbox.scenario(scheduler={"log": str(sandbox.heartbeat_log), "fires": False})
+
+    result = sandbox.up("--heartbeat-timeout", "2")
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert "heartbeat confirmed at 2099-01-01T00:00:00" in result.stdout, _diagnostic(result)
+    # One process listing, after the heartbeat was seen.
+    assert sandbox.commands().count("exec ps") == 1, sandbox.commands()
+
+
+def test_container_that_cannot_be_listed_during_the_wait_is_not_called_up(sandbox):
+    sandbox.heartbeat_log.parent.mkdir(parents=True)
+    sandbox.heartbeat_log.write_text(_OTHER_SCHEDULERS_HEARTBEAT, encoding="utf-8")
+    sandbox.scenario(failures={"exec ps": {"exit": 1, "stderr": "Error: container is not running"}})
+
+    result = sandbox.up("--heartbeat-timeout", "2")
+
+    assert result.returncode == 1, _diagnostic(result)
+    assert "is up" not in result.stdout, _diagnostic(result)
+    assert "container is not running" in _contract(result.stderr).get("message", ""), _diagnostic(result)
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +475,85 @@ def test_running_container_without_scheduler_gets_one_scheduler_and_no_run(sandb
     starts = sandbox.calls_named("exec tmux")
     assert len(starts) == 1, sandbox.commands()
     _assert_scheduler_start(starts[0], sandbox)
+
+
+@pytest.mark.parametrize("status", ["running", "exited"])
+def test_container_of_another_install_gets_no_scheduler_and_is_not_removed(sandbox, status):
+    other = sandbox.tmp / "other install"
+    other.mkdir()
+    env = [f"PGAI_AGENT_KANBAN_ROOT_PATH={other}"]
+    sandbox.scenario(containers={_NAME: container(status=status, env=env)})
+
+    result = sandbox.up()
+
+    assert result.returncode == 1, _diagnostic(result)
+    fields = _contract(result.stderr)
+    assert fields.get("error") == "container_up.container_of_another_root", _diagnostic(result)
+    assert str(other) in fields["message"] and "container_name" in fields["message"], fields
+    assert not {"run", "rm", "exec tmux", "exec ps"} & set(sandbox.commands()), sandbox.commands()
+
+    # The remedy runs as printed: the same start under a name of this install's own.
+    _apply_remedy(sandbox, fields["remedy"])
+    runs = sandbox.calls_named("run")
+    assert len(runs) == 1 and runs[0][6] == f"{_NAME}-{sandbox.root.name}", runs
+    assert sandbox.engine.scenario()["containers"][_NAME]["status"] == status
+
+
+def test_stopped_container_of_this_root_is_recreated(sandbox):
+    env = [f"PGAI_AGENT_KANBAN_ROOT_PATH={sandbox.root}"]
+    sandbox.scenario(containers={_NAME: container(status="exited", env=env)})
+    result = sandbox.up()
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert sandbox.calls_named("rm") == [["rm", _NAME]], sandbox.commands()
+    assert len(sandbox.calls_named("run")) == 1, sandbox.commands()
+
+
+def _leftover_session_container(sb: _Sandbox) -> None:
+    """A running container whose scheduler was stopped while a wake it started
+    still runs: the wake (in a session of its own) holds the pipe to the tee
+    of the scheduler's tmux session "pseudocron", which stays open, and no
+    scheduler process is listed."""
+    tee = {"pid": 41, "args": f"tee -a {sb.heartbeat_log}", "session": "pseudocron"}
+    wake = {"pid": 88, "args": f"bash {sb.root}/scripts/wake-batch.sh --agent=coder"}
+    sb.scenario(containers={_NAME: container(processes=[tee, wake])})
+
+
+def test_session_left_open_by_a_stopped_scheduler_is_closed_and_the_scheduler_restarted(sandbox):
+    _leftover_session_container(sandbox)
+
+    result = sandbox.up()
+
+    assert result.returncode == 0, _diagnostic(result)
+    tmux = [argv[argv.index("tmux") + 1] for argv in sandbox.calls_named("exec tmux")]
+    assert tmux == ["new", "kill-session", "new"], sandbox.engine.calls()
+    assert "closing the tmux session 'pseudocron'" in result.stdout, _diagnostic(result)
+    assert "scheduler started in tmux session 'pseudocron'" in result.stdout, _diagnostic(result)
+    assert "heartbeat confirmed" in result.stdout, _diagnostic(result)
+    # The wake that kept the session open goes on.
+    processes = sandbox.engine.scenario()["containers"][_NAME]["processes"]
+    assert any(p["pid"] == 88 for p in processes), processes
+
+
+def test_scheduler_start_failing_for_another_reason_or_twice_is_refused_with_tmuxs_text(sandbox):
+    _leftover_session_container(sandbox)
+    sandbox.scenario(tmux_new_error="duplicate session: pseudocron")
+    twice = sandbox.up("--heartbeat-timeout", "0")
+
+    assert twice.returncode == 1, _diagnostic(twice)
+    fields = _contract(twice.stderr)
+    assert fields.get("error") == "container_up.engine_failed", _diagnostic(twice)
+    assert "duplicate session: pseudocron" in fields["message"], fields
+    tmux = [argv[argv.index("tmux") + 1] for argv in sandbox.calls_named("exec tmux")]
+    assert tmux == ["new", "kill-session", "new"], sandbox.engine.calls()
+
+    sandbox.scenario(containers={_NAME: container()}, tmux_new_error="no server running on /tmp/tmux-0/default")
+    other = sandbox.up("--heartbeat-timeout", "0")
+
+    assert other.returncode == 1, _diagnostic(other)
+    assert "no server running" in _contract(other.stderr).get("message", ""), _diagnostic(other)
+    tmux = [argv[argv.index("tmux") + 1] for argv in sandbox.calls_named("exec tmux")]
+    assert tmux[3:] == ["new"], sandbox.engine.calls()
 
 
 # ---------------------------------------------------------------------------
@@ -492,6 +637,67 @@ def test_cron_refusal_remedy_removes_the_wake_lines_when_run_as_printed(sandbox)
     assert len(sandbox.calls_named("run")) == 1
 
 
+def _documented_crontab(root: pathlib.Path | str) -> str:
+    """The crontab block of docs/OPERATIONS.md ("Crontab convention"): the
+    root in a variable, five wake lines and the sweep line reaching it
+    through ``$PGAI_AGENT_KANBAN_ROOT_PATH``."""
+    var = "$PGAI_AGENT_KANBAN_ROOT_PATH"
+    agents = [("*/2", "pm"), ("*/2", "cm"), ("*/2", "tester"), ("1-59/2", "coder"), ("1-59/2", "writer")]
+    lines = [f"PGAI_AGENT_KANBAN_ROOT_PATH={root}", "PATH=/usr/local/bin:/usr/bin:/bin"]
+    lines += [
+        f"{minute} * * * * {var}/scripts/wake-batch.sh --agent={agent} --sleep=0 >> {var}/logs/cron-{agent}.log 2>&1"
+        for minute, agent in agents
+    ]
+    lines.append(f"30 * * * * {var}/scripts/overwatch-sweep.sh >> {var}/logs/cron-overwatch-sweep.log 2>&1")
+    return "\n".join(lines) + "\n"
+
+
+def test_documented_crontab_naming_the_root_through_a_variable_is_refused_and_removed_as_printed(sandbox):
+    keep = "15 3 * * * /usr/local/bin/backup.sh --nightly"
+    original = _documented_crontab(sandbox.root) + keep + "\n"
+    store = _install_stateful_crontab(sandbox.cron_bin, original)
+
+    refused = sandbox.up()
+
+    assert refused.returncode == 1, _diagnostic(refused)
+    fields = _contract(refused.stderr)
+    assert fields.get("error") == "container_up.host_cron_wake_lines", _diagnostic(refused)
+    assert "5 kanban wake line" in fields["message"], _diagnostic(refused)
+    assert "crontab -e" in fields["message"], _diagnostic(refused)
+    assert sandbox.engine.records() == [], sandbox.commands()
+
+    _apply_remedy(sandbox, fields["remedy"])
+
+    after = store.read_text(encoding="utf-8")
+    assert after.splitlines() == [
+        f"PGAI_AGENT_KANBAN_ROOT_PATH={sandbox.root}",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        keep,
+    ]
+    retried = sandbox.up()
+    assert retried.returncode == 0, _diagnostic(retried)
+    assert len(sandbox.calls_named("run")) == 1
+
+
+def test_variable_shared_with_another_root_leaves_both_roots_lines_and_refuses_again(sandbox):
+    other = sandbox.tmp / "other root"
+    original = _documented_crontab(sandbox.root) + _documented_crontab(other)
+    store = _install_stateful_crontab(sandbox.cron_bin, original)
+    refused = sandbox.up()
+    assert refused.returncode == 1, _diagnostic(refused)
+    fields = _contract(refused.stderr)
+    assert "5 kanban wake line" in fields["message"], _diagnostic(refused)
+
+    _apply_remedy(sandbox, fields["remedy"])
+
+    after = store.read_text(encoding="utf-8")
+    assert lifecycle.crontab_job_lines(after, other) == lifecycle.crontab_job_lines(original, other)
+    again = sandbox.up()
+    assert again.returncode == 1, _diagnostic(again)
+    assert _contract(again.stderr).get("error") == "container_up.host_cron_wake_lines", _diagnostic(again)
+    assert sandbox.engine.records() == [], sandbox.commands()
+
+
 def test_only_another_roots_wake_lines_are_no_refusal(sandbox):
     install_fake_crontab(sandbox.cron_bin, _template_crontab(f"{sandbox.root}-other"))
     result = sandbox.up()
@@ -518,6 +724,45 @@ def test_cron_refusal_remedy_runs_as_printed_for_a_root_holding_a_space_and_a_qu
     assert lifecycle.crontab_job_lines(after, sandbox.root) == [], after
     assert lifecycle.crontab_job_lines(after, other_root) == lifecycle.crontab_job_lines(original, other_root)
     assert keep in after.splitlines()
+
+
+@pytest.mark.parametrize("root_name", ["kanban_root", "kan ban root"], ids=["plain-root", "root-with-a-space"])
+def test_cron_refusal_remedy_removes_quoted_root_and_cd_lines_and_keeps_the_rest(tmp_path, root_name):
+    sandbox = _Sandbox(tmp_path, root_name=root_name)
+    root = sandbox.root
+    removed = [
+        f'* * * * * bash "{root}/scripts/wake-batch.sh" --agent=pm',
+        f'* * * * * bash "{root}"/scripts/wake-batch.sh --agent=pm',
+        f"* * * * * bash '{root}'/scripts/wake-batch.sh --agent=cm",
+        f'* * * * * cd "{root}" && bash scripts/wake-batch.sh --agent=tester',
+        f'* * * * * cd "{root}"; ./scripts/wake.sh coder',
+    ]
+    kept = [
+        f'* * * * * cd "{root}" && ./my-own-job.sh',
+        f'* * * * * bash "{root}-2"/scripts/wake-batch.sh --agent=pm',
+        f'* * * * * cd "{root}-2" && bash scripts/wake-batch.sh --agent=pm',
+        "* * * * * bash scripts/wake-batch.sh --agent=pm",
+        f'#* * * * * bash "{root}"/scripts/wake-batch.sh --agent=pm',
+        f'#* * * * * cd "{root}" && bash scripts/wake-batch.sh --agent=pm',
+    ]
+    if " " not in root_name:
+        removed.append(f"* * * * * cd {root} && bash scripts/wake-batch.sh --agent=writer")
+        kept.append(f"* * * * * cd {root} && ./my-own-job.sh")
+    original = "\n".join(removed + kept) + "\n"
+    assert lifecycle.crontab_wake_lines(original, root) == removed
+    store = _install_stateful_crontab(sandbox.cron_bin, original)
+    refused = sandbox.up()
+    assert refused.returncode == 1, _diagnostic(refused)
+    fields = _contract(refused.stderr)
+    assert fields.get("error") == "container_up.host_cron_wake_lines", _diagnostic(refused)
+    assert sandbox.engine.records() == [], sandbox.commands()
+
+    _apply_remedy(sandbox, fields["remedy"])
+
+    assert store.read_text(encoding="utf-8").splitlines() == kept
+    retried = sandbox.up()
+    assert retried.returncode == 0, _diagnostic(retried)
+    assert len(sandbox.calls_named("run")) == 1
 
 
 # ---------------------------------------------------------------------------

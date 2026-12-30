@@ -8,19 +8,23 @@
 # script's own location.
 #
 # Usage:
-#   docker/build.sh FLAVOR [--tag TAG] [--no-cache] [--engine docker|podman] [--dry-run]
-#                   [--uid N] [--gid N] [--operator-approved]
+#   docker/build.sh FLAVOR [--tag TAG] [--repository NAME] [--no-cache] [--engine docker|podman]
+#                   [--dry-run] [--uid N] [--gid N] [--operator-approved]
 #   docker/build.sh --help
 #
 # FLAVOR is the name of a docker/<flavor>/ directory holding a Dockerfile
 # (debian, rocky9, claude-abliterated today). The pinned provider-CLI
 # versions in docker/cli-versions.env are passed as --build-arg
 # CLAUDE_CODE_VERSION / CODEX_VERSION, and the image is tagged
-# pgai-kanban:<flavor> and pgai-kanban:latest (--tag replaces latest).
+# pgai-kanban:<flavor> and pgai-kanban:latest (--tag replaces latest;
+# --repository replaces pgai-kanban in both, so a test build never lands on
+# the names an operator's own build gives).
 # --uid / --gid build the image's user with that id (--build-arg
-# KANBAN_UID / KANBAN_GID); without them the user keeps the Dockerfile's
-# default id, 1000. Under docker the image's user id must equal the host
-# user's (id -u), or the mounted kanban root is closed to it.
+# KANBAN_UID / KANBAN_GID). Under docker the image's user id must equal the
+# host user's, or the mounted kanban root is closed to it, so without --uid
+# a docker build passes the host user's id (id -u); ids 0 and 1000, and any
+# podman build, keep the Dockerfile's default, 1000. Without --gid the group
+# keeps the default, 1000.
 #
 # The build, the flavor list and the argv come from
 # pgai_agent_kanban.container.image_build (called through pp_run_ops); the
@@ -83,15 +87,21 @@ Options:
   --tag TAG               Tag the image pgai-kanban:TAG instead of
                           pgai-kanban:latest (pgai-kanban:FLAVOR is always
                           added).
+  --repository NAME       Tag into repository NAME instead of pgai-kanban:
+                          NAME:FLAVOR and NAME:latest (or NAME:TAG). A test
+                          build uses it to leave the operator's
+                          pgai-kanban images untouched.
   --no-cache              Build without the engine's layer cache.
   --engine docker|podman  Container engine to build with. Default: when
                           PGAI_AGENT_KANBAN_ROOT_PATH is exported, [docker]
                           docker_exe in that root's kanban.cfg when set;
                           otherwise docker. With the variable unset no
                           kanban.cfg is read.
-  --uid N                 Build the image's user with id N instead of
-                          1000 (--build-arg KANBAN_UID=N). Under docker it
-                          must equal your host user's id: --uid "\$(id -u)".
+  --uid N                 Build the image's user with id N (--build-arg
+                          KANBAN_UID=N). Without it a docker build uses
+                          your host id (id -u), and 1000 when that is 0 or
+                          1000; podman keeps 1000. Give --uid to build for
+                          another user.
   --gid N                 Build the image's group with id N instead of
                           1000 (--build-arg KANBAN_GID=N).
   --dry-run               Print the build command and run nothing.
@@ -128,6 +138,7 @@ _refuse_usage() {
 _ORIGINAL_ARGS=("$@")
 FLAVOR=""
 TAG="latest"
+REPOSITORY=""
 NO_CACHE=0
 ENGINE=""
 DRY_RUN=0
@@ -147,6 +158,13 @@ while [[ $# -gt 0 ]]; do
             ;;
         --tag=*)
             TAG="${1#--tag=}"; _REST_ARGS+=("$1"); shift
+            ;;
+        --repository)
+            [[ $# -ge 2 ]] || _refuse_usage "--repository requires a value (e.g. --repository pgai-kanban-test)"
+            REPOSITORY="$2"; _REST_ARGS+=("$1" "$2"); shift 2
+            ;;
+        --repository=*)
+            REPOSITORY="${1#--repository=}"; _REST_ARGS+=("$1"); shift
             ;;
         --engine)
             [[ $# -ge 2 ]] || _refuse_usage "--engine requires a value: docker or podman"
@@ -235,19 +253,41 @@ fi
 ENGINE="${ENGINE:-docker}"
 
 # ---------------------------------------------------------------------------
+# Under docker the image's user takes the host user's id unless --uid names
+# one: the kanban root is bind-mounted, so an image built for another id
+# cannot open it, and every rebuild (container-build.sh, container-up.sh
+# --rebuild, container-shell.sh --rebuild) comes through here. Ids 0 (no
+# image accepts it) and 1000 (the Dockerfiles' default) add nothing. Podman
+# maps the host user onto the image's user itself, so it keeps the default;
+# the engine is matched by base name because docker_exe may be a path.
+# ---------------------------------------------------------------------------
+if [[ -z "${USER_ID}" ]]; then
+    case "$(basename -- "${ENGINE}")" in
+        podman*) ;;
+        *)
+            _host_uid="$(id -u)"
+            if [[ "${_host_uid}" != "0" && "${_host_uid}" != "1000" ]]; then
+                USER_ID="${_host_uid}"
+            fi
+            ;;
+    esac
+fi
+
+# ---------------------------------------------------------------------------
 # Assemble the build argv (Dockerfile, pinned build args, tags, context)
 # ---------------------------------------------------------------------------
 _build_args_cmd=("${_MODULE}" build-args "${FLAVOR}" --repo-root "${REPO_ROOT}" --tag "${TAG}")
+[[ -n "${REPOSITORY}" ]] && _build_args_cmd+=(--repository "${REPOSITORY}")
 [[ "${NO_CACHE}" -eq 1 ]] && _build_args_cmd+=(--no-cache)
 [[ -n "${USER_ID}" ]] && _build_args_cmd+=(--uid "${USER_ID}")
 [[ -n "${GROUP_ID}" ]] && _build_args_cmd+=(--gid "${GROUP_ID}")
 # The module prints the argv on stdout; on failure it prints nothing there
-# and names the reason (bad --tag, --uid or --gid, missing pin file or key)
+# and names the reason (bad --tag, --repository, --uid or --gid, missing pin file or key)
 # on stderr, which reaches the operator directly, above this script's refusal.
 _args_rc=0
 _args_out="$(pp_run_ops "${_build_args_cmd[@]}")" || _args_rc=$?
 if [[ "${_args_rc}" -eq 2 ]]; then
-    _refuse_usage "an option value is not valid (reason above): --tag '${TAG}'${USER_ID:+ --uid '${USER_ID}'}${GROUP_ID:+ --gid '${GROUP_ID}'}"
+    _refuse_usage "an option value is not valid (reason above): --tag '${TAG}'${REPOSITORY:+ --repository '${REPOSITORY}'}${USER_ID:+ --uid '${USER_ID}'}${GROUP_ID:+ --gid '${GROUP_ID}'}"
 fi
 if [[ "${_args_rc}" -ne 0 ]]; then
     # A build without both pinned CLI versions would not reproduce, so it is

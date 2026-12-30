@@ -118,6 +118,7 @@ __all__ = [
     "OWN_USAGE_PART",
     "RECOVERED_REASON_SUFFIX",
     "TIMESTAMP_FORMAT",
+    "UNPRICED_KEY",
     "UNREADABLE_SUFFIX",
     "WARNING_PREFIX",
     "coerce_elapsed_seconds",
@@ -173,6 +174,11 @@ _TOKEN_COUNT_KEYS = (
     "cache_creation_input_tokens",
     "cache_read_input_tokens",
 )
+
+#: The key a ``model_usage`` entry carries, set to true, when the pricing
+#: table listed no row for its model as its counts were converted from the
+#: flat schema: its ``cost_usd`` of 0.0 is no reported cost.
+UNPRICED_KEY = "unpriced"
 
 
 def coerce_elapsed_seconds(value: int | str) -> int:
@@ -249,15 +255,23 @@ def _warn_stderr(line: str) -> None:
 def _sum_model_usage(existing_mu: dict, new_mu: dict) -> dict:
     """Return *existing_mu* with each *new_mu* entry added to it: a model in
     both has its four token counts and ``cost_usd`` summed, a new model is
-    added with those five fields copied as given (missing ones as 0)."""
+    added with those five fields copied as given (missing ones as 0).
+
+    The ``unpriced`` mark (``UNPRICED_KEY``) is kept: the summed entry
+    carries ``"unpriced": true`` when either side did."""
     fields = _TOKEN_COUNT_KEYS + ("cost_usd",)
     merged = dict(existing_mu)
     for model_name, entry in new_mu.items():
-        if model_name in merged:
-            previous = merged[model_name]
-            merged[model_name] = {key: previous.get(key, 0) + entry.get(key, 0) for key in fields}
+        previous = merged.get(model_name)
+        if previous is not None:
+            summed = {key: previous.get(key, 0) + entry.get(key, 0) for key in fields}
+            unpriced = previous.get(UNPRICED_KEY) is True or entry.get(UNPRICED_KEY) is True
         else:
-            merged[model_name] = {key: entry.get(key, 0) for key in fields}
+            summed = {key: entry.get(key, 0) for key in fields}
+            unpriced = entry.get(UNPRICED_KEY) is True
+        if unpriced:
+            summed[UNPRICED_KEY] = True
+        merged[model_name] = summed
     return merged
 
 
@@ -395,12 +409,21 @@ def _counts_tokens(record: Mapping[str, Any]) -> bool:
     return any(_figure(record.get(key)) for key in _TOKEN_COUNT_KEYS)
 
 
+def _reports_usage(usage: Mapping[str, Any]) -> bool:
+    """True when the usage record *usage* holds a ``model_usage`` map or a non-zero token count;
+    a cost alone, with neither, reports no usage."""
+    return isinstance(usage.get("model_usage"), dict) or _counts_tokens(usage)
+
+
 def _per_model_form(flat: Mapping[str, Any], model: str, provider: str, pricing: Mapping[str, Any]) -> dict:
     """A flat-schema record's top-level token counts in the per-model schema: ``total_cost_usd``
     and a one-entry ``model_usage`` map under *model*.
 
-    The cost is the counts priced from *pricing* (``_table_cost``; 0.0 when
-    it lists no row for *model*). The entry's ``input_tokens`` is the input
+    The cost is the counts priced from *pricing* (``_table_cost``). When it
+    lists no row for *model* the cost is 0.0 and the entry carries
+    ``"unpriced": true`` (``UNPRICED_KEY``), so the token roll-up can name the
+    model, or price the entry once the table lists it, rather than read the
+    0.0 as a reported cost; a priced entry has no such key. The entry's ``input_tokens`` is the input
     not served from cache (``provider_usage.fresh_input_tokens``), the count
     a claude per-model entry carries, so the roll-ups that sum the map read
     the same uncached input for every provider.
@@ -409,8 +432,8 @@ def _per_model_form(flat: Mapping[str, Any], model: str, provider: str, pricing:
     def count(key: str) -> int:
         return int(_figure(flat.get(key)) or 0)
 
-    cost = _table_cost(flat, model, provider, pricing)
-    cost = 0.0 if cost is None else cost
+    priced = _table_cost(flat, model, provider, pricing)
+    cost = 0.0 if priced is None else priced
     entry = {
         "input_tokens": provider_usage.fresh_input_tokens(
             provider, count("input_tokens"), count("cache_read_input_tokens")
@@ -420,6 +443,8 @@ def _per_model_form(flat: Mapping[str, Any], model: str, provider: str, pricing:
         "cache_read_input_tokens": count("cache_read_input_tokens"),
         "cost_usd": cost,
     }
+    if priced is None:
+        entry[UNPRICED_KEY] = True
     return {"total_cost_usd": cost, "model_usage": {model: entry}}
 
 
@@ -548,7 +573,9 @@ def write_tokens_record(
       ``model_usage`` (summed per model with the existing file's).
     * **Flat schema** -- otherwise: ``model``, ``provider``, ``agent``,
       ``rc_version``, the four token counts (summed), ``invocations``,
-      ``elapsed_seconds`` and ``timestamp``.
+      ``elapsed_seconds`` and ``timestamp``. ``model`` is the call's
+      *model*, except that a call reporting no tokens keeps the existing
+      file's ``model``.
 
     The totals sum every call whatever shape each came in, so a task whose
     calls ran on two providers keeps both. When the two shapes meet -- a
@@ -559,10 +586,28 @@ def write_tokens_record(
     file's ``model``), its input counted as the part not served from cache,
     and its cost, added to ``total_cost_usd``, is those counts priced from
     *pricing* the way a codex call's dispatches entry is (0.0 when the table
-    lists no row for the model). The record is then per-model. A task whose
-    calls all ran on one provider keeps its shape: per-model totals that are
-    still empty (a scripted run's, or a failed first call's) are not
-    converted into.
+    lists no row for the model, and the entry is marked ``"unpriced": true``,
+    ``UNPRICED_KEY``, a mark the entry keeps as later calls are summed into
+    it). The record is then per-model. A flat call that reports tokens into
+    a flat file of another model holding tokens converts both sides the
+    same way, so each model keeps its own counts and cost and
+    ``total_cost_usd`` is their sum: one model's tokens are never priced at
+    another's rates. A task whose calls all ran on one model of one provider
+    keeps its shape: per-model totals that are still empty (a scripted
+    run's, or a failed first call's) are not converted into.
+
+    A call that reports no usage -- neither a ``model_usage`` map nor a
+    non-zero token count -- never lowers a file holding per-model totals:
+    the record stays per-model, ``model_usage`` is unchanged and
+    ``total_cost_usd`` grows only by the call's own ``total_cost_usd`` (0
+    when it reports none), for every provider and whether or not the call
+    is marked ``captured: false``. Into a flat file, or into per-model
+    totals that are still empty, such a call merges as the shapes above say.
+    A call with a ``model_usage`` map but no float ``total_cost_usd`` and no
+    top-level token count stays per-model in a file holding per-model
+    totals too: its entries are summed into ``model_usage`` and
+    ``total_cost_usd`` grows by its own ``total_cost_usd`` when that is a
+    number, else by the ``cost_usd`` its entries carry.
 
     A failed call -- *usage* has ``"captured": false`` -- merges like any
     other: its record starts with ``captured: false`` and ``reason`` (the
@@ -672,15 +717,38 @@ def write_tokens_record(
             resolved_pricing.append(_load_pricing(warn) if pricing is None else pricing)
         return resolved_pricing[0]
 
+    flat_model = str(existing.get("model") or model)
     if not per_model and _holds_per_model_totals(existing) and _counts_tokens(usage):
         # A flat call (another provider's) merged into per-model totals: the call in the common shape.
         converted = _per_model_form(usage, model, provider, table())
         new_total_cost, new_model_usage, per_model = converted["total_cost_usd"], converted["model_usage"], True
+    elif not per_model and _is_flat_record(existing) and _counts_tokens(existing) and _counts_tokens(usage) and (
+        flat_model != model
+    ):
+        # A flat call merged into a flat record of another model: both in the per-model shape,
+        # each model's counts priced at its own rates.
+        flat_provider = str(existing.get("provider") or provider)
+        existing = {**existing, **_per_model_form(existing, flat_model, flat_provider, table())}
+        converted = _per_model_form(usage, model, provider, table())
+        new_total_cost, new_model_usage, per_model = converted["total_cost_usd"], converted["model_usage"], True
+    elif not per_model and _holds_per_model_totals(existing) and isinstance(new_model_usage, dict) and (
+        not _counts_tokens(usage)
+    ):
+        # A per-model split with no total cost and no top-level counts stays per-model: its entries are
+        # summed in, and the total grows by its own cost, else by the cost its entries carry.
+        new_model_usage = {name: entry for name, entry in new_model_usage.items() if isinstance(entry, dict)}
+        own_cost = _figure(new_total_cost)
+        if own_cost is None:
+            own_cost = sum(_figure(entry.get("cost_usd")) or 0 for entry in new_model_usage.values())
+        new_total_cost, per_model = own_cost, True
+    elif not per_model and _holds_per_model_totals(existing) and not _reports_usage(usage):
+        # A call that reports no tokens never lowers per-model totals: they stay per-model, and grow by
+        # the call's own cost alone.
+        new_total_cost, new_model_usage, per_model = _figure(usage.get("total_cost_usd")) or 0, {}, True
     elif failed and not per_model and not _is_flat_record(existing):
         new_total_cost, new_model_usage, per_model = 0, {}, True
     elif per_model and _is_flat_record(existing) and _counts_tokens(existing):
         # Per-model totals merged into a flat record (another provider's): the record in the common shape.
-        flat_model = str(existing.get("model") or model)
         flat_provider = str(existing.get("provider") or provider)
         existing = {**existing, **_per_model_form(existing, flat_model, flat_provider, table())}
 
@@ -708,7 +776,11 @@ def write_tokens_record(
             }
         )
     else:
-        record.update({"model": model, "provider": provider, "agent": agent, "rc_version": effective_rc_version})
+        # A call that reports no tokens leaves the record's model as it was.
+        record_model = model if _counts_tokens(usage) else flat_model
+        record.update(
+            {"model": record_model, "provider": provider, "agent": agent, "rc_version": effective_rc_version}
+        )
         for key in _TOKEN_COUNT_KEYS:
             record[key] = existing.get(key, 0) + int(usage.get(key, 0))
         record["invocations"] = existing.get("invocations", 0) + 1

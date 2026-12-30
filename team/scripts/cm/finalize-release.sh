@@ -9,7 +9,9 @@
 #   --project <name>   explicit project name (overrides PGAI_PROJECT_NAME env var)
 #   -y, --yes          Skip the confirmation prompt (non-interactive / CI mode).
 #   VERSION            The version tag to push (e.g. v0.17.1). If omitted, the
-#                      script reads the most recent tag reachable from HEAD on main.
+#                      script reads the newest release tag on local main, whatever
+#                      is checked out (the remote's main when there is no local
+#                      main, or when it holds everything local main does).
 #   --help, -h         print full usage and exit 0
 #
 # Project context resolution (highest to lowest precedence):
@@ -28,12 +30,12 @@
 #      and then runs exactly like push_to_remote=false (Steps 3-5 skipped, no
 #      remote contacted). REPO_ROOT or PGAI_DEV_TREE_PATH in the environment
 #      never makes a project pushable.
-#   1. Resolve the version (from $1 or from the most recent tag on main)
+#   1. Resolve the version (from $1 or from the newest release tag on local main)
 #   2. Confirm the push with the operator (skip with -y)
 #   2b. Safety check: if release-notes/<VERSION>.md has uncommitted WRITER polish
 #       that arrived after cm/release.sh ran, commit both the polish AND a fresh
-#       CHANGELOG.md regeneration together so the CHANGELOG.md on the tagged
-#       commit matches the release notes the tag carries, then move the not-yet-published release tag onto that commit so the tag
+#       CHANGELOG.md regeneration together, and nothing else that is staged,
+#       so the CHANGELOG.md on the tagged commit matches the release notes the tag carries, then move the not-yet-published release tag onto that commit so the tag
 #       carries the polished notes. It refuses, committing nothing, when HEAD is
 #       not the main branch, when the tag is not on main's tip or is already on
 #       the remote (moving it would change a published release), or when the
@@ -53,7 +55,9 @@
 #   5. Optionally create a GitHub release via gh CLI if available and authenticated.
 #      Gated by push_to_remote like Steps 3-4: a GitHub release is a publication,
 #      so with push_to_remote=false gh is never invoked and the step is skipped.
-#      Skipped as well when Step 4 did not put the tag on the remote.
+#      Skipped as well when Step 3 or Step 4 did not put main or the tag on the
+#      remote; the skip line names which (main, the tag or both), and running
+#      the script again once the remote takes them creates the release.
 #   6. Print a summary
 #
 # Prerequisites:
@@ -163,7 +167,9 @@ Arguments:
   --project <name>  project name; overrides PGAI_PROJECT_NAME env var
   -y, --yes         skip the interactive confirmation prompt (CI / scripted use)
   VERSION           version tag to push (e.g. v0.17.1); when omitted the script
-                    reads the most recent tag reachable from HEAD on main
+                    reads the newest release tag on local main, whatever is
+                    checked out (the remote's main when there is no local main,
+                    or when it holds everything local main does)
   --help, -h        print this message and exit 0
 
 Project context resolution (highest to lowest precedence):
@@ -302,28 +308,23 @@ elif [[ "$PP_PUSH_DECISION" == "no-push" ]]; then
 fi
 
 # --- Resolve version from most recent tag on $MAIN_BRANCH if not provided ---
+# The release to publish is the newest release tag on local $MAIN_BRANCH,
+# whatever is checked out: that is the branch Step 3 pushes. The remote's
+# $MAIN_BRANCH is read instead only when the clone has no local
+# $MAIN_BRANCH, or when the remote's holds everything the local one does
+# (nothing on local $MAIN_BRANCH is unpublished). The prefix-aware pattern
+# keeps alias tags (e.g. 'latest') and bare-v ancestors of prefixed lanes out.
 if [[ -z "$VERSION" ]]; then
   echo "No version specified; reading most recent tag on ${MAIN_BRANCH}..."
-  # Ensure we are on $MAIN_BRANCH or can read its tip
-  CURRENT_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  if [[ "$CURRENT_BRANCH" != "$MAIN_BRANCH" ]]; then
-    echo "  Current branch is '$CURRENT_BRANCH'; reading tag from ${REMOTE}/${MAIN_BRANCH}..."
-    VERSION="$(git -C "$REPO_ROOT" describe --tags --match "$_FINALIZE_TAG_PATTERN" --abbrev=0 "${REMOTE}/${MAIN_BRANCH}" 2>/dev/null)" || true
-    if [[ -z "$VERSION" ]]; then
-      # Try local $MAIN_BRANCH ref directly
-      VERSION="$(git -C "$REPO_ROOT" describe --tags --match "$_FINALIZE_TAG_PATTERN" --abbrev=0 "$MAIN_BRANCH" 2>/dev/null)" || true
-    fi
-  else
-    # HEAD is on $MAIN_BRANCH: describe with the prefix-aware tag pattern is
-    # safe here.  This code path only runs when CURRENT_BRANCH == MAIN_BRANCH
-    # (the if-branch above handles the non-main case by targeting
-    # origin/$MAIN_BRANCH or $MAIN_BRANCH directly).  On main, HEAD is the
-    # latest merged commit, so describe walks back to the most recent release
-    # tag matching the project's own tag shape — exactly the released tag.
-    # The pattern prevents alias tags (e.g. 'latest') and bare-v ancestors
-    # from being picked on prefixed lanes.
-    VERSION="$(git -C "$REPO_ROOT" describe --tags --match "$_FINALIZE_TAG_PATTERN" --abbrev=0 HEAD 2>/dev/null)" || true
+  _finalize_local_main="refs/heads/${MAIN_BRANCH}"
+  _finalize_remote_main="refs/remotes/${REMOTE}/${MAIN_BRANCH}"
+  _finalize_version_ref="$_finalize_local_main"
+  if ! git -C "$REPO_ROOT" rev-parse --quiet --verify "${_finalize_local_main}^{commit}" >/dev/null 2>&1 \
+      || git -C "$REPO_ROOT" merge-base --is-ancestor "$_finalize_local_main" "$_finalize_remote_main" 2>/dev/null; then
+    _finalize_version_ref="$_finalize_remote_main"
   fi
+  echo "  Reading the release tag from ${_finalize_version_ref#refs/*/}..."
+  VERSION="$(git -C "$REPO_ROOT" describe --tags --match "$_FINALIZE_TAG_PATTERN" --abbrev=0 "$_finalize_version_ref" 2>/dev/null)" || true
   if [[ -z "$VERSION" ]]; then
     echo "ERROR: Could not determine version from tags on ${MAIN_BRANCH}." >&2
     echo "Pass the version explicitly: scripts/cm/finalize-release.sh <VERSION>" >&2
@@ -414,7 +415,9 @@ else
     echo ""
     echo "[Step 2b] Detected uncommitted WRITER polish for ${VERSION} after scripts/cm/release.sh."
     _polish_patch="$(pgai_temp_dir)/${PROJECT_NAME}-${_BARE_VERSION}-notes-polish.patch"
-    _polish_set_aside="git -C '${REPO_ROOT}' diff -- 'release-notes/${_BARE_VERSION}.md' > '${_polish_patch}' && git -C '${REPO_ROOT}' checkout -- 'release-notes/${_BARE_VERSION}.md' && scripts/cm/finalize-release.sh --project ${PROJECT_NAME} ${VERSION}"
+    # The set-aside diff runs with the user's diff settings off (an external
+    # diff program, colour, no prefix, less context), so git apply takes it back.
+    _polish_set_aside="git -C '${REPO_ROOT}' diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ -U3 -- 'release-notes/${_BARE_VERSION}.md' > '${_polish_patch}' && git -C '${REPO_ROOT}' checkout -- 'release-notes/${_BARE_VERSION}.md' && scripts/cm/finalize-release.sh --project ${PROJECT_NAME} ${VERSION}"
 
     _polish_branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     if [[ "$_polish_branch" != "$MAIN_BRANCH" ]]; then
@@ -477,9 +480,12 @@ else
       # CENSUS-ANCHOR: cm-finalize-release-changelog-render-failed-01
       exit 1
     fi
-    git -C "$REPO_ROOT" add "release-notes/${_BARE_VERSION}.md" "CHANGELOG.md"
-    git -C "$REPO_ROOT" commit -m "Polish release notes for ${VERSION}"
-    git -C "$REPO_ROOT" tag -f "$VERSION" HEAD >/dev/null
+    # --force: an ignore rule of the project may match either file. --only:
+    # the commit holds these two files, and whatever else is staged stays
+    # staged.
+    git -C "$REPO_ROOT" add --force "release-notes/${_BARE_VERSION}.md" "CHANGELOG.md"
+    git -C "$REPO_ROOT" commit --only -m "Polish release notes for ${VERSION}" -- "release-notes/${_BARE_VERSION}.md" "CHANGELOG.md"
+    git -C "$REPO_ROOT" tag --no-sign -f "$VERSION" HEAD >/dev/null
     POLISH_COMMIT_STATUS="committed (with CHANGELOG.md regeneration; tag ${VERSION} moved onto it)"
     echo "  [Step 2b] Polish commit created (release-notes + CHANGELOG.md); local tag ${VERSION} moved onto it ($(git -C "$REPO_ROOT" rev-parse --short HEAD))."
   else
@@ -537,9 +543,16 @@ RELEASE_NOTES_FILE="$REPO_ROOT/release-notes/${_BARE_VERSION}.md"
 if [[ "$_CM_PUSH_TO_REMOTE" != "true" ]]; then
   GH_RELEASE_STATUS="skipped (push_to_remote=false)"
   echo "[push_to_remote=false] skipping GitHub release for ${PROJECT_NAME}: gh release create $VERSION (Step 5)"
-elif [[ "$PUSH_TAG_STATUS" != "yes" ]]; then
-  GH_RELEASE_STATUS="skipped (tag $VERSION is not on ${REMOTE} yet)"
-  echo "[Step 5] tag $VERSION is not on ${REMOTE} yet; skipping GitHub release creation."
+elif [[ "$PUSH_MAIN_STATUS" != "yes" || "$PUSH_TAG_STATUS" != "yes" ]]; then
+  if [[ "$PUSH_MAIN_STATUS" != "yes" && "$PUSH_TAG_STATUS" != "yes" ]]; then
+    _gh_not_pushed="${MAIN_BRANCH} and tag $VERSION are"
+  elif [[ "$PUSH_MAIN_STATUS" != "yes" ]]; then
+    _gh_not_pushed="${MAIN_BRANCH} is"
+  else
+    _gh_not_pushed="tag $VERSION is"
+  fi
+  GH_RELEASE_STATUS="skipped (${_gh_not_pushed} not on ${REMOTE} yet)"
+  echo "[Step 5] ${_gh_not_pushed} not on ${REMOTE} yet; skipping GitHub release creation."
 elif command -v gh >/dev/null 2>&1; then
   if gh auth status >/dev/null 2>&1; then
     echo "[Step 5] Creating GitHub release for $VERSION..."

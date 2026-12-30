@@ -16,7 +16,7 @@
 #       "$(kanban_task_id_pattern)" LIMIT RULE...)" sets it to, prints that
 #       call's stderr, and returns its exit status. LIMIT and RULEs are the
 #       section's (_wake_queue_snapshot_section): pending 1 ' B=,BACKLOG';
-#       waiting 0 'W=*' ' []=WAITING'; blocked 0 'B=BLOCKED'; active 0 'A=*'
+#       waiting 0 'W=,WAITING,BACKLOG,WORKING' ' []=WAITING'; blocked 0 'B=BLOCKED'; active 0 'A=*'
 #       'BW []=DONE,WONT-DO'. Returns 2, naming the four, for any other SECTION.
 #   wake_queue_snapshot_malformed VAR QUEUE MARKER_CLASS
 #       Sets VAR to what VAR="$(_malformed_queue_entries QUEUE MARKER_CLASS
@@ -77,7 +77,7 @@ _wake_queue_snapshot_section() {
   local -n _wqs_at_ref="$1" _wqs_rules_ref="$2"
   case "$3" in
     pending) _wqs_at_ref=0 _wqs_rules_ref=(1 ' B=,BACKLOG') ;;
-    waiting) _wqs_at_ref=1 _wqs_rules_ref=(0 'W=*' ' []=WAITING') ;;
+    waiting) _wqs_at_ref=1 _wqs_rules_ref=(0 'W=,WAITING,BACKLOG,WORKING' ' []=WAITING') ;;
     blocked) _wqs_at_ref=2 _wqs_rules_ref=(0 'B=BLOCKED') ;;
     active) _wqs_at_ref=3 _wqs_rules_ref=(0 'A=*' 'BW []=DONE,WONT-DO') ;;
     malformed-pending) _wqs_at_ref=4 _wqs_rules_ref=() ;;

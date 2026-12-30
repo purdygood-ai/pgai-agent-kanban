@@ -103,6 +103,7 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
+from pgai_agent_kanban.overwatch.ledger import LedgerError, backfill_family_outcome  # noqa: E402
 
 #: Scratch-file prefix for the per-RC JSON writes, so a scratch file left by
 #: a killed process names its writer.
@@ -150,12 +151,12 @@ def write_open_with_attempt(
 
       - attempt:     the retry attempt number within the bundle family (see
                      pgai_agent_kanban.cm.bundle_family.compute_bundle_family)
-      - family_key:  the family identity string, or None when the RC has no
-                     trackable cargo (e.g. operator-authored requirements
-                     with no `## Bundled Items` section)
+      - family_key:  the family identity string, or None when no requirements
+                     file was located for the RC (an operator-authored file
+                     without `## Bundled Items` keys on its own file name)
       - cargo:       the sorted, de-duplicated list of bundled-item
                      basenames that make up the family (empty list when
-                     family_key is None)
+                     the requirements file bundles no items)
 
     write_open() itself is intentionally untouched — its docstring's
     "do NOT change key names or output format" contract still holds for
@@ -198,12 +199,20 @@ def _write_rc_json(path: str, state: dict) -> None:
     )
 
 
-def write_ship(path: str, rc: str, closed_at: str, integration_tests: dict | None = None) -> None:
+def write_ship(
+    path: str,
+    rc: str,
+    closed_at: str,
+    integration_tests: dict | None = None,
+    say=None,
+    warn=None,
+) -> None:
     """Update an existing per-RC release-state JSON with shipped outcome.
 
     Reads the JSON file at *path* (or starts from an empty dict if the file is
     missing or corrupt), merges in the shipped state, and replaces the file
-    with the result atomically.  Prints a status message to stdout on success.
+    with the result atomically.  Prints a status message to stdout on success,
+    or hands it to *say* (one line, no trailing newline) when given.
 
     Key merging rules (mirrors write_cancel, differing only in outcome value):
       - state.setdefault('rc', rc) — rc is only set when not already present
@@ -212,6 +221,14 @@ def write_ship(path: str, rc: str, closed_at: str, integration_tests: dict | Non
       - outcome is set to 'shipped' (not 'cancelled')
       - integration_tests is set when given, and otherwise left as it is
         (kept when present, not added when absent)
+
+    Then the project's auto-resolutions ledger (``auto-resolutions.md``
+    beside ``release-state/``) records the ship: every pending entry whose
+    work this release carried -- its family key, or bugs all in its cargo --
+    reads ``SHIPPED attempt N``, N being the record's own attempt
+    (:func:`close_shipped_ledger_entries`). No ledger, or no such entry,
+    writes nothing; a ledger that cannot be read or written is one warning,
+    and the record stays written.
 
     Args:
         path:      Path to the JSON state file to read and update in-place.
@@ -224,6 +241,9 @@ def write_ship(path: str, rc: str, closed_at: str, integration_tests: dict | Non
                    integration tests that level left out, or None when it
                    could not be taken or no level was reported. A record
                    only: no release decision reads it.
+        say:       Receives the status line instead of stdout (default: print).
+        warn:      Receives the ledger warning, one line with no trailing
+                   newline, instead of stderr.
     """
     try:
         state = json.loads(open(path).read()) if os.path.exists(path) else {}
@@ -236,7 +256,49 @@ def write_ship(path: str, rc: str, closed_at: str, integration_tests: dict | Non
     if integration_tests is not None:
         state["integration_tests"] = integration_tests
     _write_rc_json(path, state)
-    print("  Per-RC release-state JSON updated (shipped): " + path)
+    (say or print)("  Per-RC release-state JSON updated (shipped): " + path)
+    close_shipped_ledger_entries(path, state, warn)
+
+
+def close_shipped_ledger_entries(path: str, state: dict, warn=None) -> list:
+    """Set the auto-resolutions ledger's entries a shipped release carried to ``SHIPPED attempt N``.
+
+    The ledger is ``<project>/auto-resolutions.md``, *path* being
+    ``<project>/release-state/<version>.json``. An entry is carried when it
+    is pending and has the record's ``family_key``, or names at least one
+    bug and every one of them is in the record's ``cargo``; N is the
+    record's ``attempt``. An entry that already has an outcome is left as it
+    is. A record without an attempt, or with neither a family key nor cargo,
+    and a project with no ledger, write nothing.
+
+    Args:
+        path:  The per-RC JSON *state* was written to.
+        state: The shipped record.
+        warn:  Receives the one warning (no trailing newline) when the ledger
+               cannot be read or written; default stderr.
+
+    Returns:
+        The entry ids set to shipped.
+    """
+    ledger = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(path))), "auto-resolutions.md")
+    attempt = state.get("attempt")
+    family_key = state.get("family_key") or None
+    cargo = state.get("cargo") if isinstance(state.get("cargo"), list) else []
+    if not os.path.isfile(ledger) or type(attempt) is not int or not (family_key or cargo):
+        return []
+    outcome = f"SHIPPED attempt {attempt}"
+    try:
+        return backfill_family_outcome(ledger, family_key, outcome, cargo=cargo)
+    except (LedgerError, OSError, ValueError) as exc:
+        line = (
+            f"  WARNING: the auto-resolutions ledger {ledger} was not updated for this ship ({exc}); the release "
+            f"record is written. Its pending entries for this release should read '{outcome}'."
+        )
+        if warn is not None:
+            warn(line)
+        else:
+            sys.stderr.write(line + "\n")
+        return []
 
 
 def write_cancel(path: str, rc: str, closed_at: str, say=None) -> None:

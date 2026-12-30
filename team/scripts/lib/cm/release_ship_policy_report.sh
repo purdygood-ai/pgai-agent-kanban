@@ -82,7 +82,16 @@
 #       task whose Release Version is present but not version-shaped is
 #       reported the same way and never selected — it cannot be tied to any
 #       RC. A Release Version that reads "none" is a task that targets no RC
-#       (a document-workflow task) and is skipped silently.
+#       (a document-workflow task) and is skipped silently. The lookup
+#       reads the project's archived task folders too, so a deleted TESTER
+#       task decides as it did before the delete.
+#
+#   read_ship_policy_tester_task_dir <tasks_dir> <task_id>
+#       Prints the folder of the TESTER task <task_id>: <tasks_dir>/<id>
+#       when that folder exists, else the project's archived folder
+#       (<kanban_root>/archive/<project>/tasks/<id>, where delete.sh moves a
+#       task) when that one exists, else <tasks_dir>/<id>. Works from the ID
+#       alone, as a resumed release has it; no process start. Never fails.
 #
 # Dependencies
 # ------------
@@ -158,10 +167,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/../script_commit_marker.sh"
 #
 # Only findings whose OWN Systemic Risk is "high" are consulted, so an
 # unrelated low-risk finding's Regression value never leaks into the
-# decision. Across every consulted finding, "yes"/"breakage"/"destructive"
-# win over "no"/"none" — any one high-risk finding carrying the stronger
-# value keeps the release from shipping, and an absent/unrecognized value on
-# one finding never downgrades a value another finding already established.
+# decision. Across every consulted finding the worst value wins: "yes" over
+# "unknown" over "no", "breakage"/"destructive" over "unknown" over "none" —
+# any one high-risk finding carrying the stronger value keeps the release
+# from shipping, and a consulted finding whose value is absent/unrecognized
+# counts as "unknown", so another finding's "no"/"none" never clears it.
 # The merge is pgai_agent_kanban.cm.ship_policy_report_inputs.finding_dimensions.
 read_ship_policy_finding_dimensions() {
   local report_path="$1"
@@ -215,6 +225,26 @@ read_ship_policy_tester_lookup() {
     echo "the TESTER-task lookup over ${tasks_dir} failed (exit ${rc}), so whether ${active_rc} has a TESTER task is unknown" >&2
     echo "tester_task_found=unreadable"
   fi
+  return 0
+}
+
+# Helper: the folder of a TESTER task, live else archived (file header).
+# Usage: read_ship_policy_tester_task_dir <tasks_dir> <task_id>
+# The archive is the one beside the live projects/ folder <tasks_dir> sits
+# in (<root>/projects/<project>/tasks -> <root>/archive/<project>/tasks);
+# a <tasks_dir> not of that shape has no archive and reads its own folder.
+read_ship_policy_tester_task_dir() {
+  local tasks_dir="${1%/}" task_id="$2" project root
+  if [[ ! -d "${tasks_dir}/${task_id}" && -n "$task_id" && "$tasks_dir" == */projects/*/tasks ]]; then
+    project="${tasks_dir%/tasks}"
+    root="${project%/projects/*}"
+    project="${project##*/}"
+    if [[ -d "${root}/archive/${project}/tasks/${task_id}" ]]; then
+      printf '%s\n' "${root}/archive/${project}/tasks/${task_id}"
+      return 0
+    fi
+  fi
+  printf '%s\n' "${tasks_dir}/${task_id}"
   return 0
 }
 

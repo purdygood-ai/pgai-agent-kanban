@@ -83,6 +83,10 @@ _launch_remedy() {
         "$1" "$1" "${_IMAGE_TAG}"
 }
 
+# The host command that installs from the current checkout into install.sh's
+# default location and then starts the launcher on that install.
+_INSTALL_THEN_LAUNCH="PGAI_AGENT_KANBAN_ROOT_PATH=${_DEFAULT_INSTALL} ./install.sh --no-system-cron && $(_launch_remedy "${_DEFAULT_INSTALL}")"
+
 # Every refusal below fires before any project is resolved, so it records
 # into no project's refusal ledger: the emitter is called with
 # PGAI_PROJECT_NAME empty. Each exits 1 and its remedy runs on the host.
@@ -91,13 +95,17 @@ _launch_remedy() {
 # Condition 1: PGAI_AGENT_KANBAN_ROOT_PATH names an existing directory this
 # user can read and write.
 #
-# Three faults are told apart. The variable is unset, or the path does not
+# Four faults are told apart. The variable is unset, or the path does not
 # exist in the container: entrypoint.kanban_root_missing. The path exists
 # but this user cannot reach, read or write it -- under docker the image's
 # fixed user id differs from the host user's, so a mode-700 home or the
 # root itself is closed to it: entrypoint.kanban_root_access_denied, naming
 # both numeric ids. A path is "unreachable" rather than absent when an
-# ancestor of it exists and this user cannot search it.
+# ancestor of it exists and this user cannot search it. The root's owner
+# and mode let this user read, write and search it, it can read and search
+# it, and the write is still refused: the mount or file system is
+# read-only (a bind mount given ':ro'), which no mode change can lift:
+# entrypoint.kanban_root_read_only, whose remedy mounts the root writable.
 # ---------------------------------------------------------------------------
 
 # _unsearchable_ancestor PATH: echoes the nearest existing ancestor of PATH
@@ -118,6 +126,35 @@ _unsearchable_ancestor() {
 # _owner_uid PATH: the numeric owner id of PATH, or "unknown".
 _owner_uid() {
     stat -c '%u' -- "$1" 2>/dev/null || ls -nd -- "$1" 2>/dev/null | awk '{ print $3 }' || echo unknown
+}
+
+# _owner_gid PATH: the numeric group id of PATH, or "unknown".
+_owner_gid() {
+    stat -c '%g' -- "$1" 2>/dev/null || ls -nd -- "$1" 2>/dev/null | awk '{ print $4 }' || echo unknown
+}
+
+# _mode_lets_in PATH UID OWNER MODE: succeeds when MODE (PATH's mode as
+# `stat -c %A` prints it, e.g. drwxr-xr-x) grants UID read, write and search
+# permission on PATH. The owner's triplet applies when UID owns PATH, the
+# group's when PATH's group is one of this user's groups, everyone else's
+# otherwise; uid 0 is granted whatever the mode. A MODE that is not a mode
+# string ("unknown") grants nothing.
+_mode_lets_in() {
+    local path="$1" uid="$2" owner="$3" mode="$4" owner_bits group_bits other_bits bits group
+    [[ "${uid}" == 0 ]] && return 0
+    [[ "${mode}" =~ ^.(...)(...)(...) ]] || return 1
+    owner_bits="${BASH_REMATCH[1]}" group_bits="${BASH_REMATCH[2]}" other_bits="${BASH_REMATCH[3]}"
+    if [[ "${owner}" == "${uid}" ]]; then
+        bits="${owner_bits}"
+    else
+        group="$(stat -c '%g' -- "${path}" 2>/dev/null || true)"
+        if [[ -n "${group}" && " $(id -G 2>/dev/null || true) " == *" ${group} "* ]]; then
+            bits="${group_bits}"
+        else
+            bits="${other_bits}"
+        fi
+    fi
+    [[ "${bits}" =~ ^rw[xst]$ ]]
 }
 
 _KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
@@ -141,17 +178,39 @@ if [[ -n "${_DENIED_DIR}" ]]; then
     else
         _what="the kanban root '${_KANBAN_ROOT}' is hidden from this container user (uid ${_uid}), which cannot search the folder '${_DENIED_DIR}' above it"
     fi
-    if [[ "${_owner}" == "${_uid}" ]]; then
+    _error_key="entrypoint.kanban_root_access_denied"
+    if [[ "${_DENIED_DIR}" == "${_KANBAN_ROOT}" && -r "${_KANBAN_ROOT}" && -x "${_KANBAN_ROOT}" ]] \
+        && _mode_lets_in "${_KANBAN_ROOT}" "${_uid}" "${_owner}" "${_mode}"; then
+        _error_key="entrypoint.kanban_root_read_only"
+        _message="entrypoint.sh refused: ${_what}. '${_KANBAN_ROOT}' is owned by uid ${_owner} and its mode ${_mode} lets this user write, yet the write is refused: the kanban root is mounted read-only (a bind mount given ':ro', or a read-only file system). Mount it writable -- the bind mount without ':ro', e.g. --volume $(printf '%q' "${_KANBAN_ROOT}"):$(printf '%q' "${_KANBAN_ROOT}"). Run the remedy on the host, from a pgai-agent-kanban checkout: the launcher mounts the kanban root writable."
+        _remedy="$(_launch_remedy "$(printf '%q' "${_KANBAN_ROOT}")")"
+    elif [[ "${_owner}" == "${_uid}" ]]; then
         _message="entrypoint.sh refused: ${_what}. '${_DENIED_DIR}' is owned by uid ${_owner} (this user) and its mode ${_mode} denies it. Run the remedy on the host to give the owner read, write and search permission."
         _remedy="$(printf 'chmod u+rwx %q' "${_DENIED_DIR}")"
+    elif [[ "${_owner}" == "0" ]]; then
+        # No image is built for uid 0 (docker/build.sh refuses --uid 0), so
+        # the way out is an ordinary host user with an install of its own;
+        # the launch alone would name the folder that was just refused.
+        _message="entrypoint.sh refused: ${_what}. '${_DENIED_DIR}' is owned by root (uid 0, mode ${_mode}). No image is built for root: under docker the image's user id must equal your host user's id, so the container path needs an ordinary host user. Run the remedy on the host as an ordinary user, from a pgai-agent-kanban checkout that user can read: it installs the kanban into that user's home and starts the container on it. A folder of an ordinary user that root wrote goes back to that user with chown -R USER: FOLDER."
+        _remedy="${_INSTALL_THEN_LAUNCH}"
     else
-        _message="entrypoint.sh refused: ${_what}. '${_DENIED_DIR}' is owned by uid ${_owner} (mode ${_mode}). Under docker the image's user id must equal your host user's id (id -u on the host). Two ways out: run the container with podman (kanban.cfg [docker] docker_exe = podman), whose launcher maps your host user onto the image's user; or build the image for uid ${_owner} with docker/build.sh --uid and start it again -- the remedy, run on the host from a pgai-agent-kanban checkout, does that for the debian flavor."
-        _remedy="$(printf 'docker/build.sh debian --uid %q' "${_owner}") && $(_launch_remedy "$(printf '%q' "${_KANBAN_ROOT}")")"
+        # The folder's group goes into the build beside its owner, so files
+        # the container writes keep the owner's group; a group id of 0 or
+        # one that cannot be read is left out, so the remedy still runs.
+        _group="$(_owner_gid "${_DENIED_DIR}")"
+        _ids="uid ${_owner}" _build_ids="$(printf -- '--uid %q' "${_owner}")" _options="--uid"
+        if [[ "${_group}" =~ ^[0-9]+$ && "${_group}" != 0 ]]; then
+            _ids="uid ${_owner} and gid ${_group}" _build_ids+="$(printf -- ' --gid %q' "${_group}")" _options="--uid and --gid"
+        fi
+        _message="entrypoint.sh refused: ${_what}. '${_DENIED_DIR}' is owned by uid ${_owner}, gid ${_group} (mode ${_mode}). Under docker the image's user id must equal your host user's id (id -u on the host). Two ways out: run the container with podman (kanban.cfg [docker] docker_exe = podman), whose launcher maps your host user onto the image's user; or build the image for ${_ids} with docker/build.sh ${_options} and start it again -- the remedy, run on the host from a pgai-agent-kanban checkout, does that for the debian flavor."
+        _remedy="docker/build.sh debian ${_build_ids} && $(_launch_remedy "$(printf '%q' "${_KANBAN_ROOT}")")"
     fi
     # BLOCK-WORTHY: invariant by design -- the launcher's mount contract;
     # a root this user cannot write fails on the first write of any shell
-    # or scheduler started in it, so nothing is started.
-    PGAI_PROJECT_NAME="" pgai_emit_error_contract "entrypoint.kanban_root_access_denied" "${_message}" "${_remedy}"
+    # or scheduler started in it, so nothing is started. One site, two keys:
+    # entrypoint.kanban_root_access_denied (mode or ownership) and
+    # entrypoint.kanban_root_read_only (a read-only mount).
+    PGAI_PROJECT_NAME="" pgai_emit_error_contract "${_error_key}" "${_message}" "${_remedy}"
     # CENSUS-ANCHOR: entrypoint-kanban-root-access-01
     exit 1
 fi
@@ -199,15 +258,14 @@ fi
 # commands in docs/docker.md resolve.
 # ---------------------------------------------------------------------------
 if [[ ! -e "${_KANBAN_ROOT}/scripts/pseudocron.py" ]]; then
-    _install_then_launch="PGAI_AGENT_KANBAN_ROOT_PATH=${_DEFAULT_INSTALL} ./install.sh --no-system-cron && $(_launch_remedy "${_DEFAULT_INSTALL}")"
     if [[ -d "${_KANBAN_ROOT}/team/scripts" ]]; then
         _error_key="entrypoint.root_is_checkout"
         _message="entrypoint.sh refused: '${_KANBAN_ROOT}' looks like a raw repository checkout, not an install.sh-populated kanban install: helpers were found at team/scripts/ (checkout layout) instead of scripts/ (install layout, e.g. scripts/pseudocron.py). Run the remedy on the host: it installs from this checkout into install.sh's default location and mounts that install instead of the checkout."
-        _remedy="$(printf 'cd %q' "${_KANBAN_ROOT}") && ${_install_then_launch}"
+        _remedy="$(printf 'cd %q' "${_KANBAN_ROOT}") && ${_INSTALL_THEN_LAUNCH}"
     else
         _error_key="entrypoint.root_not_install"
         _message="entrypoint.sh refused: '${_KANBAN_ROOT}' is not an install.sh-populated kanban install: scripts/pseudocron.py is missing. Run the remedy on the host, from a pgai-agent-kanban checkout: it installs into install.sh's default location and mounts that install instead."
-        _remedy="${_install_then_launch}"
+        _remedy="${_INSTALL_THEN_LAUNCH}"
     fi
     # BLOCK-WORTHY: invariant by design -- the launcher's mount contract;
     # a checkout or a non-install has none of the install-layout helpers

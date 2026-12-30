@@ -58,6 +58,7 @@ import sys
 
 import pytest
 
+from pgai_agent_kanban.lib.sandbox_env import LIVE_NAMES
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
@@ -343,3 +344,52 @@ def test_capture_leaves_no_dashboard_state_in_the_tree_it_runs_from(
             f"--capture wrote into the pre-existing {state_dir}; the board render must keep "
             f"its dashboard state in the harness's scratch root.\nadded: {sorted((after or set()) - before)}"
         )
+
+
+def _tree_snapshot(tree: pathlib.Path) -> dict[str, bytes | None]:
+    """Every path under *tree* with a file's bytes (None for a folder)."""
+    return {
+        str(path.relative_to(tree)): (path.read_bytes() if path.is_file() else None)
+        for path in sorted(tree.rglob("*"))
+    }
+
+
+def test_a_compare_with_every_live_name_exported_elsewhere_is_clean_and_touches_none_of_them(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The harness's child commands start with every live name removed.
+
+    Each live name the invoking shell exports points at a stand-in live
+    install outside the harness's throwaway roots: a folder for a path name,
+    an existing stop file for STOP_FILE (which halts any wake that honours
+    it), a release-state file naming an open RC for PGAI_RELEASE_STATE_PATH.
+    A child that inherited any of them would act on that tree or capture
+    different bytes; the compare must stay clean and the stand-in tree must
+    be byte-for-byte what it was.
+    """
+    temp_root = tmp_path / "pgai_kanban_tmp"
+    temp_root.mkdir()
+    outside = tmp_path / "live-install"
+    outside.mkdir()
+    exported: dict[str, str] = {}
+    for name in LIVE_NAMES:
+        target = outside / name
+        if name == "STOP_FILE":
+            target.write_text("stop\n", encoding="utf-8")
+        elif name == "PGAI_RELEASE_STATE_PATH":
+            target.write_text("# Release State\n\n## Active RC\nv9.9.9\n", encoding="utf-8")
+        elif name == "STOP_FILE_SOURCE":
+            exported[name] = "env"
+            continue
+        else:
+            target.mkdir()
+        exported[name] = str(target)
+    before = _tree_snapshot(outside)
+
+    result = _run_harness(["--compare", str(tmp_path / "compare-live-names")], temp_root=temp_root, extra_env=exported)
+
+    assert result.returncode == 0, (
+        f"Expected a clean compare with every live name exported outside the harness's roots.\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    assert _tree_snapshot(outside) == before, f"The harness changed the tree its inherited live names point at: {outside}"

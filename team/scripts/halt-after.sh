@@ -119,8 +119,9 @@ _halt_after_cmd="$(_pp_shell_quote "${KANBAN_ROOT}/scripts/halt-after.sh")"
 _until_raw="$(operator_args_get until)"
 _key_raw="$(operator_args_get key)"
 
-# --- Refuse --until combined with any non-rc scope ---
-if [[ -n "${_until_raw}" && -n "${_key_raw}" ]]; then
+# --- Refuse --until combined with any non-rc scope. "Given" is asked of the
+#     parser, not read from the value: an empty --until is still a --until. ---
+if argparse_has until && [[ -n "${_key_raw}" ]]; then
     _key_lower="${_key_raw,,}"
     if [[ "${_key_lower}" != "rc" ]]; then
         # BLOCK-WORTHY (docs/blocking-site-census.md): --until names a
@@ -129,10 +130,24 @@ if [[ -n "${_until_raw}" && -n "${_key_raw}" ]]; then
         # bind to. Honouring the flag here would mean either silently
         # ignoring --until or silently promoting the scope to rc, and both
         # reinterpret the operator's arm request instead of obeying it.
+        # With a project named (--project, else $PGAI_PROJECT_NAME) both
+        # remedy commands carry what the operator gave -- the project, the
+        # key and the --until value as typed -- so each runs as printed.
+        # With none, the message names both ways out and the remedy is the
+        # key's own drain for the only registered project, else --help.
+        _mismatch_project="$(operator_args_project)"
+        _mismatch_message="halt-after.sh: --until targets a release boundary; scope '${_key_raw}' has none."
+        if [[ -n "${_mismatch_project}" ]]; then
+            _mismatch_project_arg="$(_pp_shell_quote "${_mismatch_project}")"
+            _mismatch_remedy="Drop --until to arm the ${_key_raw} scope's own drain (${_halt_after_cmd} --project ${_mismatch_project_arg} --key $(_pp_shell_quote "${_key_raw}")), or drop --key ${_key_raw} to arm the versioned rc scope (${_halt_after_cmd} --project ${_mismatch_project_arg} --until $(_pp_shell_quote "${_until_raw}"))."
+        else
+            _mismatch_message+=" Drop --until to arm the ${_key_raw} scope's own drain, or drop --key ${_key_raw} to arm the versioned rc scope, and name the project.$(pp_registered_projects_note)"
+            _mismatch_remedy="$(pp_remedy_project writes "" "${_halt_after_cmd}" --project '{project}' --key "$(_pp_shell_quote "${_key_raw}")")"
+        fi
         pgai_emit_error_contract \
             "halt-after.until_scope_mismatch" \
-            "halt-after.sh: --until targets a release boundary; scope '${_key_raw}' has none." \
-            "Drop --until to arm the ${_key_raw} scope's own drain (${_halt_after_cmd} --key $(_pp_shell_quote "${_key_raw}")), or drop --key ${_key_raw} to arm the versioned rc scope (${_halt_after_cmd} --project your-project --until vX.Y.Z)."
+            "${_mismatch_message}" \
+            "${_mismatch_remedy}"
         # CENSUS-ANCHOR: halt-after-until-scope-mismatch-01
         exit 1
     fi
@@ -147,8 +162,8 @@ if [[ -z "${_project_raw}" ]]; then
     # to, an invariant-by-design stop rather than a judgement call.
     pgai_emit_error_contract \
         "halt-after.project_required" \
-        "halt-after.sh: no project named -- the HALT-AFTER sentinel is always per-project." \
-        "Set \$PGAI_PROJECT_NAME to a project registered in projects.cfg, or pass --project directly, e.g. ${_halt_after_cmd} --project your-project."
+        "halt-after.sh: no project named -- the HALT-AFTER sentinel is always per-project. Pass --project or set \$PGAI_PROJECT_NAME.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project writes "" "${_halt_after_cmd}" --project '{project}')"
     # CENSUS-ANCHOR: halt-after-project-required-01
     exit 1
 fi
@@ -156,9 +171,10 @@ fi
 # --- Validate a supplied --until value at write time, the earlier of the
 #     two validation points: a malformed target is refused before it ever
 #     reaches disk. Normalise an optional leading 'v'/'V', matching
-#     defer.sh. ---
+#     defer.sh. A --until given with an empty value is malformed, never
+#     read as no --until. ---
 _until_normalised=""
-if [[ -n "${_until_raw}" ]]; then
+if argparse_has until; then
     _until_normalised="${_until_raw#v}"
     _until_normalised="${_until_normalised#V}"
     _until_normalised="v${_until_normalised}"
@@ -190,6 +206,17 @@ fi
 
 # --- Resolve project root path ---
 _project_root="$(pp_project_root "${_project}")" || exit 1
+
+# --- The python3 check, on its own ahead of the arm: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never this script's own failure line below. ---
+if ! pp_python_check pgai_agent_kanban.ops; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the arm runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and no HALT-AFTER was written.
+    # CENSUS-ANCHOR: halt-after-python-too-old-01
+    exit 1
+fi
 
 # --- Render the token for the arm confirmation through the one shared
 #     "until vX.Y.Z" definition (pgai_agent_kanban.halt_after.token.

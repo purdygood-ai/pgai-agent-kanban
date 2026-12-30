@@ -55,11 +55,13 @@
 #   pp_load_config    [name]  — reads project.cfg (INI) and exports PP_* vars
 #   pp_queue_path     [name] <agent> — path to the agent's backlog queue file
 #   pp_verbose_mode   [name]  — echoes 'true' or 'false' from [debug] verbose_mode;
-#                               default 'false' when absent
+#                               default 'false' when absent or blank; any other
+#                               value refused on stderr and read 'false'
 #   pp_verbose_agents [name]  — echoes comma-separated agents list from [debug] verbose_agents;
 #                               default 'pm,coder,writer,tester,cm' when absent
 #   pp_reasoning_trace [name] — echoes 'true' or 'false' from [training] reasoning_trace;
-#                               default 'false' when absent
+#                               default 'false' when absent or blank; any other
+#                               value refused on stderr and read 'false'
 #   pp_training_agents [name] — echoes comma-separated agents list from [training] training_agents;
 #                               default '' (empty string) when absent
 #   pp_targeted_test_command [name] — echoes [testing] targeted_test_command, the
@@ -84,11 +86,18 @@
 #                               dev_tree_path and does not set push_to_remote =
 #                               false; 'false' otherwise, unresolved included
 #   pp_push_policy <name> <site-tag> — the same decision for a CM release
-#                               entry point: sets PP_PUSH_DECISION and
-#                               PP_PUSH_TO_REMOTE, and logs one
+#                               entry point: sets PP_PUSH_DECISION,
+#                               PP_PUSH_TO_REMOTE and, for a refused
+#                               push_to_remote, PP_PUSH_REFUSED_VALUE; logs one
 #                               skipped-unresolved-project line when unresolved
+#   pp_hook_flag <value> <key> <cfg_file> <reads_as> <meaning> [name] [section]
+#                               — echoes 'true' or 'false' for a project.cfg
+#                               boolean ([hooks] unless [section] names another):
+#                               true and false as written, blank 'false', any
+#                               other value refused on stderr and read as <reads_as>
 #   pp_hook_required  [name] <phase> — echoes 'true' or 'false' from [hooks]
-#                               cm_release_<phase>_hook_required; default 'false' when absent.
+#                               cm_release_<phase>_hook_required; default 'false' when
+#                               absent or blank; any other value refused, read 'true'.
 #                               <phase>: pre-squash | pre-tag | post-tag
 #   validate_branch_prefix <value> — returns 0 for valid prefix (empty or [a-zA-Z0-9_-]+);
 #                               returns non-zero and prints error for unsafe characters
@@ -162,12 +171,12 @@
 #   pp_verify_project [name]  — whether OVERWATCH still checks this
 #                               project's README: project.cfg [project]
 #                               verify_project, per-project only (no
-#                               kanban.cfg tier). Line 1 of stdout is
-#                               "true" or "false": false reads false;
-#                               absent, blank or any other value reads
-#                               true. An unrecognized value adds a line 2,
-#                               a warning clause naming it. Never refuses:
-#                               status 0 unless no project is named.
+#                               kanban.cfg tier). Prints "true" or
+#                               "false": false reads false; absent or
+#                               blank reads true. Any other value is
+#                               refused dual-channel on stderr naming
+#                               the value and the file, and reads true.
+#                               Status 0 unless no project is named.
 #   pp_stale_lock_reap_after_wake_periods [name]  — the stale-lock reap
 #                               threshold, in wake periods: project.cfg
 #                               [locks] stale_lock_reap_after_wake_periods
@@ -585,7 +594,8 @@ pp_dev_tree_path() {
 # Echoes nothing when no tier names one. This is the repository the wake
 # makes the project's worktrees and feature branches in; a reader of state
 # only the project's own repository holds (release tags, RC branches) calls
-# pp_dev_tree_path instead. The Python twin is
+# pp_dev_tree_path instead, and reads nothing when it is empty -- as
+# discovery_compute_next_patch's release-tag check does. The Python twin is
 # pgai_agent_kanban.lib.dev_tree.resolve_dev_tree.
 #
 # A fallback to the global tier is reported on stderr, once per shell for
@@ -711,6 +721,66 @@ _pp_shell_quote() {
 }
 
 # ---------------------------------------------------------------------------
+# pp_remedy_project <reads|writes> <given> <command> [arg...]
+#
+# Echoes the remedy of a refusal over a missing project, a line that runs as
+# printed on this install. <command> and each <arg> come already quoted for a
+# shell; an <arg> of exactly {project} is where the project goes.
+#   - <given> non-empty: the project the caller named, used as given;
+#   - one project registered: that project;
+#   - several, and the line only reads or previews (reads): the first one;
+#   - several, and the line writes (writes): "<command> --help", so a pasted
+#     remedy changes no project;
+#   - none: the installed create-project.sh --help (no kanban root: the
+#     command's own --help).
+# Never picks a project to act on: it only words the remedy. projects.cfg is
+# read only when this is called, which is only when a command refuses.
+# ---------------------------------------------------------------------------
+pp_remedy_project() {
+    local kind="$1" given="$2" command="$3" root name="" arg line
+    shift 3
+    if [[ -n "$given" ]]; then
+        name="$given"
+    elif root="$(_pp_kanban_root 2>/dev/null)"; then
+        local -a names=()
+        mapfile -t names < <(_pp_registered_project_names "${root}/projects.cfg" 2>/dev/null)
+        if [[ ${#names[@]} -eq 0 ]]; then
+            printf '%s --help\n' "$(_pp_shell_quote "${root}/scripts/create-project.sh")"
+            return 0
+        fi
+        [[ ${#names[@]} -eq 1 || "$kind" == "reads" ]] && name="${names[0]}"
+    fi
+    if [[ -z "$name" ]]; then
+        printf '%s --help\n' "$command"
+        return 0
+    fi
+    line="$command"
+    for arg in "$@"; do
+        [[ "$arg" == "{project}" ]] && arg="$(_pp_shell_quote "$name")"
+        line+=" ${arg}"
+    done
+    printf '%s\n' "$line"
+}
+
+# ---------------------------------------------------------------------------
+# pp_registered_projects_note [given]
+#
+# Echoes " Registered projects: a, b." -- the sentence a refusal over a
+# missing project adds to its message -- when two or more projects are
+# registered and the caller named none (<given> empty); echoes nothing
+# otherwise. Pairs with pp_remedy_project.
+# ---------------------------------------------------------------------------
+pp_registered_projects_note() {
+    local root
+    [[ -z "${1:-}" ]] || return 0
+    root="$(_pp_kanban_root 2>/dev/null)" || return 0
+    local -a names=()
+    mapfile -t names < <(_pp_registered_project_names "${root}/projects.cfg" 2>/dev/null)
+    [[ ${#names[@]} -ge 2 ]] && printf ' Registered projects: %s.\n' "$(_pp_join_names "${names[@]}")"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # pp_resolve_project_name [name]
 #
 # Resolves a project name by exact match, then by unambiguous prefix,
@@ -744,6 +814,8 @@ _pp_shell_quote() {
 #   - projects.cfg exists but no registered project matches the given name
 #     or prefix (not-found);
 #   - two or more registered projects share the given prefix (ambiguous).
+# Neither refusal is recorded in any project's refusal ledger: no project
+# resolved, and an inherited PGAI_PROJECT_NAME names an unrelated one.
 # ---------------------------------------------------------------------------
 pp_resolve_project_name() {
     local candidate
@@ -809,7 +881,9 @@ pp_resolve_project_name() {
         else
             _pp_remedy="Check the project name against projects.cfg (registered: $(_pp_join_names "${_pp_names[@]}"))."
         fi
-        pgai_emit_error_contract \
+        # No project resolved, so the refusal records under none: an
+        # inherited PGAI_PROJECT_NAME names an unrelated project.
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract \
             "project_resolve.not_found" \
             "pp_resolve_project_name: no project matches '${candidate}' in ${cfg}." \
             "${_pp_remedy}"
@@ -820,8 +894,9 @@ pp_resolve_project_name() {
     # BLOCK-WORTHY (docs/blocking-site-census.md): two or more registered
     # projects share this prefix — picking one silently would risk operating
     # on the wrong project's data, so this refuses and names both rather
-    # than guessing.
-    pgai_emit_error_contract \
+    # than guessing. No single project resolved, so the refusal records
+    # under none, never the inherited PGAI_PROJECT_NAME.
+    PGAI_PROJECT_NAME="" pgai_emit_error_contract \
         "project_resolve.ambiguous" \
         "pp_resolve_project_name: '${candidate}' matches multiple registered projects: $(_pp_join_names "${_pp_matches[@]}")." \
         "Re-run with a longer, unambiguous prefix or the full name, e.g. --project ${_pp_matches[0]}."
@@ -1761,24 +1836,24 @@ pp_block_triage() {
 # project.cfg [project] verify_project (or the bare key in a legacy
 # PROJECT.cfg). The key is per-project only; kanban.cfg is never read.
 #
-# Output (stdout):
-#   line 1  "true" or "false". Only the exact value false reads false;
-#           absent, blank, no project.cfg at all, or any other value reads
-#           true, so a project is checked until its README has passed.
-#   line 2  present only for a value other than true or false: one warning
-#           clause naming the value, the file and the accepted set, which
-#           the caller appends to its own sweep line.
+# Output (stdout): one line, "true" or "false". Only the exact value false
+# reads false; true, absent, blank or no project.cfg at all reads true, so a
+# project is checked until its README has passed.
 #
-# Never refuses a value: the check this flag drives only reports, so a bad
-# value is narrated rather than stopping anything. Returns 0 always, except
-# 1 when no project name can be resolved (pp_require_project_context).
+# Accepted values: true and false, exactly. Any other value (True, on, yes)
+# is refused: the dual-channel error project_paths.verify_project.not_a_boolean
+# goes to stderr, naming the key, the value and the file, with a sed remedy
+# that writes true; the value reads true, so the README check still runs.
+# The check this flag drives only reports, so a refused value stops nothing.
+# Returns 0 always, except 1 when no project name can be resolved
+# (pp_require_project_context).
 #
 # Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then error.
 #
 # Example:
 #   pp_verify_project "pgai-agent-kanban"   # -> 'true'  (key absent)
 #   pp_verify_project "checked-project"     # -> 'false' (verify_project = false)
-#   { read -r flag; read -r warning; } < <(pp_verify_project "$name")
+#   flag="$(pp_verify_project "$name")"     # a refusal stays on stderr
 # ---------------------------------------------------------------------------
 pp_verify_project() {
     local name
@@ -1801,8 +1876,19 @@ pp_verify_project() {
             echo "true"
             ;;
         *)
+            # A legacy PROJECT.cfg is bash key=value, so its line has no spaces.
+            local assign="verify_project = true"
+            [[ "${cfg_file##*/}" != "PROJECT.cfg" ]] || assign="verify_project=true"
+            # CONVERT (docs/blocking-site-census.md): the refused value reads
+            # true, so the README check, which only reports, still runs and
+            # the sweep goes on.
+            # CENSUS-ANCHOR: verify-project-not-a-boolean-01
+            pgai_emit_error_contract \
+                "project_paths.verify_project.not_a_boolean" \
+                "pp_verify_project: [project] verify_project in ${cfg_file} is '${raw}', which is not an accepted value; it must be true or false ('True', 'on' and 'yes' are not accepted spellings), so it reads as true and the project README is checked." \
+                "sed -i 's/^[[:space:]]*verify_project[[:space:]]*=.*/${assign}/' \"${cfg_file}\"" \
+                "$name" || true
             echo "true"
-            echo "verify_project = '${raw}' in ${cfg_file} is not true|false; read as true"
             ;;
     esac
     return 0
@@ -2073,8 +2159,9 @@ pp_workflow_type() {
 # ---------------------------------------------------------------------------
 # pp_verbose_mode [name]
 # Echoes 'true' when the named project has [debug] verbose_mode = true in
-# project.cfg; echoes 'false' otherwise (absent section, absent key, or any
-# value other than the string 'true').
+# project.cfg; echoes 'false' otherwise (absent section, absent key, blank
+# value). Any other value ('True', 'yes', 'on', 'False') is refused on stderr
+# by pp_hook_flag, with a sed line that writes false, and reads 'false'.
 #
 # Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then error.
 #
@@ -2099,12 +2186,10 @@ pp_verbose_mode() {
     local raw
     raw="$(_pp_read_cfg_key "$cfg_file" debug verbose_mode "")"
 
-    # Only the exact string 'true' enables verbose mode; everything else is false.
-    if [[ "$raw" == "true" ]]; then
-        echo "true"
-    else
-        echo "false"
-    fi
+    # true and false as written, blank false; any other word is refused and
+    # reads false. Called directly, not in a subshell: no process is started.
+    pp_hook_flag "$raw" verbose_mode "$cfg_file" false \
+        "debug output stays off; true is the word that turns it on" "$name" debug
 }
 
 # ---------------------------------------------------------------------------
@@ -2151,8 +2236,9 @@ pp_verbose_agents() {
 # ---------------------------------------------------------------------------
 # pp_reasoning_trace [name]
 # Echoes 'true' when the named project has [training] reasoning_trace = true in
-# project.cfg; echoes 'false' otherwise (absent section, absent key, or any
-# value other than the string 'true').
+# project.cfg; echoes 'false' otherwise (absent section, absent key, blank
+# value). Any other value ('True', 'yes', 'on', 'False') is refused on stderr
+# by pp_hook_flag, with a sed line that writes false, and reads 'false'.
 #
 # Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then error.
 #
@@ -2177,12 +2263,10 @@ pp_reasoning_trace() {
     local raw
     raw="$(_pp_read_cfg_key "$cfg_file" training reasoning_trace "")"
 
-    # Only the exact string 'true' enables reasoning trace; everything else is false.
-    if [[ "$raw" == "true" ]]; then
-        echo "true"
-    else
-        echo "false"
-    fi
+    # true and false as written, blank false; any other word is refused and
+    # reads false. Called directly, not in a subshell: no process is started.
+    pp_hook_flag "$raw" reasoning_trace "$cfg_file" false \
+        "no task notes are written; true is the word that turns them on" "$name" training
 }
 
 # ---------------------------------------------------------------------------
@@ -2478,11 +2562,13 @@ _pp_load_push_decision() {
 # 'false' (nothing to resolve, so nothing to push).
 #
 # Answers:
-#   - Resolved project, [project] push_to_remote absent, blank, 'true' or any
-#     value other than the exact string 'false' -> 'true' (the default for a
-#     real registered project is unchanged). One surrounding double quote is
-#     stripped from each side before the comparison.
+#   - Resolved project, [project] push_to_remote absent, blank or 'true'
+#     -> 'true' (the default for a real registered project is unchanged).
+#     One surrounding double quote is stripped from each side before the
+#     comparison.
 #   - Resolved project, push_to_remote = false -> 'false'.
+#   - Resolved project, any other value ('True', 'on', 'yes') -> 'false',
+#     with the resolver's refusal on stderr.
 #   - Unresolved project (unregistered, no project config, no dev_tree_path),
 #     no project context, no resolvable kanban root (_pp_kanban_root), or a
 #     resolver that cannot run
@@ -2517,6 +2603,12 @@ pp_push_to_remote() {
 #   PP_PUSH_DECISION    push | no-push | unresolved (see push_decision.sh)
 #   PP_PUSH_TO_REMOTE   'true' only for push; 'false' for no-push and
 #                       unresolved, so the site takes its local-only path
+#   PP_PUSH_REFUSED_VALUE  "" unless push_to_remote was refused (neither
+#                       true nor false), then the value as written in
+#                       PP_PUSH_CFG_FILE, one surrounding double quote
+#                       stripped from each side; PP_PUSH_REFUSAL holds the
+#                       refusal's message. A release that skips its push on
+#                       it tells the operator (release_close.sh, Step 14).
 # For an unresolved project it also prints, on stdout, exactly one line:
 #   <site-tag> skipped-unresolved-project: project '<name>': missing <piece>: <detail>; nothing pushed and no remote contacted
 # -- the status token and 'missing <piece>' shape check-push-lag.sh and
@@ -2530,18 +2622,27 @@ pp_push_to_remote() {
 #   _CM_PUSH_TO_REMOTE="$PP_PUSH_TO_REMOTE"
 # ---------------------------------------------------------------------------
 pp_push_policy() {
-    local name="${1:-}" tag="${2:-}"
+    local name="${1:-}" tag="${2:-}" value
     PP_PUSH_TO_REMOTE="false"
+    PP_PUSH_REFUSED_VALUE=""
     if _pp_load_push_decision; then
         pp_push_decision "$name"
     else
         PP_PUSH_DECISION="unresolved"
+        PP_PUSH_REFUSAL=""
         PP_PUSH_STATUS_LINE="skipped-unresolved-project: project '${name}': missing resolver: ${_PP_LIB_DIR}/push_decision.sh does not exist; nothing pushed and no remote contacted"
     fi
     if [[ "$PP_PUSH_DECISION" == "push" ]]; then
         PP_PUSH_TO_REMOTE="true"
     elif [[ "$PP_PUSH_DECISION" != "no-push" ]]; then
         echo "${tag:+${tag} }${PP_PUSH_STATUS_LINE}"
+    fi
+    # The resolver's answer carries the refusal's message, not the value;
+    # read the value again, only on a refusal, as the resolver read it.
+    if [[ -n "${PP_PUSH_REFUSAL:-}" && -n "${PP_PUSH_CFG_FILE:-}" ]]; then
+        value="$(_pp_read_cfg_key "$PP_PUSH_CFG_FILE" project push_to_remote "")"
+        value="${value#\"}"
+        PP_PUSH_REFUSED_VALUE="${value%\"}"
     fi
     return 0
 }
@@ -2878,7 +2979,9 @@ pp_project_halted() {
 # PP_TEMP_DIR resolution:
 #   Reads [project] temp_dir from project.cfg (or temp_dir= from PROJECT.cfg).
 #   When temp_dir is absent or empty, defaults to "projects/<project_name>"
-#   (per-project subtree so cleanup of one project cannot reach another).
+#   (per-project subtree so cleanup of one project cannot reach another), or
+#   "projects/<project_name>@<hash>" when another install's project of the
+#   same name owns that folder (pgai_project_temp_path_into in temp.sh).
 #   The exported PP_TEMP_DIR is the ABSOLUTE path:
 #     $(pgai_temp_dir)/<temp_dir>
 #   This ensures all per-project transient files land under one predictable
@@ -2983,8 +3086,11 @@ pp_load_config() {
     # Echoes the absolute path: <framework_temp_root>/<temp_dir>
     #
     # Default layout: when temp_dir is absent or empty, the project gets its own
-    # subtree under the framework root:
+    # subtree under the framework root, this install's folder for it
+    # (pgai_project_temp_path_into, temp.sh):
     #   <framework_temp_root>/projects/<project_name>/
+    #   (<project_name>@<hash>/ when another install's project of the same
+    #   name owns that folder)
     # This isolates per-project temp so cleanup of one project cannot reach
     # another project's worktrees, doc dirs, or other transient files.
     # ---------------------------------------------------------------------------
@@ -2992,11 +3098,14 @@ pp_load_config() {
     _pp_resolve_temp_dir() {
         local _td="${1:-}"
         local _pname="${2:-}"
-        local _framework_root
+        local _framework_root _default_dir
         _framework_root="$(pgai_temp_dir)"
-        # Default to projects/<project_name> when temp_dir is absent or empty.
+        # Default to this install's projects/<project_name> folder when
+        # temp_dir is absent or empty.
         if [[ -z "$_td" ]]; then
-            _td="projects/${_pname}"
+            pgai_project_temp_path_into _default_dir "$_framework_root" "$_pname"
+            printf '%s' "$_default_dir"
+            return 0
         fi
         printf '%s/%s' "$_framework_root" "$_td"
     }
@@ -3162,6 +3271,72 @@ pp_queue_path() {
 }
 
 # ---------------------------------------------------------------------------
+# pp_hook_flag <value> <key> <cfg_file> <refused_reads_as> <meaning> [name] [section]
+#
+# Echoes 'true' or 'false' for the project.cfg boolean <key> under [section]
+# (default hooks), whose value as written (what _pp_read_cfg_key returned for
+# it) is <value>.
+#
+#   true / false  — read as written
+#   blank         — 'false', the default for every boolean this reads
+#   anything else — 'True', 'yes', 'on', 'False', 'no' and so on: refused on
+#                   stderr through the dual-channel error contract and read as
+#                   <refused_reads_as>, the answer the caller holds safe
+#
+# <meaning> is a plain-language clause the refusal message ends with, saying
+# what the refused value now does ("an in-repo hook is not run"). The remedy
+# is a sed edit that writes <key> = <refused_reads_as> into <cfg_file> (a
+# legacy PROJECT.cfg gets <key>=<refused_reads_as>), so the next read prints
+# no refusal and behaves as this one did. [name] is the project whose
+# refusal ledger records the refusal.
+#
+# The refusal never stops the caller: this function always returns 0, and
+# its stdout holds only 'true' or 'false'. Shared by
+# cm_resolve_and_enforce_hook (cm_release_hooks.sh), which reads
+# allow_in_repo_hooks and cm_release_<phase>_hook_required, and by
+# pp_hook_required below, so both readers of a key give the same answer; and
+# by pp_verbose_mode ([debug] verbose_mode) and pp_reasoning_trace
+# ([training] reasoning_trace), whose refusal has its own error key.
+#
+# Example:
+#   allowed="$(pp_hook_flag "$raw" allow_in_repo_hooks "$cfg" false "an in-repo hook is not run" demo)"
+# ---------------------------------------------------------------------------
+pp_hook_flag() {
+    local value="$1" key="$2" cfg_file="$3" reads_as="$4" meaning="$5" name="${6:-}" section="${7:-hooks}"
+
+    case "$value" in
+        true|false)
+            echo "$value"
+            ;;
+        "")
+            echo "false"
+            ;;
+        *)
+            # A legacy PROJECT.cfg is bash key=value, so its line has no spaces.
+            local assign="${key} = ${reads_as}"
+            [[ "${cfg_file##*/}" != "PROJECT.cfg" ]] || assign="${key}=${reads_as}"
+            local message="[${section}] ${key} in ${cfg_file} is '${value}', which is not an accepted value; it must be true or false ('True', 'on' and 'yes' are not accepted spellings), so it reads as ${reads_as}: ${meaning}."
+            local remedy="sed -i 's/^[[:space:]]*${key}[[:space:]]*=.*/${assign}/' \"${cfg_file}\""
+            if [[ "$section" == "hooks" ]]; then
+                # CONVERT (docs/blocking-site-census.md): the refused value reads
+                # as the caller's safe answer and the caller goes on; the only
+                # stop downstream is a required phase's own no-hook halt.
+                # CENSUS-ANCHOR: hook-flag-not-a-boolean-01
+                pgai_emit_error_contract "project_paths.hook_flag.not_a_boolean" "$message" "$remedy" "$name" || true
+            else
+                # CONVERT (docs/blocking-site-census.md): a [debug] or [training]
+                # switch with a refused value reads false and stays off; the wake
+                # goes on and the task runs without debug output or task notes.
+                # CENSUS-ANCHOR: switch-flag-not-a-boolean-01
+                pgai_emit_error_contract "project_paths.switch_flag.not_a_boolean" "$message" "$remedy" "$name" || true
+            fi
+            echo "$reads_as"
+            ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # pp_hook_required [name] <phase>
 #
 # Reads the cm_release_<phase>_hook_required key from project.cfg [hooks]
@@ -3171,10 +3346,10 @@ pp_queue_path() {
 #   [name]  — project name; resolved from PGAI_PROJECT_NAME when absent.
 #   <phase> — one of: pre-squash | pre-tag | post-tag
 #
-# Returns 'false' (the safe default) when:
-#   - project.cfg is not found
-#   - the key is absent from [hooks]
-#   - the value is unrecognized
+# Returns 'false' (the default) when project.cfg is not found, or the key is
+# absent or blank. The value is read by pp_hook_flag, exactly as
+# cm_resolve_and_enforce_hook reads it: true and false as written, and any
+# other value refused on stderr and read as 'true' (the phase is required).
 #
 # This function requires the project's config file to be present.  It does NOT
 # load the config into the environment; it reads only the required flag.
@@ -3221,15 +3396,9 @@ pp_hook_required() {
     fi
 
     local raw_val
-    raw_val="$(_pp_read_cfg_key "$cfg_file" "hooks" "$required_key" "false")"
-    # Normalize to lowercase; default to 'false' when absent or unrecognized.
-    raw_val="${raw_val,,}"
-    if [[ "$raw_val" == "true" ]]; then
-        echo "true"
-    else
-        echo "false"
-    fi
-    return 0
+    raw_val="$(_pp_read_cfg_key "$cfg_file" "hooks" "$required_key" "")"
+    pp_hook_flag "$raw_val" "$required_key" "$cfg_file" true \
+        "the ${phase} phase halts when no hook is found at any tier" "$name"
 }
 
 # ---------------------------------------------------------------------------

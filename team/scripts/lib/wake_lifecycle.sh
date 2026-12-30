@@ -71,6 +71,7 @@
 #                          requirement ## Status and ## Workflow Type; the census reads its own);
 #                          loaded by wake_task_state.sh's task-id gate, and self-sourced below, from
 #                          this file's directory (path_builtins.sh), when the caller has not.
+#   wake_worktree_dirty.sh — wake_worktree_dirty_into (the cleanliness check); self-sourced below.
 #
 # python3 must be on PATH (the section reader and the lints run as Python).
 # Sourced by wake_common.sh immediately after wake_task_state.sh.
@@ -82,6 +83,10 @@ path_dirname_into _WAKE_LIFECYCLE_LIB_DIR "${BASH_SOURCE[0]}"
 declare -F read_md_field >/dev/null || source "${_WAKE_LIFECYCLE_LIB_DIR}/md_field.sh"
 # shellcheck source=wake_agent_block_scan.sh
 declare -F agent_block_provider_lines >/dev/null || source "${_WAKE_LIFECYCLE_LIB_DIR}/wake_agent_block_scan.sh"
+# shellcheck source=wake_provider_refusal.sh
+declare -F wake_provider_refusal_settle >/dev/null || source "${_WAKE_LIFECYCLE_LIB_DIR}/wake_provider_refusal.sh"
+# shellcheck source=wake_worktree_dirty.sh
+declare -F wake_worktree_dirty_into >/dev/null || source "${_WAKE_LIFECYCLE_LIB_DIR}/wake_worktree_dirty.sh"
 
 # ---------------------------------------------------------------------------
 # handle_working_after_exit <task_id> <task_status> <log_file> <agent_exit> [agent-block]
@@ -100,14 +105,16 @@ declare -F agent_block_provider_lines >/dev/null || source "${_WAKE_LIFECYCLE_LI
 # record — neither maintains its own counter or ceiling.
 #
 # Behaviour:
-#   1. Class the tail of <log_file> against the provider-error signature table
-#      (config/provider-error-signatures.txt, via provider_signatures.sh). Only
-#      a transient class retries; billing (insufficient_quota and the like) and
-#      refusal signatures never do. The tail is transient only when it classes
-#      transient as a whole AND the provider's own error lines in it
-#      (agent_block_provider_lines, wake_agent_block_scan.sh) class transient
-#      alone: the agent's closing text is in the same log, and its prose
-#      ("429 passed", a file named rate_limit.sh) is never a provider error.
+#   1. Class the provider's own error lines in the tail of <log_file>
+#      (agent_block_provider_lines, wake_agent_block_scan.sh) against the
+#      provider-error signature table (config/provider-error-signatures.txt,
+#      via provider_signatures.sh). Only a transient class retries; billing
+#      (insufficient_quota and the like) and refusal signatures never do, and
+#      a billing or refusal provider line outranks a transient one beside it.
+#      The agent's closing text is in the same log and is never classed, in
+#      either direction: its prose ("429 passed", a file named rate_limit.sh)
+#      is never a provider error, and a refusal or billing word in it ("403
+#      Forbidden", "quota exceeded") never stops a provider 5xx retrying.
 #   2. If a transient signature is found, read the previous retry_count from the
 #      durable ## Transient Retry record (never from ## Blocked Reason prose —
 #      that section is promotion-erased and human-narrative-only), increment
@@ -127,6 +134,8 @@ declare -F agent_block_provider_lines >/dev/null || source "${_WAKE_LIFECYCLE_LI
 #      BLOCKED + Needs Human=yes.
 #   4. Normalizes the status file and prints the resulting final_state
 #      (BLOCKED or BACKLOG) to stdout.
+# Before step 2, a WORKING exit's provider lines go to wake_provider_refusal_settle (wake_provider_refusal.sh):
+# an auth, forbidden or model_not_found refusal is noticed to the operator; steps 2-4 run unchanged either way.
 #
 # The retry-count logic lives here exactly once and the signatures live in the
 # table; the two wake scripts' local log() calls may note the outcome, but
@@ -150,23 +159,19 @@ handle_working_after_exit() {
   local _result_state="BLOCKED"
 
   # --- Transient API error detection ---
-  # The last 50 lines of the agent log are classed against the provider-error
-  # signature table through provider_signatures.sh (its header, and the
-  # table's, say what each class means). Only a tail whose class is transient
-  # takes the retry path below: a billing or refusal signature outranks a 5xx
-  # beside it. The provider's own error lines must then class transient by
-  # themselves, so the agent's text in the log never does. A table that
-  # cannot be read is logged, and the tail is treated as carrying no
-  # transient signature.
+  # The provider's own error lines in this task's tail of the batch log
+  # (agent_dispatch_log_tail, agent_block_provider_lines) are classed
+  # against the provider-error signature table through provider_signatures.sh
+  # (its header, and the table's, say what each class means); the agent's
+  # text in the log is never classed. Only provider lines whose class is
+  # transient take the retry path below: a billing or refusal provider line
+  # outranks a 5xx beside it. A table that cannot be read is logged, and the
+  # tail is treated as carrying no transient signature.
   if [[ -f "$log_file" ]]; then
     local _tail_lines _class_rc=0
-    _tail_lines="$(tail -50 "$log_file" 2>/dev/null || true)"
+    _tail_lines="$(agent_block_provider_lines "$(agent_dispatch_log_tail "$(dirname "$task_status")" "$log_file")")"
     overwatch_load_module_runner || true  # the signature reader; pp_run_ops: clip counts characters, cut -c bytes
     provider_signature_is transient "$_tail_lines" || _class_rc=$?
-    if [[ "$_class_rc" -eq 0 ]]; then  # the provider's own lines only (wake_agent_block_scan.sh)
-      _tail_lines="$(agent_block_provider_lines "$_tail_lines")"
-      provider_signature_is transient "$_tail_lines" || _class_rc=$?
-    fi
     if [[ "$_class_rc" -eq 0 ]]; then
       _transient_matched=true
       # Here-string, not echo piped into grep (see provider_signatures.sh).
@@ -177,6 +182,9 @@ handle_working_after_exit() {
       log "task ${task_id} WARNING: provider-error signature reader failed (exit ${_class_rc}); transient detection skipped (stderr names the cause)"
     fi
   fi
+
+  [[ "$_origin" != "working" ]] || ! declare -F wake_provider_refusal_settle >/dev/null \
+    || wake_provider_refusal_settle "$task_id" "$task_status" "$log_file" >/dev/null || true
 
   if [[ "$_transient_matched" == "true" ]]; then
     # Read the previous retry_count from the durable ## Transient Retry record
@@ -263,8 +271,8 @@ handle_working_after_exit() {
 #      `git branch -d` (never -D — see roles/CODER.md "Step 8"), which
 #      refuses to delete a branch that is not already merged. A missing ref
 #      is trusted as "merged" in either of two ways:
-#        (a) the worktree's current HEAD is the expected source branch —
-#            the state a plain `-d` performed IN this worktree requires; or
+#        (a) the worktree's current HEAD is the expected source branch and no
+#            commit its HEAD reflog holds is missing from that branch; or
 #        (b) merge-evidence read from the source branch's own history,
 #            independent of this worktree's HEAD state — either a merge
 #            commit naming the feature branch appears in the source
@@ -281,7 +289,8 @@ handle_working_after_exit() {
 #      worktree) so the verdict does not depend on which worktree
 #      performed the merge.
 #   2. Cleanliness check — the task worktree must have no uncommitted
-#      changes at done-claim time (`git status --porcelain`).
+#      changes at done-claim time (`git status --porcelain --untracked-files=normal`); an untracked
+#      virtual environment is not counted and is named in one log line (wake_worktree_dirty_into).
 #   3. Empty-commit check — the feature branch's own commits must contain
 #      no empty non-merge commit (a stray `git commit --allow-empty`, or an
 #      edit reverted to byte-identical content). Reuses
@@ -314,8 +323,8 @@ handle_working_after_exit() {
 # final_state the caller already had, so a properly merged, clean
 # completion adds zero friction to the golden path.
 #
-# Narration: every outcome (pass or any refusal) is logged as exactly one
-# line via log(), so intermittent agent omissions become a visible pattern
+# Narration: every outcome (pass or any refusal) is logged as exactly one line via log(), after
+# the one naming any virtual environment left out, so intermittent agent omissions become a visible pattern
 # in the wake log. Each log() call here is redirected to /dev/null at the
 # call site (log() tees to both LOG_FILE and its own stdout — the ONE
 # legitimate way to keep the durable log write while keeping this
@@ -346,11 +355,14 @@ coder_writer_completion_gate() {
     return 0
   fi
 
+  local kept_line="" # commits only a detached HEAD reaches go on the feature branch first (wake_worktree_dirty.sh)
+  declare -F wake_worktree_keep_detached_commits >/dev/null && { wake_worktree_keep_detached_commits kept_line "$task_id" "$worktree_path" "$feature_branch" || true; }
+  [[ -z "$kept_line" ]] || log "completion gate: task ${task_id}: ${kept_line}" >/dev/null
   # --- Merge check ---
   local merge_ok=false
   local feature_ref_exists=false
   local current_head=""
-  local merge_evidence=""
+  local merge_evidence="" lost_commit=""
   if git -C "$worktree_path" rev-parse --verify --quiet "$feature_branch" >/dev/null 2>&1; then
     feature_ref_exists=true
     if git -C "$worktree_path" merge-base --is-ancestor "$feature_branch" "$source_branch" 2>/dev/null; then
@@ -358,29 +370,26 @@ coder_writer_completion_gate() {
     fi
   else
     current_head="$(git -C "$worktree_path" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-    if [[ "$current_head" == "$source_branch" ]]; then
+    # The ref is gone: read merge evidence from the source branch's own history, which every
+    # worktree of the repository shares whichever one performed the merge (git allows a branch
+    # checked out in only one worktree, so the merge may legitimately have happened in a SIBLING
+    # worktree that held the source/RC branch): a merge commit naming the feature branch.
+    local _merge_log_hits _worktree_head_commit
+    _merge_log_hits="$(git -C "$worktree_path" log --format=%s -50 "$source_branch" -- 2>/dev/null | grep -cF -- "$feature_branch" || true)"
+    if [[ "${_merge_log_hits:-0}" -gt 0 ]]; then
       merge_ok=true
+      merge_evidence="merge commit naming ${feature_branch} found in ${source_branch}'s recent history"
+    elif [[ "$current_head" == "$source_branch" ]]; then
+      # On the source branch with no merge commit naming the feature branch (a merge message that
+      # does not name it, or nothing to merge): accepted unless a commit this worktree's HEAD was on
+      # is missing from the source branch -- work deleted with its branch before any merge.
+      lost_commit="$(git -C "$worktree_path" reflog --format=%H HEAD 2>/dev/null | git -C "$worktree_path" rev-list --stdin -n 1 "^${source_branch}" 2>/dev/null || true)"
+      [[ -n "$lost_commit" ]] || merge_ok=true
     else
-      # Merge-evidence fallback. The ref is gone AND this
-      # worktree's HEAD is not the source branch — the shape produced when
-      # the merge legitimately happened in a SIBLING worktree that held the
-      # source/RC branch at merge time (git allows a branch checked out in
-      # only one worktree, so this worktree's own merge --no-ff was
-      # impossible here). Read evidence from the source branch's own
-      # history instead, which is shared across every worktree of the same
-      # repository regardless of which one performed the merge.
-      local _merge_log_hits
-      _merge_log_hits="$(git -C "$worktree_path" log --format=%s -50 "$source_branch" 2>/dev/null | grep -cF -- "$feature_branch" || true)"
-      if [[ "${_merge_log_hits:-0}" -gt 0 ]]; then
+      _worktree_head_commit="$(git -C "$worktree_path" rev-parse --verify --quiet HEAD 2>/dev/null || true)"
+      if [[ -n "$_worktree_head_commit" ]] && git -C "$worktree_path" merge-base --is-ancestor "$_worktree_head_commit" "$source_branch" 2>/dev/null; then
         merge_ok=true
-        merge_evidence="merge commit naming ${feature_branch} found in ${source_branch}'s recent history"
-      else
-        local _worktree_head_commit
-        _worktree_head_commit="$(git -C "$worktree_path" rev-parse --verify --quiet HEAD 2>/dev/null || true)"
-        if [[ -n "$_worktree_head_commit" ]] && git -C "$worktree_path" merge-base --is-ancestor "$_worktree_head_commit" "$source_branch" 2>/dev/null; then
-          merge_ok=true
-          merge_evidence="worktree's current commit ${_worktree_head_commit} is an ancestor of ${source_branch}"
-        fi
+        merge_evidence="worktree's current commit ${_worktree_head_commit} is an ancestor of ${source_branch}"
       fi
     fi
   fi
@@ -395,7 +404,7 @@ coder_writer_completion_gate() {
     else
       set_block "$task_status" "Blockers" "$(pgai_format_error_contract \
         "wake.completion-gate.merge-evidence-not-found" \
-        "The completion gate refused this DONE-claim because ${feature_branch} no longer exists and the worktree at ${worktree_path} is not on ${source_branch} (HEAD=${current_head:-detached}) — the merge cannot be confirmed." \
+        "The completion gate refused this DONE-claim because ${feature_branch} no longer exists and $([[ -n "$lost_commit" ]] && echo "no merge commit in ${source_branch} names it, while commit ${lost_commit}, made in ${worktree_path}, is not in ${source_branch}" || echo "the worktree at ${worktree_path} is not on ${source_branch} (HEAD=${current_head:-detached})") — the merge cannot be confirmed." \
         "A human must inspect ${worktree_path} for the feature branch's work (check 'git reflog' / dangling commits if the branch was deleted without merging), then reset this task.")"
     fi
     set_state "$task_status" "BLOCKED"
@@ -407,8 +416,9 @@ coder_writer_completion_gate() {
   fi
 
   # --- Cleanliness check ---
-  local dirty_status
-  dirty_status="$(git -C "$worktree_path" status --porcelain 2>/dev/null || true)"
+  local dirty_status venv_left_out
+  wake_worktree_dirty_into dirty_status venv_left_out "$worktree_path"
+  [[ -z "$venv_left_out" ]] || log "completion gate: task ${task_id} left untracked virtual environment(s) out of the cleanliness check: ${venv_left_out}" >/dev/null
   if [[ -n "$dirty_status" ]]; then
     local dirty_paths_oneline
     dirty_paths_oneline="$(printf '%s' "$dirty_status" | tr '\n' ';' | sed 's/;$//')"
@@ -555,12 +565,11 @@ _intake_close_item() {
 #      so a symlinked root's spelling matches).  No citing task at all is not
 #      "all terminal": the item stays running.  Terminal states are
 #      exactly {DONE, WONT-DO}; all others (WORKING, BACKLOG, WAITING,
-#      BLOCKED) are non-terminal.  If every sibling is terminal, proceed to
-#      closure.  Otherwise log the census result (counts, non-terminal siblings
-#      by ID and state) and skip.  Note: the BLOCKED mid-run check from the
-#      prior implementation is subsumed here — BLOCKED is non-terminal and will
-#      prevent closure via the census, so no separate BLOCKED-only pass is
-#      needed.
+#      BLOCKED) are non-terminal.  If every sibling is terminal and one outside
+#      ## Role PM is DONE, close.  Else log the census line (open siblings, or
+#      for no work done the reset.sh/close.sh fixes) and skip.  A BLOCKED
+#      sibling is non-terminal and prevents closure via the census, so no
+#      separate BLOCKED-only pass is needed.
 #   4. Closure: ops close_item <project_root> <requirements basename> done,
 #      run through wake_queue_write, which holds the repo lock for the write.
 #
@@ -687,12 +696,13 @@ close_intake_on_finalize_report() {
 # Narration: every item-level outcome is logged at the standard log level, so
 # a wake with running items logs at least one sweep-census line.
 #
-# Prefilter (one program): one grep over requirements/*.md lists, in glob
-# order, each file with a line that could carry a running ## Status value --
-# the word after nothing but non-alphanumerics (the reader strips whitespace,
-# Unicode included), or on a "##" line (an inline value); any case, and a
-# two-byte letter allowed where bash lowercases U+0130 to "i". It may
-# over-select, never miss: Python (read_md_field) starts only for those files.
+# Prefilter (one program): one awk over requirements/*.md lists, in glob
+# order, each file with a line inside a section whose "##" heading names
+# Status that could carry a running value -- the word after nothing but
+# non-alphanumerics (the reader strips whitespace, Unicode included), or on the
+# heading line itself (an inline value); any case, and a two-byte letter allowed
+# where bash lowercases U+0130 to "i". It may over-select (a code fence that
+# leaves the section open), never miss: Python (read_md_field) starts only for those files.
 #
 # For each running intake item where finalize=report the existing
 # close_intake_on_finalize_report census logic runs: all sibling tasks must
@@ -717,14 +727,16 @@ sweep_running_intake_census() {
   declare -A _swc_finalize_cache
 
   local _swc_found_running=false _swc_req_file _swc_candidates=()
-  mapfile -d '' -t _swc_candidates < <(LC_ALL=C grep -alsZiE -e '^[^[:alnum:]]*runn.{1,2}ng' \
-    -e '##.*runn.{1,2}ng' -- "$_swc_req_dir"/*.md)
+  mapfile -d '' -t _swc_candidates < <(LC_ALL=C awk 'FNR == 1 { s = 0 } /^[ \t]*##/ { s = /[Ss][Tt][Aa][Tt][Uu][Ss]/ }
+    s && /^[^[:alnum:]]*[Rr][Uu][Nn][Nn]..?[Nn][Gg]|##.*[Rr][Uu][Nn][Nn]..?[Nn][Gg]/ { printf "%s%c", FILENAME, 0; nextfile }' \
+    "$_swc_req_dir"/*.md 2>/dev/null)
   for _swc_req_file in "${_swc_candidates[@]}"; do
     [[ -f "$_swc_req_file" ]] || continue
 
-    # Read ## Status from the requirements doc.
+    # Read ## Status from the requirements doc; a "##" line inside a closed
+    # fenced code block is a sample, not a heading (an unclosed fence hides nothing).
     local _swc_status=""
-    _swc_status="$(read_md_field --end-at-subheading "$_swc_req_file" Status 2>/dev/null)" || _swc_status=""
+    _swc_status="$(read_md_field --closed-fences --end-at-subheading "$_swc_req_file" Status 2>/dev/null)" || _swc_status=""
     read -r _swc_status _ <<< "$_swc_status"
     _swc_status="${_swc_status,,}"
 
@@ -732,22 +744,24 @@ sweep_running_intake_census() {
 
     _swc_found_running=true
 
-    # Read ## Workflow Type from the requirements doc (item-level resolution).
-    # Defaults to "release" when the field is absent or unreadable.
+    # The materializer's rule: first word, lower case, no backticks or asterisks; blank/none is release.
     local _swc_item_wf_type=""
-    _swc_item_wf_type="$(read_md_field --free-spacing --end-at-subheading \
+    _swc_item_wf_type="$(read_md_field --closed-fences --free-spacing --end-at-subheading \
       "$_swc_req_file" "Workflow Type" 2>/dev/null)" || _swc_item_wf_type=""
+    read -r _swc_item_wf_type _ <<< "$_swc_item_wf_type"
+    _swc_item_wf_type="${_swc_item_wf_type#"${_swc_item_wf_type%%[!\`*]*}"}"
+    _swc_item_wf_type="${_swc_item_wf_type%"${_swc_item_wf_type##*[!\`*]}"}"
     _swc_item_wf_type="${_swc_item_wf_type,,}"
-    [[ -n "$_swc_item_wf_type" ]] || _swc_item_wf_type="release"
+    [[ -n "$_swc_item_wf_type" && "$_swc_item_wf_type" != none ]] || _swc_item_wf_type="release"
 
-    # Resolve finalize capability from cache or by loading the plugin.
+    # Finalize, cached per type: "+set" expands the text once (-v would run it); "-x" is no loader option.
     local _swc_item_finalize=""
-    if [[ -v _swc_finalize_cache["$_swc_item_wf_type"] ]]; then
+    if [[ -n "${_swc_finalize_cache[$_swc_item_wf_type]+set}" ]]; then
       _swc_item_finalize="${_swc_finalize_cache[$_swc_item_wf_type]}"
     else
       local _swc_plugin_exit=0
       set +e
-      wf_load_plugin "${_swc_item_wf_type}" 2>/dev/null
+      [[ "$_swc_item_wf_type" != -* ]] && wf_load_plugin "${_swc_item_wf_type}" 2>/dev/null
       _swc_plugin_exit=$?
       set -e
       if [[ $_swc_plugin_exit -eq 0 ]]; then

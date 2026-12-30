@@ -62,6 +62,7 @@
     "exit_status": 0,
     "stdout": [],
     "stderr": [
+      "ini: duplicate key max_tasks_per_wake in [wake] of <SANDBOX>/root/kanban.cfg at line 13 (first at line 12); the first value is used",
       "config_loader: load_config: WARNING: section [mystery] in <SANDBOX>/root/kanban.cfg is not a known kanban.cfg section; every key under it is ignored. Nearest known section: [discovery].",
       "config_loader: load_config: WARNING: key 'stray_above' in <SANDBOX>/root/kanban.cfg sits above the first section header, belongs to no section, and is ignored.",
       "config_loader: load_config: NOTE: [providers] initial in <SANDBOX>/root/kanban.cfg is a retired kanban.cfg key that nothing reads; its value is ignored and the line is safe to delete (do not rename it). Remove it with: sed -i -e '40{/^[[:space:]]*initial[[:space:]]*=/d}' <SANDBOX>/root/kanban.cfg",
@@ -136,6 +137,7 @@
     "exit_status": 0,
     "stdout": [],
     "stderr": [
+      "ini: duplicate key max_tasks_per_wake in [wake] of <SANDBOX>/root/kanban.cfg at line 13 (first at line 12); the first value is used",
       "config_loader: load_config: WARNING: section [mystery] in <SANDBOX>/root/kanban.cfg is not a known kanban.cfg section; every key under it is ignored. Nearest known section: [discovery].",
       "config_loader: load_config: WARNING: key 'stray_above' in <SANDBOX>/root/kanban.cfg sits above the first section header, belongs to no section, and is ignored.",
       "config_loader: load_config: NOTE: [providers] initial in <SANDBOX>/root/kanban.cfg is a retired kanban.cfg key that nothing reads; its value is ignored and the line is safe to delete (do not rename it). Remove it with: sed -i -e '40{/^[[:space:]]*initial[[:space:]]*=/d}' <SANDBOX>/root/kanban.cfg",
@@ -210,6 +212,7 @@
     "exit_status": 0,
     "stdout": [],
     "stderr": [
+      "ini: duplicate key max_tasks_per_wake in [wake] of <SANDBOX>/root/kanban.cfg at line 13 (first at line 12); the first value is used",
       "config_loader: load_config: WARNING: section [mystery] in <SANDBOX>/root/kanban.cfg is not a known kanban.cfg section; every key under it is ignored. Nearest known section: [discovery].",
       "config_loader: load_config: WARNING: key 'stray_above' in <SANDBOX>/root/kanban.cfg sits above the first section header, belongs to no section, and is ignored.",
       "config_loader: load_config: NOTE: [providers] initial in <SANDBOX>/root/kanban.cfg is a retired kanban.cfg key that nothing reads; its value is ignored and the line is safe to delete (do not rename it). Remove it with: sed -i -e '40{/^[[:space:]]*initial[[:space:]]*=/d}' <SANDBOX>/root/kanban.cfg",
@@ -248,7 +251,7 @@
       "PGAI_CODER_MODEL": "env-coder-model",
       "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": "64",
       "PGAI_DASHBOARD_FULL_REPAINT_SECONDS": "66",
-      "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "env-redraw",
+      "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "false",
       "PGAI_DASHBOARD_SLOW_REFRESH_SECONDS": "65",
       "PGAI_DASHBOARD_STATUS_MAX_WIDTH": "63",
       "PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS": "67",
@@ -271,133 +274,12 @@
       "REMOTE_TIMEOUT_SECONDS": "118",
       "STOP_FILE": "<SANDBOX>/env-stop",
       "STOP_FILE_SOURCE": "environment",
-      "STOP_ON_BLOCKED": "env-stop-on-blocked",
+      "STOP_ON_BLOCKED": "false",
       "SYSTEMIC_BLOCK_REASONS": "env_reason",
       "TMPDIR": "<SANDBOX>/env-temp",
       "TRANSIENT_RETRY_CAP": "108",
       "USAGE_LIMIT_PAUSE_SECONDS": "112",
       "ZERO_PROGRESS_CAP": "109"
-    }
-  },
-  "warning-thinking-and-prompt-files": {
-    "exit_status": 0,
-    "stdout": [],
-    "stderr": [
-      "config_loader: load_config: WARNING: [providers] llm_thinking_enabled = 'flase' in <SANDBOX>/root/kanban.cfg is not an accepted value (accepted: true|false); using the default true. Set it with: sed -i 's/^[[:space:]]*llm_thinking_enabled[[:space:]]*=.*/llm_thinking_enabled = true/' <SANDBOX>/root/kanban.cfg",
-      "config_loader: load_config: operator inbox entry INBOX-0001 in project demo records the [providers] llm_thinking_enabled value.",
-      "config_loader: load_config: WARNING: [providers] prompt_files = 'maybe' in <SANDBOX>/root/kanban.cfg is not an accepted value (accepted: true|false); using the default true. Set it with: sed -i 's/^[[:space:]]*prompt_files[[:space:]]*=.*/prompt_files = true/' <SANDBOX>/root/kanban.cfg",
-      "config_loader: load_config: [release] deferred_bugs absent; applying documented default 'false'.",
-      "config_loader: load_config: [release] deferred_bug_level absent; applying documented default 'low'.",
-      "config_loader: load_config: [release] defer_piggyback absent; applying documented default 'true'.",
-      "config_loader: load_config: [release] deep_verify absent; applying documented default 'weekly'."
-    ],
-    "exports": {
-      "AI_AUTH_MODE": "oauth",
-      "BLOCK_HOLD_CAP": "3600",
-      "BLOCK_STORM_WINDOW": "3600",
-      "DASHBOARD_ROWS_PER_COLUMN": "21",
-      "DASHBOARD_STATUS_GLYPH": "■",
-      "DONE_LINGER_SECONDS": "120",
-      "FETCH_EVERY_PASS": "false",
-      "IDLE_FULL_PASS_MINUTES": "10",
-      "KILL_GRACE_SECONDS": "30",
-      "LOCK_STARVATION_FIRINGS": "3",
-      "LOCK_WAIT_SECONDS": "120",
-      "MAX_PROJECT_SECONDS": "14400",
-      "MAX_RUNTIME_SECONDS": "14400",
-      "MAX_TASKS_PER_WAKE": "5",
-      "MAX_TASK_SECONDS": "5400",
-      "MODEL_PREFLIGHT_TIMEOUT_SECONDS": "60",
-      "MODEL_PREFLIGHT_TTL_SECONDS": "3600",
-      "PAUSE_BETWEEN_TASKS": "5",
-      "PGAI_AGENT_KANBAN_TEMP_DIR": "/tmp/pgai_kanban_tmp",
-      "PGAI_CLEANUP_RETENTION_DAYS": "30",
-      "PGAI_CLEANUP_TRIVIAL_LOG_BYTES": "1700",
-      "PGAI_CLEANUP_TRIVIAL_LOG_HOURS": "6",
-      "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": "20",
-      "PGAI_DASHBOARD_FULL_REPAINT_SECONDS": "60",
-      "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "true",
-      "PGAI_DASHBOARD_SLOW_REFRESH_SECONDS": "30",
-      "PGAI_DASHBOARD_STATUS_MAX_WIDTH": "320",
-      "PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS": "7",
-      "PGAI_DEFERRED_BUGS": "false",
-      "PGAI_DEFERRED_BUG_LEVEL": "low",
-      "PGAI_DEFER_PIGGYBACK": "true",
-      "PGAI_DEV_TREE_PATH": "",
-      "PGAI_DISCOVERY_REJECT_THRESHOLD": "3",
-      "PGAI_DISCOVERY_SETTLE_SECONDS": "60",
-      "PGAI_KANBAN_PM_MODE": "automatic",
-      "PM_MAX_TASKS": "15",
-      "REMOTE_TIMEOUT_SECONDS": "30",
-      "STOP_FILE": "<SANDBOX>/root/STOP",
-      "STOP_FILE_SOURCE": "default",
-      "STOP_ON_BLOCKED": "false",
-      "SYSTEMIC_BLOCK_REASONS": "",
-      "TMPDIR": "/tmp/pgai_kanban_tmp",
-      "TRANSIENT_RETRY_CAP": "3",
-      "USAGE_LIMIT_PAUSE_SECONDS": "3600",
-      "ZERO_PROGRESS_CAP": "3",
-      "_PGAI_KANBAN_PM_MODE_FROM_CFG": "automatic"
-    }
-  },
-  "warning-thinking-without-a-project": {
-    "exit_status": 0,
-    "stdout": [],
-    "stderr": [
-      "config_loader: load_config: WARNING: [providers] llm_thinking_enabled = 'yes' in <SANDBOX>/root/kanban.cfg is not an accepted value (accepted: true|false); using the default true. Set it with: sed -i 's/^[[:space:]]*llm_thinking_enabled[[:space:]]*=.*/llm_thinking_enabled = true/' <SANDBOX>/root/kanban.cfg",
-      "config_loader: load_config: no project directory under <SANDBOX>/root/projects to hold an operator inbox entry for [providers] llm_thinking_enabled; the warning above is the only record.",
-      "config_loader: load_config: [release] deferred_bugs absent; applying documented default 'false'.",
-      "config_loader: load_config: [release] deferred_bug_level absent; applying documented default 'low'.",
-      "config_loader: load_config: [release] defer_piggyback absent; applying documented default 'true'.",
-      "config_loader: load_config: [release] deep_verify absent; applying documented default 'weekly'."
-    ],
-    "exports": {
-      "AI_AUTH_MODE": "oauth",
-      "BLOCK_HOLD_CAP": "3600",
-      "BLOCK_STORM_WINDOW": "3600",
-      "DASHBOARD_ROWS_PER_COLUMN": "21",
-      "DASHBOARD_STATUS_GLYPH": "■",
-      "DONE_LINGER_SECONDS": "120",
-      "FETCH_EVERY_PASS": "false",
-      "IDLE_FULL_PASS_MINUTES": "10",
-      "KILL_GRACE_SECONDS": "30",
-      "LOCK_STARVATION_FIRINGS": "3",
-      "LOCK_WAIT_SECONDS": "120",
-      "MAX_PROJECT_SECONDS": "14400",
-      "MAX_RUNTIME_SECONDS": "14400",
-      "MAX_TASKS_PER_WAKE": "5",
-      "MAX_TASK_SECONDS": "5400",
-      "MODEL_PREFLIGHT_TIMEOUT_SECONDS": "60",
-      "MODEL_PREFLIGHT_TTL_SECONDS": "3600",
-      "PAUSE_BETWEEN_TASKS": "5",
-      "PGAI_AGENT_KANBAN_TEMP_DIR": "/tmp/pgai_kanban_tmp",
-      "PGAI_CLEANUP_RETENTION_DAYS": "30",
-      "PGAI_CLEANUP_TRIVIAL_LOG_BYTES": "1700",
-      "PGAI_CLEANUP_TRIVIAL_LOG_HOURS": "6",
-      "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": "20",
-      "PGAI_DASHBOARD_FULL_REPAINT_SECONDS": "60",
-      "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "true",
-      "PGAI_DASHBOARD_SLOW_REFRESH_SECONDS": "30",
-      "PGAI_DASHBOARD_STATUS_MAX_WIDTH": "320",
-      "PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS": "7",
-      "PGAI_DEFERRED_BUGS": "false",
-      "PGAI_DEFERRED_BUG_LEVEL": "low",
-      "PGAI_DEFER_PIGGYBACK": "true",
-      "PGAI_DEV_TREE_PATH": "",
-      "PGAI_DISCOVERY_REJECT_THRESHOLD": "3",
-      "PGAI_DISCOVERY_SETTLE_SECONDS": "60",
-      "PGAI_KANBAN_PM_MODE": "automatic",
-      "PM_MAX_TASKS": "15",
-      "REMOTE_TIMEOUT_SECONDS": "30",
-      "STOP_FILE": "<SANDBOX>/root/STOP",
-      "STOP_FILE_SOURCE": "default",
-      "STOP_ON_BLOCKED": "false",
-      "SYSTEMIC_BLOCK_REASONS": "",
-      "TMPDIR": "/tmp/pgai_kanban_tmp",
-      "TRANSIENT_RETRY_CAP": "3",
-      "USAGE_LIMIT_PAUSE_SECONDS": "3600",
-      "ZERO_PROGRESS_CAP": "3",
-      "_PGAI_KANBAN_PM_MODE_FROM_CFG": "automatic"
     }
   },
   "warning-effort-unvalidated": {
@@ -807,7 +689,7 @@
     "stderr": [
       "error:   config_loader.release.invalid_deferred_bugs",
       "message: config_loader: load_config: [release] deferred_bugs='on' in <SANDBOX>/root/kanban.cfg is not an accepted value.",
-      "remedy:  Set [release] deferred_bugs to 'true' or 'false' in <SANDBOX>/root/kanban.cfg (accepted: true|false; 'on'/'off' are not accepted spellings)."
+      "remedy:  sed -i '/^[[:space:]]*\\[release\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*deferred_bugs[[:space:]]*=.*/deferred_bugs = false/' \"<SANDBOX>/root/kanban.cfg\""
     ],
     "exports": {
       "AI_AUTH_MODE": "oauth",
@@ -862,7 +744,7 @@
       "config_loader: load_config: [release] deferred_bugs absent; applying documented default 'false'.",
       "error:   config_loader.release.invalid_deferred_bug_level",
       "message: config_loader: load_config: [release] deferred_bug_level='critical' in <SANDBOX>/root/kanban.cfg is not an accepted value.",
-      "remedy:  Set [release] deferred_bug_level to one of low|medium|high in <SANDBOX>/root/kanban.cfg."
+      "remedy:  sed -i '/^[[:space:]]*\\[release\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*deferred_bug_level[[:space:]]*=.*/deferred_bug_level = low/' \"<SANDBOX>/root/kanban.cfg\""
     ],
     "exports": {
       "AI_AUTH_MODE": "oauth",
@@ -919,7 +801,7 @@
       "config_loader: load_config: [release] deferred_bug_level absent; applying documented default 'low'.",
       "error:   config_loader.release.invalid_defer_piggyback",
       "message: config_loader: load_config: [release] defer_piggyback='maybe' in <SANDBOX>/root/kanban.cfg is not an accepted value.",
-      "remedy:  Set [release] defer_piggyback to 'true' or 'false' in <SANDBOX>/root/kanban.cfg (accepted: true|false; 'on'/'off' are not accepted spellings)."
+      "remedy:  sed -i '/^[[:space:]]*\\[release\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*defer_piggyback[[:space:]]*=.*/defer_piggyback = true/' \"<SANDBOX>/root/kanban.cfg\""
     ],
     "exports": {
       "AI_AUTH_MODE": "oauth",
@@ -978,7 +860,7 @@
       "config_loader: load_config: [release] defer_piggyback absent; applying documented default 'true'.",
       "error:   config_loader.release.invalid_deep_verify",
       "message: config_loader: load_config: [release] deep_verify='daily' in <SANDBOX>/root/kanban.cfg is not an accepted value.",
-      "remedy:  Set [release] deep_verify to one of weekly|off (or true|false) in <SANDBOX>/root/kanban.cfg."
+      "remedy:  sed -i '/^[[:space:]]*\\[release\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*deep_verify[[:space:]]*=.*/deep_verify = weekly/' \"<SANDBOX>/root/kanban.cfg\""
     ],
     "exports": {
       "AI_AUTH_MODE": "oauth",
@@ -1026,6 +908,86 @@
       "TRANSIENT_RETRY_CAP": "3",
       "USAGE_LIMIT_PAUSE_SECONDS": "3600",
       "ZERO_PROGRESS_CAP": "3",
+      "_PGAI_KANBAN_PM_MODE_FROM_CFG": "automatic"
+    }
+  },
+  "refusal-providers-thinking": {
+    "exit_status": 1,
+    "stdout": [],
+    "stderr": [
+      "error:   config_loader.providers.not_a_boolean",
+      "message: config_loader: load_config: [providers] llm_thinking_enabled in <SANDBOX>/root/kanban.cfg is 'flase', which is not an accepted value; [providers] llm_thinking_enabled must be true or false ('on', 'off', 'yes' and 'no' are not accepted spellings).",
+      "remedy:  sed -i '/^[[:space:]]*\\[providers\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*llm_thinking_enabled[[:space:]]*=.*/llm_thinking_enabled = true/' \"<SANDBOX>/root/kanban.cfg\""
+    ],
+    "exports": {
+      "AI_AUTH_MODE": "oauth",
+      "PGAI_AGENT_KANBAN_TEMP_DIR": "/tmp/pgai_kanban_tmp",
+      "PGAI_DEV_TREE_PATH": "",
+      "TMPDIR": "/tmp/pgai_kanban_tmp"
+    }
+  },
+  "refusal-providers-prompt-files": {
+    "exit_status": 1,
+    "stdout": [],
+    "stderr": [
+      "error:   config_loader.providers.not_a_boolean",
+      "message: config_loader: load_config: [providers] prompt_files in <SANDBOX>/root/kanban.cfg is 'maybe', which is not an accepted value; [providers] prompt_files must be true or false ('on', 'off', 'yes' and 'no' are not accepted spellings).",
+      "remedy:  sed -i '/^[[:space:]]*\\[providers\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*prompt_files[[:space:]]*=.*/prompt_files = true/' \"<SANDBOX>/root/kanban.cfg\""
+    ],
+    "exports": {
+      "AI_AUTH_MODE": "oauth",
+      "PGAI_AGENT_KANBAN_TEMP_DIR": "/tmp/pgai_kanban_tmp",
+      "PGAI_DEV_TREE_PATH": "",
+      "TMPDIR": "/tmp/pgai_kanban_tmp"
+    }
+  },
+  "refusal-providers-stack-in-system-prompt": {
+    "exit_status": 1,
+    "stdout": [],
+    "stderr": [
+      "error:   config_loader.providers.not_a_boolean",
+      "message: config_loader: load_config: [providers] stack_in_system_prompt in <SANDBOX>/root/kanban.cfg is 'yes', which is not an accepted value; [providers] stack_in_system_prompt must be true or false ('on', 'off', 'yes' and 'no' are not accepted spellings).",
+      "remedy:  sed -i '/^[[:space:]]*\\[providers\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*stack_in_system_prompt[[:space:]]*=.*/stack_in_system_prompt = false/' \"<SANDBOX>/root/kanban.cfg\""
+    ],
+    "exports": {
+      "AI_AUTH_MODE": "oauth",
+      "PGAI_AGENT_KANBAN_TEMP_DIR": "/tmp/pgai_kanban_tmp",
+      "PGAI_DEV_TREE_PATH": "",
+      "TMPDIR": "/tmp/pgai_kanban_tmp"
+    }
+  },
+  "refusal-dashboard-redraw-cfg": {
+    "exit_status": 1,
+    "stdout": [],
+    "stderr": [
+      "error:   config_loader.dashboard.not_a_boolean",
+      "message: config_loader: load_config: [dashboard] redraw_on_change in <SANDBOX>/root/kanban.cfg is 'on', which is not an accepted value; [dashboard] redraw_on_change must be true or false ('on', 'off', 'yes' and 'no' are not accepted spellings).",
+      "remedy:  sed -i '/^[[:space:]]*\\[dashboard\\][[:space:]]*$/,/^[[:space:]]*\\[/ s/^[[:space:]]*redraw_on_change[[:space:]]*=.*/redraw_on_change = true/' \"<SANDBOX>/root/kanban.cfg\""
+    ],
+    "exports": {
+      "AI_AUTH_MODE": "oauth",
+      "PGAI_AGENT_KANBAN_TEMP_DIR": "/tmp/pgai_kanban_tmp",
+      "PGAI_DEV_TREE_PATH": "",
+      "PGAI_KANBAN_PM_MODE": "automatic",
+      "TMPDIR": "/tmp/pgai_kanban_tmp",
+      "_PGAI_KANBAN_PM_MODE_FROM_CFG": "automatic"
+    }
+  },
+  "refusal-dashboard-redraw-env": {
+    "exit_status": 1,
+    "stdout": [],
+    "stderr": [
+      "error:   config_loader.dashboard.not_a_boolean",
+      "message: config_loader: load_config: environment variable PGAI_DASHBOARD_REDRAW_ON_CHANGE is 'env-redraw', which is not an accepted value; [dashboard] redraw_on_change must be true or false ('on', 'off', 'yes' and 'no' are not accepted spellings).",
+      "remedy:  export PGAI_DASHBOARD_REDRAW_ON_CHANGE=true"
+    ],
+    "exports": {
+      "AI_AUTH_MODE": "oauth",
+      "PGAI_AGENT_KANBAN_TEMP_DIR": "/tmp/pgai_kanban_tmp",
+      "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "env-redraw",
+      "PGAI_DEV_TREE_PATH": "",
+      "PGAI_KANBAN_PM_MODE": "automatic",
+      "TMPDIR": "/tmp/pgai_kanban_tmp",
       "_PGAI_KANBAN_PM_MODE_FROM_CFG": "automatic"
     }
   },
@@ -1161,7 +1123,7 @@
       "config_loader: load_config: [release] deep_verify absent; applying documented default 'weekly'.",
       "error:   config_loader.providers.invalid_effort",
       "message: config_loader: reasoning-effort value 'bogus' supplied by PGAI_CODER_EFFORT is not accepted by the active provider 'claude' (valid for claude: low medium high xhigh max).",
-      "remedy:  unset PGAI_CODER_EFFORT, or set it to a level claude accepts: export PGAI_CODER_EFFORT=high"
+      "remedy:  export PGAI_CODER_EFFORT=high"
     ],
     "exports": {
       "AI_AUTH_MODE": "oauth",
@@ -1267,7 +1229,9 @@
   "tunables": {
     "exit_status": 0,
     "stdout": [],
-    "stderr": [],
+    "stderr": [
+      "ini: duplicate key max_tasks_per_wake in [wake] of <SANDBOX>/root/kanban.cfg at line 13 (first at line 12); the first value is used"
+    ],
     "exports": {
       "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": "20",
       "PGAI_DASHBOARD_FULL_REPAINT_SECONDS": "60",
@@ -1282,7 +1246,9 @@
   "tunables-env-wins": {
     "exit_status": 0,
     "stdout": [],
-    "stderr": [],
+    "stderr": [
+      "ini: duplicate key max_tasks_per_wake in [wake] of <SANDBOX>/root/kanban.cfg at line 13 (first at line 12); the first value is used"
+    ],
     "exports": {
       "AI_AUTH_MODE": "env-auth",
       "BLOCK_HOLD_CAP": "111",
@@ -1311,7 +1277,7 @@
       "PGAI_CODER_MODEL": "env-coder-model",
       "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": "64",
       "PGAI_DASHBOARD_FULL_REPAINT_SECONDS": "66",
-      "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "env-redraw",
+      "PGAI_DASHBOARD_REDRAW_ON_CHANGE": "false",
       "PGAI_DASHBOARD_SLOW_REFRESH_SECONDS": "65",
       "PGAI_DASHBOARD_STATUS_MAX_WIDTH": "63",
       "PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS": "67",
@@ -1330,7 +1296,7 @@
       "PM_MAX_TASKS": "104",
       "REMOTE_TIMEOUT_SECONDS": "118",
       "STOP_FILE": "<SANDBOX>/env-stop",
-      "STOP_ON_BLOCKED": "env-stop-on-blocked",
+      "STOP_ON_BLOCKED": "false",
       "SYSTEMIC_BLOCK_REASONS": "env_reason",
       "TRANSIENT_RETRY_CAP": "108",
       "USAGE_LIMIT_PAUSE_SECONDS": "112",
@@ -1355,7 +1321,9 @@
   "tunables-recorded-root": {
     "exit_status": 0,
     "stdout": [],
-    "stderr": [],
+    "stderr": [
+      "ini: duplicate key max_tasks_per_wake in [wake] of <SANDBOX>/root/kanban.cfg at line 13 (first at line 12); the first value is used"
+    ],
     "exports": {
       "KANBAN_ROOT": "<SANDBOX>/root",
       "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": "20",

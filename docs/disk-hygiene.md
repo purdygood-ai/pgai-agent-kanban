@@ -16,6 +16,8 @@ A representative load looks like this:
 - **Log archives** under `projects/<name>/logs/` and `$KANBAN_ROOT/logs/` — `cleanup.sh` rotates daily debug logs into per-day archive directories and deletes archived ones once they are older than its log retention (default 30 days); up to that age they accumulate.
 - **Shipped requirement bundles** under `projects/<name>/requirements/` — `vX.Y.Z-bugfix-bundle-*.md` and `vX.Y.Z-priority-bundle-*.md` files remain after the release ships.
 - **Closed bug and priority files** under `projects/<name>/bugs/` and `priority/` — operator-authored intake files persist after their target release ships.
+- **Pre-upgrade backup tarballs** in `$HOME` — every `upgrade.sh` run writes `pgai-kanban-backup-YYYYMMDD-HHMMSS.tar.gz`, a mode-600 copy of the whole kanban root that holds `secrets`, `claude-env` and `shell-env`, so each old tarball is one more copy of the credentials. A run that ends before its deposit starts has changed nothing and removes its own tarball again; one that fails after keeps it. Once an upgrade has stamped `VERSION` it keeps only the newest `[install] upgrade_backups_keep` (default `3`) of this root's tarballs and deletes the older ones; neither `cleanup.sh` nor this script touches them.
+- **Engine build cache** — a cold image build (the deep-verify image lane, `scripts/run-cold-build-tests.sh`, `scripts/cold-build-now.sh`) builds with `--no-cache`, so the docker build cache records and podman untagged layer images it makes are never reused; the cold-build lane removes the ones each build made when the build ends, passed, failed or interrupted, by record ID under docker and as untagged images under podman, and keeps the cache and images that were there before. A docker whose buildx cannot list its cache (`docker buildx du --format json`) keeps those records, and the run prints one line naming the build cache size left; `docker builder prune` reclaims it by hand.
 
 Left alone, this state will eventually fill the disk and stall the chain. The recovery from a full disk mid-RC-cycle is unpleasant and typically results in heavier-than-necessary cleanup performed in a hurry. `scripts/cleanup/purge-old-files.sh` exists so you can stay ahead of disk pressure on a planned cadence rather than reacting to it.
 
@@ -70,7 +72,7 @@ Override retention for task folders. Default: `30`.
 scripts/cleanup/purge-old-files.sh --tasks-days 14 --apply
 ```
 
-A task folder is eligible only if its `status.md` reports a terminal state (`DONE` or `WONT-DO`) and the folder mtime is past the threshold. `BLOCKED` folders are preserved unless you explicitly opt in with `--include-blocked`.
+A task folder is eligible only if its `status.md` reports a terminal state (`DONE` or `WONT-DO`) and the newest change in the folder — the folder itself or any file in it — is past the threshold. `BLOCKED` folders are preserved unless you explicitly opt in with `--include-blocked`.
 
 ### `--logs-days N`
 
@@ -177,7 +179,7 @@ In dry-run mode, `--archive` causes the planned tarball path to appear in the su
 
 ### `--verbose`
 
-Show every file considered, including `[SKIP]` entries (too recent, wrong state, active-RC guard). Useful when you want to confirm the script is seeing a file you expected it to purge.
+Show every file considered, including `[SKIP]` entries (too recent, wrong state, active-RC guard, a prerequisite of an unfinished task). Useful when you want to confirm the script is seeing a file you expected it to purge.
 
 ```bash
 scripts/cleanup/purge-old-files.sh --verbose
@@ -254,6 +256,10 @@ A task folder whose `status.md` reports state `BLOCKED` is never purged unless y
 
 If you want to clean up old `BLOCKED` folders, triage them first (mark as `WONT-DO` if abandoned, or unblock and let the chain consume them), then run the script normally.
 
+### Tasks an unfinished task waits on are preserved
+
+A finished task folder is kept while a task that is not `DONE` or `WONT-DO` names it under `## Prerequisites`, even with `--include-blocked`: the wake reads a prerequisite with no folder as unmet, so the waiting task would never start. With `--verbose` the run prints one `[SKIP]` line naming the waiting task. Once nothing unfinished names the folder, a later run purges it as usual. If the list of waited-on tasks cannot be read, the run purges no task folder, says so on one line, and still purges the other categories.
+
 ### Recent work is preserved
 
 The retention check uses file mtime, not creation time, and the threshold applies to the folder's most recent modification. A task folder that was touched yesterday is not eligible regardless of when it was created. This is the guard that protects in-flight work from a too-aggressive `--tasks-days` value.
@@ -321,7 +327,7 @@ If you have to pick one, pick `cleanup.sh` — log rotation is non-negotiable. B
 
 ## The temp purge
 
-`scripts/cleanup/cleanup.sh` sweeps the framework temp root (`PGAI_AGENT_KANBAN_TEMP_DIR`, default `/tmp/pgai_kanban_tmp`) per project and by age. Step 6 of a full run and a `--temp-only` run do the same sweep. The log cleanup, `scripts/cleanup/cleanup_logs.sh`, runs it too, so a sweep skipped because a lock was held is tried again at the next log cleanup: the next day under cron, the next hour under pseudocron. Flags are in each script's `--help`.
+`scripts/cleanup/cleanup.sh` sweeps the framework temp root (`PGAI_AGENT_KANBAN_TEMP_DIR`, default `/tmp/pgai_kanban_tmp`) per project and by age, after ending the tmux servers killed test runs left running. Step 6 of a full run and a `--temp-only` run do the same sweep. The log cleanup, `scripts/cleanup/cleanup_logs.sh`, runs it too: the next day under cron, the next hour under pseudocron. A sweep skipped because a lock was held is also retried by the first wake that ends with no lock held (step 5). Flags are in each script's `--help`.
 
 Preview it before the first sweep on a long-running install. That sweep clears everything aged that earlier runs left, which can be many gigabytes:
 
@@ -331,17 +337,18 @@ scripts/cleanup/cleanup.sh --temp-only --dry-run
 
 ### What one sweep does
 
-The temp root holds two kinds of entry. **Project subtrees** are the temp folders of registered projects (`PP_TEMP_DIR`, default `<temp root>/projects/<name>`). **Install-wide entries** are every other top-level entry.
+The temp root holds two kinds of entry. **Project subtrees** are the temp folders of registered projects (`PP_TEMP_DIR`, default `<temp root>/projects/<name>`, or `<temp root>/projects/<name>@<hash>` when another install sharing the temp root owns the plain folder); for a project whose `project.cfg` `temp_dir` points elsewhere, its default folder is swept too when it exists, since it still holds the project's worktrees. **Install-wide entries** are every other top-level entry. Before either, the sweep ends the tmux servers killed test runs left running.
 
-1. **Each project subtree, on its own.** The sweep probes that project's chain lock (`locks/repo-wake-<id>.lock`) with a non-blocking `flock` and releases it at once. Held: that subtree alone is skipped. Free: it is swept. The purge never holds a chain lock while it sweeps, and never releases or takes over one another process holds, so a wake that wants the lock gets it at once. The lock is probed again before each removal and just before the folder is deleted: once a wake has taken it, the rest of that subtree is kept, the log says the lock is held, and the summary names the subtree as `chain lock taken during the sweep`.
-2. **The install-wide entries, once per run.** They are swept only when no lock under `locks/` is held at that instant; otherwise they wait for the next run. A lock taken part-way stops that sweep the same way, and the summary reads `install-wide entries: stopped`. Their `worktrees/` entries, every project's when `[paths] worktree_base` is shared, are judged against every registered project's tasks; a `worktrees/<project>/` folder is kept and each worktree in it is judged against that project's tasks. A run over every project (no `--project`) sweeps in the first project's pass, and the later passes log that the sweep already ran.
-3. **One summary line** ends the sweep, logged and written to the run's summary log as `temp_purge:`. A dry run says `would remove`; each skip names the op its lock holder recorded. With one project's chain lock held, both that subtree and the install-wide entries are skipped:
+1. **Leftover test tmux servers first.** A test's private tmux server runs on a socket named `pgai-test-<pid>-<hex>`, `<pid>` being the test process that started it, and a test run killed before its teardown leaves the server running. The sweep looks in your tmux directory (`$TMUX_TMPDIR/tmux-<uid>`, `/tmp` when `TMUX_TMPDIR` is unset) and in each per-test tmux directory (`tmx-*/tmux-<uid>` under `/tmp/pgai_kanban_tmp`, or under `PGAI_TEST_TMUX_ROOT` when set). A server on such a socket whose `<pid>` is no live process is ended (`tmux kill-server`) and its socket removed once it is older than 1 day, the name list's default age rule. A server's age is its socket file's modification time, which tmux sets when the server starts. Kept: a younger leftover, a server whose `<pid>` is a live process, a socket you do not own, and every server on a socket under any other name. Each server ended (`would end` in a dry run) or kept for its age is logged by name. This step runs whatever lock is held, and a failure is one warning line that changes neither the sweep nor the run's exit status.
+2. **Each project subtree, on its own.** The sweep probes that project's chain lock (`locks/repo-wake-<id>.lock`) with a non-blocking `flock` and releases it at once. Held: that subtree alone is skipped. Free: it is swept. A folder several projects use, because one project's `temp_dir` names another's folder, is swept once, for the first project in `projects.cfg`, and judged by the tasks and locks of each of them: a `WORKING`, `BLOCKED` or `TESTING` task of any of them keeps its worktree, the chain lock of any of them skips the folder, and while it is swept a lock taken anywhere under `locks/` stops it. The purge never holds a chain lock while it sweeps, and never releases or takes over one another process holds, so a wake that wants the lock gets it at once. The lock is probed again before each removal and just before the folder is deleted: once a wake has taken it, the rest of that subtree is kept, the log says the lock is held, and the summary names the subtree as `chain lock taken during the sweep`.
+3. **The install-wide entries, once per run.** They are swept only when no lock under `locks/` is held at that instant; otherwise they wait for the next run or the retry of step 5. A lock taken part-way stops that sweep the same way, and the summary reads `install-wide entries: stopped`. Their `worktrees/` entries, every project's when `[paths] worktree_base` is shared, are judged against every registered project's tasks; a `worktrees/<project>/` folder is kept and each worktree in it is judged against that project's tasks. A run over every project (no `--project`) sweeps in the first project's pass, and the later passes log that the sweep already ran.
+4. **One summary line** ends the sweep, logged and written to the run's summary log as `temp_purge:`. A dry run says `would remove`; each skip names the op its lock holder recorded. Its last field counts the leftover tmux servers. With one project's chain lock held, both that subtree and the install-wide entries are skipped:
 
    ```text
-   removed 12 item(s); project subtrees swept: alpha; skipped: beta (chain lock held, op=wake-chain:beta); install-wide entries: skipped (a lock under <kanban root>/locks is held: <lock path>, op=wake-chain:beta)
+   removed 12 item(s); project subtrees swept: alpha; skipped: beta (chain lock held, op=wake-chain:beta); install-wide entries: skipped (a lock under <kanban root>/locks is held: <lock path>, op=wake-chain:beta); leftover tmux servers: ended 0, kept 0 younger than the age rule
    ```
 
-4. **Seven skips in a row raise one inbox entry.** Each run that skips the install-wide entries, `cleanup.sh` or `cleanup_logs.sh`, adds one to a count kept in `logs/temp-purge-install-skip.streak` at the kanban root. The seventh skip in a row writes one operator inbox entry, source `temp-purge`, to the project whose lock was held last, and none again while the streak lasts. A completed install-wide sweep ends the streak; a dry run counts nothing. Nothing waits on the entry, and the run's exit status is the same with or without it. Its `How to answer` names the commands that list the held locks and preview the sweep; close it as [OPERATIONS.md](OPERATIONS.md) "The operator inbox" shows.
+5. **A skipped sweep is retried when a wake ends; seven skips in a row raise one inbox entry.** Each scheduled run that skips the install-wide entries, `cleanup.sh` or `cleanup_logs.sh`, adds one to a count kept in `logs/temp-purge-install-skip.streak` at the kanban root. While that file exists, every wake, after it has given back its chain locks, checks the locks: with none held under `locks/` it runs the same sweep as `cleanup.sh --temp-only`, with every rule above, so the subtrees and entries a scheduled run skipped go as soon as the locks are free. A wake that finds no streak file does nothing more than that one check. A retry that is skipped again adds nothing to the count. The seventh skip in a row writes one operator inbox entry, source `temp-purge`, to the project whose lock was held last, and none again while the streak lasts. A completed install-wide sweep, scheduled or retried, ends the streak; a dry run counts nothing and starts no retry. Nothing waits on the entry, and the run's exit status is the same with or without it. Its `How to answer` says the next wake that ends with no lock held sweeps by itself and names the command that lists the held locks; close it as [OPERATIONS.md](OPERATIONS.md) "The operator inbox" shows.
 
 ### Age
 
@@ -445,14 +452,14 @@ A value that is not a whole number, or a `cron_log_keep` below 1, prints a `WARN
 
 ## Log bounds on a pseudocron host
 
-A pseudocron install runs both cleanup scripts every hour: `cleanup.sh` at minute 0 and `cleanup_logs.sh` at minute 30, from the two active lines every tier template carries (`pseudocron.md` in the repository checkout, "Maintenance jobs"). Every bound is a size, a count or an age, so hourly runs enforce the same limits a cron run does, with less overshoot between runs. Under cron the same table holds at the crontab's cadence.
+A pseudocron install runs both cleanup scripts every hour: `cleanup.sh` at minute 0 and `cleanup_logs.sh` at minute 15, from the two active lines every tier template carries (`pseudocron.md` in the repository checkout, "Maintenance jobs"). Every bound is a size, a count or an age, so hourly runs enforce the same limits a cron run does, with less overshoot between runs. Under cron the same table holds at the crontab's cadence.
 
 | Log | What bounds it | When, under pseudocron |
 |---|---|---|
-| `logs/cron-*.log` — every job's output, the cleanup jobs' own included | Renamed to `.1` once larger than `cron_log_max_bytes`, at most `cron_log_keep` copies kept ("Log bounds" above) | Hourly, minute 30 |
-| `logs/pseudocron.log` | The same rule, copied to `.1` and emptied in place | Hourly, minute 30 |
+| `logs/cron-*.log` — every job's output, the cleanup jobs' own included | Renamed to `.1` once larger than `cron_log_max_bytes`, at most `cron_log_keep` copies kept ("Log bounds" above) | Hourly, minute 15 |
+| `logs/pseudocron.log` | The same rule, copied to `.1` and emptied in place | Hourly, minute 15 |
 | `logs/agents/*.log` — the batch logs | Trivial logs (smaller than `PGAI_CLEANUP_TRIVIAL_LOG_BYTES`, older than `PGAI_CLEANUP_TRIVIAL_LOG_HOURS`) deleted, and every log past `PGAI_CLEANUP_RETENTION_DAYS` | Hourly, minute 0 (`cleanup.sh` Steps 0 and 1) |
-| | Logs under 1024 bytes and two or more whole days old deleted; only the newest `batch_log_keep` kept | Hourly, minute 30 |
+| | Logs under 1024 bytes and two or more whole days old deleted; only the newest `batch_log_keep` kept | Hourly, minute 15 |
 | `logs/debug/<agent>.log`, kanban-wide and per project | Moved to `logs/debug/archive/<YYYYMMDD>-<agent>.log` once last written on an earlier UTC day; archives deleted past `PGAI_CLEANUP_RETENTION_DAYS` | The first run after each UTC midnight, minute 0 (`cleanup.sh` Step 4) |
 | `cleanup.sh` summary logs (`logs/agents/cleanup-*.log`) and `purge-old-files.sh` audit logs (`logs/purge-*.log`) | Deleted past `PGAI_CLEANUP_RETENTION_DAYS`. An hourly full run writes one summary log per project, so 24 a day per project are kept until they reach that age | Hourly, minute 0 (`cleanup.sh` Steps 1 and 4) |
 
@@ -472,9 +479,9 @@ For a project name not in `projects.cfg`, Step 2c removes:
 - the `locks/task-liveness/` records of tasks only that project holds, once their agent is dead;
 - `locks/wake-idle-<agent>-<project>.stamp` and `locks/wake-halt-<agent>-<project>.stamp`;
 - `locks/repo-wake-<id>.lock` when no registered project resolves to that id;
-- the project's temp subtree, `<temp root>/projects/<project>/`, once nothing in it changed for a day and no process runs inside it, and only when its owner marker names this install (below).
+- the project's temp subtree, `<temp root>/projects/<project>/` or `<temp root>/projects/<project>@<hash>/` (the project name is the folder name before `@`), once nothing in it changed for a day and no process runs inside it, and only when its owner marker names this install (below).
 
-**Another install's temp subtree is kept.** Several installs may share one temp root. When a project's temp subtree is created, it gets an owner marker, `.kanban-root`, holding the kanban root of the install that made it; the marker is never rewritten. Step 2c removes a subtree only when its marker names this install's root. A subtree whose marker names another root is that install's: it is kept, with one line naming that root. A subtree with no marker, or one that cannot be read or names no root, is kept too, with one line giving the `rm -rf` command that removes it by hand once no install uses it. `scripts/cleanup/test-cleanup.sh` likewise never lists a folder inside a subtree whose marker names another root.
+**Another install's temp subtree is kept.** Several installs may share one temp root. When a project's temp subtree is created, it gets an owner marker, `.kanban-root`, holding the kanban root and the install id of the install that made it. The install id is one random line in the kanban root's `.install-id`, written the first time the install marks a folder and kept by `upgrade.sh`; it does not change when the install is moved, so a moved install keeps its folders and their worktrees, rewriting the kanban root in each marker the next time it uses the folder, and a new install at the old path does not own them. A copy of an install has the same id at two paths; the kanban root in the marker then decides. A marker written before markers held an id names only a kanban root and is read as that install's; it gets the id the next time that install uses the folder. A second install with a project of the same name uses its own folder, `projects/<project>@<hash>`, the hash taken from its install id, so the two never share one. Step 2c removes a subtree only when its marker names this install. A subtree whose marker names another install is that install's: it is kept, with one line naming it. A subtree with no marker, or one that cannot be read or names no root, is kept too, with one line giving the `rm -rf` command that removes it by hand once no install uses it. `scripts/cleanup/test-cleanup.sh` likewise never lists a folder inside a subtree whose marker names another install.
 
 **A held lock is kept.** A lock file goes only when a non-blocking `flock` on it is granted, and the flock is held across the delete. A lock another process holds is kept and logged with its holder; the next run tries again.
 
@@ -490,6 +497,7 @@ The step logs one line per item removed or kept, with the reason a kept item sta
 - **What stays at the live temp root.** The runner's own outputs: the `*.exit` files, `lint/*.json`, the findings file, the green ledger, durations and coverage.
 - **Green removes, red keeps.** After a run that exits 0 the scratch root is removed. After any other exit it is kept for inspection, and one `[gated-runner] scratch root kept for inspection` line names it and the `rm -rf` that removes it. The scheduled temp purge removes a kept scratch root once it is older than one day and no process works inside it ("What goes and what stays", above). `scripts/cleanup/test-cleanup.sh` also looks in the system temp folder, for scratch roots earlier versions left there.
 - **No scratch root, no run.** When it cannot be made, the run stops before pytest with exit 2.
+- **Leftover tmux servers are ended.** On every exit, targeted and `--pre-merge` runs included, the unit and integration runners end each leftover `pgai-test-*` tmux server, at any age, in the directories the temp purge searches ("What one sweep does", above): one whose `<pid>` is no live process is ended and its socket removed. They then remove the stale `pgai-*` sockets in your tmux directory that have no live server and are at least a minute old, and print one `[gated-runner] tmux_socket_sweep:` line with both counts. `scripts/cleanup/test-cleanup.sh` does the same for leftover servers, at any age and also while a wake lock is held: its dry run prints one `Would end leftover tmux server` line for each, and `--delete` ends each and prints `Ended leftover tmux server`. A server whose `<pid>` is a live process, or on a socket under any other name, is never ended. Neither changes its exit code.
 
 The integration runner does not make a scratch root. The replay line each run prints is in [test-authoring-guidelines.md](test-authoring-guidelines.md), "The two gated test scripts".
 
@@ -525,4 +533,4 @@ Nothing was eligible. This is success, not failure. The run log under `$KANBAN_R
 If you ran with `--archive`, extract from `$KANBAN_ROOT/archive/purge-TIMESTAMP.tar.gz`. If you did not, the file is gone. Going forward, always pair `--apply` with `--archive` when you are uncertain.
 
 **A task folder I expected to be purged is still there.**
-Check three things: (1) is the task's `status.md` actually in a terminal state (`DONE` or `WONT-DO`)? (2) is the folder mtime actually past the threshold? (3) is the project's active RC still open and does its bundle reference the task? Any one of these will protect the folder.
+Check three things: (1) is the task's `status.md` actually in a terminal state (`DONE` or `WONT-DO`)? (2) is the newest change in the folder — the folder itself or any file in it — actually past the threshold? (3) is the project's active RC still open and does its bundle reference the task? Any one of these will protect the folder.

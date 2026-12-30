@@ -51,7 +51,7 @@ VALID_AGENTS="pm coder writer tester cm bug po overwatch"
 # Argument parsing (mirrors claude.sh / codex.sh for wake-batch.sh compat)
 # ---------------------------------------------------------------------------
 # shellcheck source=../lib/script_common.sh
-source "$(dirname "${BASH_SOURCE[0]:-$0}")/../lib/script_common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")/../lib/script_common.sh"
 
 # Usage text as data (per lib/script_common.sh's documented convention).
 # This script's usage intentionally prints to stderr on every path (--help's
@@ -124,7 +124,7 @@ fi
 # refuses and touches nothing.
 # ---------------------------------------------------------------------------
 if [[ -z "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" ]]; then
-  _harness_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../lib" && pwd)"
+  _harness_lib_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")/../lib" && pwd)"
   # BLOCK-WORTHY: with no kanban root named there is no fixture to run
   # against, and any guessed path would be a real install.
   # shellcheck source=../lib/error_contract.sh
@@ -143,7 +143,7 @@ if [[ ! -d "$TEAM_ROOT" ]]; then
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" && pwd)"
 
 # The synthetic TESTER report's head -- its title and its recommendation
 # section -- lives in a committed markdown fixture beside the other harness

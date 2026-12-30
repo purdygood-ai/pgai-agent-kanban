@@ -45,7 +45,7 @@ Discovery logs each quarantine. The entry gives the reason, a rename hint and th
 
 Every quarantine comes from a filename the discovery pipeline rejected.
 
-- **Wrong number or slug format.** Names must match `PRIORITY-NNNN-<slug>.md` or `BUG-NNNN-<slug>.md`. The number is exactly four digits. An optional eight-digit date may follow it immediately, as in `PRIORITY-NNNN-YYYYMMDD-<slug>.md`. The slug is lowercase letters, digits and hyphens. The usual mistakes are an under-padded number (`PRIORITY-2-…`), a date before the number (`PRIORITY-YYYYMMDD-NNN-…`) and capital letters in the slug.
+- **Wrong number or slug format.** Names must match `PRIORITY-NNNN-<slug>.md` or `BUG-NNNN-<slug>.md`. The number is zero-padded to four digits: exactly four digits below 10000, and five or six digits with no leading zero from 10000 to 999999. An optional eight-digit date may follow it immediately, as in `PRIORITY-NNNN-YYYYMMDD-<slug>.md`. The slug is lowercase letters, digits and hyphens. The usual mistakes are an under-padded number (`PRIORITY-2-…`), an over-padded one (`PRIORITY-00012-…`), a date before the number (`PRIORITY-YYYYMMDD-NNN-…`) and capital letters in the slug.
 - **Wrong prefix.** Every `.md` file in `priority/` must start with `PRIORITY-`, and every one in `bugs/` with `BUG-`. `README.md` is the only exception. Files that do not end in `.md` are ignored, not rejected.
 
 The reason discovery recorded is in the sidecar, in the QUARANTINED FILES row and in the discovery log. The listing below shows the pattern the name failed.
@@ -60,7 +60,7 @@ Recovery takes three steps. Both commands live in the installed kanban's `script
    $KANBAN_ROOT/scripts/list-rejected.sh --project <name>
    ```
 
-   Without `--project` the command lists every project. Files are grouped under a `project=<name> dir=<intake>` heading by the intake directory they came from (`priority`, `bugs` or `requirements`). That directory comes from the sidecar, or else from the `PRIORITY-`/`BUG-` prefix. Each file shows its name, its quarantine time and the reason its name fails the pattern. If the command finds nothing, it prints `(no quarantined files found across all projects)`.
+   Without `--project` the command lists every project. Files are grouped under a `project=<name> dir=<intake>` heading by the intake directory they came from (`priority`, `bugs` or `requirements`). That directory comes from the sidecar, or else from the `PRIORITY-`/`BUG-` prefix. Each file shows its name, its quarantine time and the reason its name fails the pattern. If the command finds nothing, it prints `(no quarantined files found for project <name>)` with `--project`, else `(no quarantined files found across all projects)`.
 
 2. **Work out the fix.** The reason line, or the sidecar's `reason`, tells you what to change. It is almost always the filename.
 
@@ -93,7 +93,7 @@ Output:
 ```
 project=pgai-chomp-man dir=priority
   PRIORITY-2-sound-effects.md  (quarantined 2026-05-17T12:31)
-  Reason: filename does not match expected pattern (^PRIORITY-[0-9]{4}(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$)
+  Reason: filename does not match expected pattern (^PRIORITY-(?:[0-9]{4}|[1-9][0-9]{4,5})(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$)
 
 To recover: scripts/recover-rejected.sh --project <name> --file <filename> [--rename NEW]
 ```
@@ -122,10 +122,10 @@ For reference, the two patterns discovery enforces:
 
 | Type | Pattern | Examples (both valid) |
 |---|---|---|
-| Priority | `^PRIORITY-[0-9]{4}(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$` | e.g. `PRIORITY-0002-sound-effects.md`, `PRIORITY-0002-20260517-sound-effects.md` |
-| Bug | `^BUG-[0-9]{4}(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$` | e.g. `BUG-0001-movement-requires-held-key.md`, `BUG-0001-20260517-movement-requires-held-key.md` |
+| Priority | `^PRIORITY-(?:[0-9]{4}|[1-9][0-9]{4,5})(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$` | e.g. `PRIORITY-0002-sound-effects.md`, `PRIORITY-0002-20260517-sound-effects.md`, `PRIORITY-10000-sound-effects.md` |
+| Bug | `^BUG-(?:[0-9]{4}|[1-9][0-9]{4,5})(?:-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$` | e.g. `BUG-0001-movement-requires-held-key.md`, `BUG-0001-20260517-movement-requires-held-key.md`, `BUG-10000-movement-requires-held-key.md` |
 
-Both types need a four-digit ID and a lowercase slug. The date segment is optional for both, and when present it comes straight after the ID.
+Both types need an ID zero-padded to four digits (five or six digits, with no leading zero, from 10000 up) and a lowercase slug. The date segment is optional for both, and when present it comes straight after the ID.
 
 ## See also
 

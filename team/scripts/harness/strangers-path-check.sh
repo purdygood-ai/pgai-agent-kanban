@@ -27,9 +27,10 @@
 #                      declared flavors only). The documented build
 #                      command (docs/docker.md Step 3, `docker/build.sh
 #                      debian`) is run with the selected flavor in place
-#                      of debian and --engine set to the engine that
-#                      answered, and the container stage launches the
-#                      pgai-kanban:<flavor> tag that build produces.
+#                      of debian, --engine set to the engine that
+#                      answered, and the run's own image name (see
+#                      "IMAGES THE RUN BUILDS"), and the container stage
+#                      launches the tag that build produces.
 #                      Default: kanban.cfg [release]
 #                      container_images. With neither, the available images
 #                      are listed and no stage runs (exit 0).
@@ -104,6 +105,27 @@
 #   with no stage run.
 #
 # ===========================================================================
+# IMAGES THE RUN BUILDS
+# ===========================================================================
+# Every image is built under a name of the run's own, never one an
+# operator's docker/build.sh gives (pgai-kanban:<flavor>,
+# pgai-kanban:latest): the documented build command gets
+# `--repository pgai-strangers-path-test-<run-id> --tag <flavor>`, so each
+# flavor's image is tagged pgai-strangers-path-test-<run-id>:<flavor> alone,
+# where <run-id> is the run's UTC start time and process id.
+#
+# Every image the run built is removed when the flavor's container check
+# ends and again when the run exits, on success, on failure and on an
+# interrupt: each tag it built (an untag only, never a forced removal, so
+# an image another tag still names stays), then every untagged image the
+# engine lists as dangling that was not dangling before the run's first
+# build -- the intermediate images a failed build leaves -- repeated while
+# removing one exposes its parent. Images on the machine before the run
+# are neither removed nor retagged. A removal the engine refuses (an image
+# a container still uses) is logged and never changes the verdict or the
+# exit code.
+#
+# ===========================================================================
 # EXECUTION ORDER VS REPORT ORDER
 # ===========================================================================
 # The four stages are REPORTED in the fixed order the ticket names them:
@@ -132,14 +154,18 @@
 #   - Step 4 ("export PGAI_AGENT_KANBAN_ROOT_PATH=...") sets a THROWAWAY
 #     path rather than the doc's own $HOME/pgai_agent_kanban literal —
 #     using the literal would populate the operator's real install.
+#   - Step 3 ("docker/build.sh debian") is run with the selected flavor,
+#     the probed engine and the run's own image name (see "IMAGES THE RUN
+#     BUILDS") -- building under the doc's names would replace the
+#     operator's own pgai-kanban:<flavor> and pgai-kanban:latest.
 #   - Step 6 ("team/scripts/container-shell.sh") launches with `-it`,
 #     which requires a real terminal this fixture does not have
 #     ("cannot attach stdin to a TTY-enabled container because stdin is
 #     not a terminal" is docker's own refusal for this exact shape). The
 #     container stage instead runs the same engine and the same two
-#     mounts container-shell.sh documents against the pgai-kanban:<flavor>
-#     tag the flavor's build produced (Step 6 names pgai-kanban:latest,
-#     which only ever names the flavor built last), through
+#     mounts container-shell.sh documents against the tag the flavor's
+#     build produced (Step 6 names pgai-kanban:latest, an operator's
+#     image, which also only ever names the flavor built last), through
 #     `docker run --rm` with piped stdin instead of `-it` — every mount
 #     contract condition docker/entrypoint.sh checks still runs for real.
 #     It keeps container-shell.sh's `--init`, so the launched container
@@ -182,6 +208,8 @@ source "${SCRIPT_DIR}/lib/throwaway-root.sh"
 source "${SCRIPT_DIR}/lib/docker-guide-steps.sh"
 # shellcheck source=../lib/error_contract.sh
 source "${TEAM_DIR}/scripts/lib/error_contract.sh"
+# shellcheck source=../lib/exit_trap.sh
+source "${TEAM_DIR}/scripts/lib/exit_trap.sh"
 
 log() {
   echo "[strangers-path-check] $*" >&2
@@ -197,7 +225,8 @@ _SPC_ORIG_ARGS=("$@")
 container_tier_take_args "$@"
 set -- ${CONTAINER_TIER_REST_ARGS[@]+"${CONTAINER_TIER_REST_ARGS[@]}"}
 
-_USAGE_TEXT="$(grep '^#' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | sed -n '2,166p')"
+# The usage text is the header comment: from line 2 to `set -euo pipefail`.
+_USAGE_TEXT="$(sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | grep '^#' | sed 's/^# \{0,1\}//')"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -392,6 +421,108 @@ CLAUDE_CONFIG_DIR="${RUN_ROOT}/claude-config"
 log "run root: ${RUN_ROOT}"
 log "install root (throwaway): ${INSTALL_ROOT}"
 
+# ---------------------------------------------------------------------------
+# Images the run builds, and their removal (header: "IMAGES THE RUN BUILDS")
+#
+# IMAGE_LANE_REPOSITORY is the one repository every build of this run tags
+# into. image_lane_note_build records a build before it starts, snapshotting
+# the engine's dangling images the first time that engine is used;
+# image_lane_remove_built_images removes what the run built and is safe to
+# call any number of times. It runs after each flavor's check and from the
+# EXIT trap, so an early return, a failed stage or an interrupt still
+# removes every image the run built.
+# ---------------------------------------------------------------------------
+IMAGE_LANE_RUN_ID="$(date -u +%Y%m%d%H%M%S)-$$"
+IMAGE_LANE_REPOSITORY="$(docker_guide_test_repository "$IMAGE_LANE_RUN_ID")"
+IMAGE_LANE_ENGINES=()       # every engine a build ran under, in first-use order
+IMAGE_LANE_BUILT=()         # "<engine> <tag>" for every build not yet removed
+IMAGE_LANE_REMOVAL_PASSES=20
+
+# _image_lane_dangling <engine>: the engine's dangling (untagged, childless)
+# image IDs, one per line, sorted. Returns the listing's own status.
+_image_lane_dangling() {
+  local listing
+  listing="$(pgai_docker "$1" images -q --no-trunc --filter dangling=true 2>/dev/null)" || return 1
+  printf '%s\n' "$listing" | sed '/^[[:space:]]*$/d' | sort -u
+}
+
+# _image_lane_snapshot <engine>: the file holding <engine>'s dangling images
+# from before the run's first build under it.
+_image_lane_snapshot() {
+  printf '%s/dangling-before-%s.txt\n' "$RUN_ROOT" "${1##*/}"
+}
+
+# image_lane_note_build <engine> <tag>: call before the build starts.
+image_lane_note_build() {
+  local engine="$1" tag="$2" known=false e
+  for e in ${IMAGE_LANE_ENGINES[@]+"${IMAGE_LANE_ENGINES[@]}"}; do
+    [[ "$e" == "$engine" ]] && known=true
+  done
+  if [[ "$known" != "true" ]]; then
+    IMAGE_LANE_ENGINES+=("$engine")
+    local snapshot
+    snapshot="$(_image_lane_snapshot "$engine")"
+    if ! _image_lane_dangling "$engine" > "$snapshot"; then
+      # Without a before-list no untagged image can be told apart from one
+      # the machine already had, so none is removed under this engine.
+      rm -f "$snapshot"
+      log "images: '${engine} images --filter dangling=true' failed; untagged images a failed build leaves under ${engine} will not be removed"
+    fi
+  fi
+  IMAGE_LANE_BUILT+=("${engine} ${tag}")
+}
+
+# image_lane_remove_built_images: remove every tag the run built, then the
+# dangling images that appeared since each engine's snapshot. Always
+# returns 0; a refused removal is logged.
+image_lane_remove_built_images() {
+  local entry engine tag
+  for entry in ${IMAGE_LANE_BUILT[@]+"${IMAGE_LANE_BUILT[@]}"}; do
+    engine="${entry%% *}"
+    tag="${entry#* }"
+    # Only a tag the build produced is removed; an absent one (the build
+    # failed before tagging) is nothing to remove.
+    if pgai_docker "$engine" image inspect "$tag" >/dev/null 2>&1; then
+      if pgai_docker "$engine" rmi "$tag" >/dev/null 2>&1; then
+        log "images: removed ${tag} (${engine})"
+      else
+        log "images: '${engine} rmi ${tag}' was refused; remove it by hand: ${engine} rmi ${tag}"
+      fi
+    fi
+  done
+  IMAGE_LANE_BUILT=()
+  for engine in ${IMAGE_LANE_ENGINES[@]+"${IMAGE_LANE_ENGINES[@]}"}; do
+    _image_lane_remove_new_dangling "$engine"
+  done
+  return 0
+}
+
+# _image_lane_remove_new_dangling <engine>: remove the dangling images not in
+# the engine's snapshot, pass after pass while a pass removes something
+# (removing a failed build's last layer leaves its parent dangling).
+_image_lane_remove_new_dangling() {
+  local engine="$1" snapshot pass current id removed
+  snapshot="$(_image_lane_snapshot "$engine")"
+  [[ -f "$snapshot" ]] || return 0
+  for (( pass = 0; pass < IMAGE_LANE_REMOVAL_PASSES; pass++ )); do
+    current="$(_image_lane_dangling "$engine")" || return 0
+    removed=0
+    while IFS= read -r id; do
+      [[ -n "$id" ]] || continue
+      if pgai_docker "$engine" rmi "$id" >/dev/null 2>&1; then
+        log "images: removed untagged ${id} (${engine})"
+        removed=$((removed + 1))
+      else
+        log "images: '${engine} rmi ${id}' was refused; remove it by hand: ${engine} rmi ${id}"
+      fi
+    done < <(comm -13 "$snapshot" <(printf '%s\n' "$current" | sed '/^$/d'))
+    [[ "$removed" -gt 0 ]] || return 0
+  done
+  return 0
+}
+
+exit_trap_add image_lane_remove_built_images
+
 # ===========================================================================
 # STAGE: install
 # ===========================================================================
@@ -469,6 +600,7 @@ container_stage() {
     STAGE_VERDICT[container]="not-attempted"
     STAGE_DETAIL[container]=""
     _container_stage_image "$image"
+    image_lane_remove_built_images
     case "${STAGE_VERDICT[container]}" in
       FAIL) verdict="FAIL" ;;
       COULD-NOT-ATTEMPT) [[ "$verdict" != "FAIL" ]] && verdict="COULD-NOT-ATTEMPT" ;;
@@ -519,11 +651,13 @@ _container_stage_image() {
   local -a build_lines=()
   local build_cmd_line="${STEP_CMD_LINES[-1]:-${STEP_HEADING_LINE}}"
   local i flavor_cmd built=false
+  local image_tag
+  image_tag="$(docker_guide_flavor_image_tag "$image" "$IMAGE_LANE_REPOSITORY")"
   for i in "${!STEP_CMD_TEXTS[@]}"; do
     local cmd="${STEP_CMD_TEXTS[$i]}"
-    # The documented block builds debian; swap in the selected flavor and
-    # the engine that answered the probe.
-    if flavor_cmd="$(docker_guide_flavor_build_command "$cmd" "$image" "$engine")"; then
+    # The documented block builds debian; swap in the selected flavor, the
+    # engine that answered the probe, and this run's own image name.
+    if flavor_cmd="$(docker_guide_flavor_build_command "$cmd" "$image" "$engine" "$IMAGE_LANE_REPOSITORY")"; then
       cmd="$flavor_cmd"
       build_cmd_line="${STEP_CMD_LINES[$i]}"
       built=true
@@ -536,13 +670,12 @@ _container_stage_image() {
     STAGE_DETAIL[container]="docs/docker.md:${build_cmd_line} — Step 3's block has no 'docker/build.sh FLAVOR' command, so the harness cannot build the '${image}' flavor or know the tag it would produce"
     return
   fi
+  image_lane_note_build "$engine" "$image_tag"
   if ! run_doc_block "$REPO_ROOT" "$build_log" "${build_lines[@]}"; then
     STAGE_VERDICT[container]="FAIL"
     STAGE_DETAIL[container]="docs/docker.md:${build_cmd_line} — build block exited ${RUN_DOC_BLOCK_EXIT}. Log: ${build_log}"
     return
   fi
-  local image_tag
-  image_tag="$(docker_guide_flavor_image_tag "$image")"
 
   # Step 6 documents `team/scripts/container-shell.sh`, which runs the
   # engine with `-it` — a real terminal this fixture does not have. See

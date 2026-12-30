@@ -331,8 +331,12 @@ dashboard_pane_visible() {
 # Flicker-free redraw: runs the renderer to completion with its stdout
 # captured, then paints the frame in one write -- cursor-home, each line of
 # the output followed by a clear-to-end-of-line (erasing stale trailing
-# characters from the previous, possibly-wider render), then clear-below.
-# A last line with no newline is not painted. The three strings are
+# characters from the previous, possibly-wider render) and separated from
+# the next by a newline, with none after the last, then clear-below
+# (dashboard_cadence_paint_frame, lib/cadence_redraw.sh). At most the
+# pane's row count of lines is painted: the first ones, or the last ones
+# when the loop runs with --tail (dashboard_cadence_set_tail), so the pane
+# never scrolls. A last line with no newline is not painted. The three strings are
 # resolved once per loop (dashboard_cadence_terminal_strings), never per
 # line. The renderer's exit status is left in _PGAI_CADENCE_RENDER_STATUS.
 # A renderer that exits non-zero or prints nothing has failed

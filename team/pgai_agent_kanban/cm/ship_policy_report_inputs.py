@@ -28,12 +28,14 @@ values cm_ship_policy's systemic_risk=high row reads.
   included (each finding followed by its sub-findings, in report order).
 - Only a finding whose OWN ``systemic_risk`` is ``high`` counts, so an
   unrelated low-risk finding's Regression never leaks into the decision.
-- Across the counted findings ``yes`` beats ``no`` for regression, and
-  ``breakage`` / ``destructive`` beat ``none`` for integrity (a later
-  ``breakage`` or ``destructive`` replaces an earlier one). An absent or
-  unrecognised value never downgrades a value another finding already
-  set. With no counted value a dimension reads ``unknown`` -- the
-  fail-loud input the matrix treats as "not clear to ship".
+- Across the counted findings the worst value wins: ``yes`` over
+  ``unknown`` over ``no`` for regression, and ``breakage`` / ``destructive``
+  over ``unknown`` over ``none`` for integrity (a later ``breakage`` or
+  ``destructive`` replaces an earlier one). A counted finding whose value
+  is absent or unrecognised counts as ``unknown``, so one finding that does
+  not say is never cleared by another that does. With no counted finding a
+  dimension reads ``unknown`` -- the fail-loud input the matrix treats as
+  "not clear to ship".
 - A report that cannot be read prints ``unknown unknown``. A readable
   report with no finding at all prints the same, after one stderr line
   naming the report path and saying the values defaulted for that reason,
@@ -45,9 +47,9 @@ Report values (``values``)
 Prints five ``key=value`` lines, in this order::
 
     recommendation=<pass|ship-with-concerns|ship-with-serious-concerns|none|unparseable>
-    recommendation_raw=<the value line as written, or "none" when absent>
+    recommendation_raw=<the line the value was read from, as written, or "none" when absent>
     systemic_risk=<low|medium|high|none|unparseable>
-    systemic_risk_raw=<the value line as written, or "none" when absent>
+    systemic_risk_raw=<the line the value was read from, as written, or "none" when absent>
     has_large_fix_effort=<yes|no>
 
 - ``recommendation`` / ``systemic_risk`` are the parser's report-level
@@ -60,8 +62,10 @@ Prints five ``key=value`` lines, in this order::
   (cm_ship_policy floors it to the SHIP-WITH-CONCERNS row and Step 4d files
   a bug quoting the ``*_raw`` line).
 - The ``*_raw`` lines are the parser's ``TesterReport.raw`` values: the
-  value line as the report wrote it, HTML comments removed, so a caller
-  filing a bug can quote it verbatim.
+  line the parser read the value from (a section's value line, or the
+  field line itself when the report has no such section) as the report
+  wrote it, HTML comments removed, so a caller filing a bug can quote it
+  verbatim.
 - ``has_large_fix_effort`` is ``yes`` when any finding's (or nested
   sub-finding's) own ``fix_effort`` is ``large``; prose, the template
   legend and text outside every finding never set it.
@@ -85,6 +89,12 @@ report), and prints ``key=value`` lines::
     mismatch_raw=<raw field text>             this order)
     mismatch_path=<README.md path>
 
+- The folders read are the live task folders under the tasks directory and
+  the project's archived ones (``archive/<project>/tasks/``, through
+  ``pgai_agent_kanban.archive.lookup.task_dirs_with_archived``), so a
+  deleted TESTER task decides the release as it did before the delete; a
+  task that is live is read from its live folder, also when the archive
+  holds one of the same ID.
 - Only a folder holding both ``README.md`` and ``status.md`` is read. Each
   field is read through ``pgai_agent_kanban.cm.read_state_field`` (whose
   section comes from ``pgai_agent_kanban.task_status.read_section``); a
@@ -92,11 +102,13 @@ report), and prints ``key=value`` lines::
   UTF-8 reads as U+FFFD, so one such file never hides the other tasks.
 - A candidate is a task whose ``## Role`` reads TESTER (its first word,
   bold markers, backticks and case ignored) and whose ``## Release
-  Version``, reduced by ``pgai_agent_kanban.cm.release_version.version_token``,
-  equals the active RC (compared lowercased). A Release Version reading
-  ``none`` is a task that targets no RC and is skipped silently.
-- A TESTER-role task whose Release Version is present but not
-  version-shaped (``vX.Y.Z`` after normalisation) is never a candidate and
+  Version``, read by
+  ``pgai_agent_kanban.cm.release_version.release_version_of`` (a branch
+  prefix such as ``ai_`` tolerated, as every other reader of the field
+  does), equals the active RC (compared lowercased). A Release Version
+  reading ``none`` is a task that targets no RC and is skipped silently.
+- A TESTER-role task whose Release Version is present but names no
+  release version (``vX.Y.Z`` after normalisation) is never a candidate and
   is reported as a ``Release Version`` mismatch, whatever the active RC.
 - A candidate whose Role is not exactly ``TESTER``, or whose Release Version
   is not exactly the active RC as written (surrounding whitespace ignored),
@@ -127,7 +139,7 @@ report), and prints ``key=value`` lines::
 - Every mismatch is narrated on stderr as it is found, naming the task, the
   field, its raw text and the README path; the stderr lines are flushed
   before any stdout line, so a caller merging both streams reads the
-  values after the narration. A missing tasks directory finds nothing.
+  values after the narration. A missing tasks directory finds no live task.
 
 Usage (CLI):
     python3 -m pgai_agent_kanban.cm.ship_policy_report_inputs dims <report>
@@ -169,7 +181,7 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.cm.read_state_field import read_state_field  # noqa: E402
-from pgai_agent_kanban.cm.release_version import VERSION_SHAPE_RE, version_token  # noqa: E402
+from pgai_agent_kanban.cm.release_version import release_version_of, version_token  # noqa: E402
 from pgai_agent_kanban.reports.tester_report import (  # noqa: E402
     TesterReport,
     parse_report_text,
@@ -213,20 +225,26 @@ def all_findings(report: TesterReport) -> list:
 def finding_dimensions(report: TesterReport) -> tuple[str, str]:
     """``(regression, integrity)`` merged over the high-risk findings; see
     the module docstring, "Finding dimensions"."""
-    regression = UNKNOWN
-    integrity = UNKNOWN
+    regression = integrity = None
     for finding in all_findings(report):
         if finding.systemic_risk != "high":
             continue
-        if finding.regression == "yes":
-            regression = "yes"
-        elif finding.regression == "no" and regression != "yes":
-            regression = "no"
-        if finding.integrity in ("breakage", "destructive"):
-            integrity = finding.integrity
-        elif finding.integrity == "none" and integrity not in ("breakage", "destructive"):
-            integrity = "none"
-    return regression, integrity
+        regression = _worse(regression, finding.regression, _REGRESSION_RANK)
+        integrity = _worse(integrity, finding.integrity, _INTEGRITY_RANK)
+    return regression or UNKNOWN, integrity or UNKNOWN
+
+
+# How bad each value is for the merge: a finding that does not say ranks
+# between the cleared value and the stated worst one.
+_REGRESSION_RANK = {"no": 0, UNKNOWN: 1, "yes": 2}
+_INTEGRITY_RANK = {"none": 0, UNKNOWN: 1, "breakage": 2, "destructive": 2}
+
+
+def _worse(current: str | None, value: str | None, rank: dict) -> str:
+    """The worse of *current* and *value* by *rank*; a value *rank* does not
+    hold reads ``unknown``, and of two equally bad values the later wins."""
+    value = value if value in rank else UNKNOWN
+    return value if current is None or rank[value] >= rank[current] else current
 
 
 def _cleaned(raw: str) -> str:
@@ -352,48 +370,53 @@ def tester_task_lookup(tasks_dir: str, active_rc: str, release_state: str | None
     and mismatch rules. *release_state* is the project's release-state.md,
     which scopes the candidates to the RC's current open; None keeps every
     candidate. Reads only; never raises for a missing *tasks_dir*."""
+    # Imported here, not at module level: the archive package is loaded only
+    # by a release's lookup, never by approval_gate's importers, which reach
+    # this module for its cutoff helpers alone.
+    from pgai_agent_kanban.archive.lookup import task_dirs_with_archived
+
     active_rc_token = active_rc.strip().lower()
     result = TesterTaskLookup()
     candidates = []  # (task_dir, state)
-    if os.path.isdir(tasks_dir):
-        for name in sorted(os.listdir(tasks_dir)):
-            task_dir = os.path.join(tasks_dir, name)
-            readme = os.path.join(task_dir, "README.md")
-            status = os.path.join(task_dir, "status.md")
-            if not (os.path.isdir(task_dir) and os.path.isfile(readme) and os.path.isfile(status)):
-                continue
-            role_raw = _read_task_field(readme, "Role")
-            if role_raw is None or _first_word(re.sub(r"[*`]", " ", role_raw)) != "tester":
-                continue
-            version_raw = _read_task_field(readme, "Release Version")
-            if version_raw is None:
-                continue
-            version = version_token(version_raw)
-            if version == "none":
-                continue
-            if not VERSION_SHAPE_RE.match(version):
-                result.mismatches.append(("Release Version", version_raw, readme))
-                result.notes.append(
-                    f"TESTER task {name}: Release Version {version_raw!r} in "
-                    f"{readme} is not version-shaped (expected vX.Y.Z); the task "
-                    f"cannot be tied to any RC and is not a candidate for {active_rc}"
-                )
-                continue
-            if version != active_rc_token:
-                continue
-            if role_raw.strip() != "TESTER":
-                result.mismatches.append(("Role", role_raw, readme))
-                result.notes.append(
-                    f"TESTER task {name}: Role {role_raw!r} in {readme} matched TESTER only after normalization"
-                )
-            if version_raw.strip() != active_rc.strip():
-                result.mismatches.append(("Release Version", version_raw, readme))
-                result.notes.append(
-                    f"TESTER task {name}: Release Version {version_raw!r} in "
-                    f"{readme} matched {active_rc} only after normalization"
-                )
-            state = _read_task_field(status, "State")
-            candidates.append((task_dir, state if state is not None else "none"))
+    for folder in task_dirs_with_archived(tasks_dir):
+        name = folder.name
+        task_dir = str(folder)
+        readme = os.path.join(task_dir, "README.md")
+        status = os.path.join(task_dir, "status.md")
+        if not (os.path.isfile(readme) and os.path.isfile(status)):
+            continue
+        role_raw = _read_task_field(readme, "Role")
+        if role_raw is None or _first_word(re.sub(r"[*`]", " ", role_raw)) != "tester":
+            continue
+        version_raw = _read_task_field(readme, "Release Version")
+        if version_raw is None:
+            continue
+        version = release_version_of(version_raw)
+        if not version and version_token(version_raw) == "none":
+            continue
+        if not version:
+            result.mismatches.append(("Release Version", version_raw, readme))
+            result.notes.append(
+                f"TESTER task {name}: Release Version {version_raw!r} in "
+                f"{readme} is not version-shaped (expected vX.Y.Z); the task "
+                f"cannot be tied to any RC and is not a candidate for {active_rc}"
+            )
+            continue
+        if version != active_rc_token:
+            continue
+        if role_raw.strip() != "TESTER":
+            result.mismatches.append(("Role", role_raw, readme))
+            result.notes.append(
+                f"TESTER task {name}: Role {role_raw!r} in {readme} matched TESTER only after normalization"
+            )
+        if version_raw.strip() != active_rc.strip():
+            result.mismatches.append(("Release Version", version_raw, readme))
+            result.notes.append(
+                f"TESTER task {name}: Release Version {version_raw!r} in "
+                f"{readme} matched {active_rc} only after normalization"
+            )
+        state = _read_task_field(status, "State")
+        candidates.append((task_dir, state if state is not None else "none"))
 
     cutoff, origin = current_open_cutoff(release_state)
     if cutoff is not None and candidates:

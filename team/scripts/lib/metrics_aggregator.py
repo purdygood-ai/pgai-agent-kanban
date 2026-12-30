@@ -59,9 +59,21 @@ Per-RC rollup (projects/<name>/metrics/rc/<v>.json):
         }, ...
       }
     },
-    "bugs_filed_during_verification": [],
-    "operator_interventions": [],
+    "bugs_filed_during_verification": ["BUG-NNNN", ...],
+                                  -- see BUGS AND OPERATOR INTERVENTIONS
+    "operator_interventions": [
+      {"timestamp": "...", "stop_overridden": "...", "reason": "..."}, ...
+    ],
     "input_files": {},
+    "task_figures": {             -- what each counted task added, by task
+      "ROLE-YYYYMMDD-NNN-slug": { -- ID (see PURGED TASKS): its "agent", its
+        "agent": "coder",         -- "tokens" and "by_model" (the token
+        "tokens": {...},          -- entry shape above), and, when it has
+        "by_model": {...},        -- them, its "seconds" and its
+        "seconds": <number>,      -- "codegraph_queries" block
+        "codegraph_queries": {...}
+      }, ...
+    },
     "codegraph_queries": {        -- present only when a task of this RC
       "total": <int>,             -- counted a code-graph verb run; absent
       "by_subcommand": {          -- otherwise (see CODE-GRAPH QUERIES)
@@ -88,6 +100,8 @@ Per-day rollup (projects/<name>/metrics/day/<YYYY-MM-DD>.json):
       "total": <int>,
       "by_agent": { "coder": <int>, ... }
     },
+    "task_ids": ["ROLE-YYYYMMDD-NNN-slug", ...],  -- every task counted, sorted;
+                                  -- one ID per task in tasks.total
     "tokens": {
       "total": { "input": ..., "output": ..., "cache_read": ..., "cache_write": ..., "invocations": ... },
       "by_model": { ... },
@@ -100,6 +114,19 @@ Per-day rollup (projects/<name>/metrics/day/<YYYY-MM-DD>.json):
                                   -- elapsed_seconds; 0 means no duration
     }
   }
+
+BUGS AND OPERATOR INTERVENTIONS
+===============================
+
+"bugs_filed_during_verification" lists the bug IDs claimed in the project's
+bugs/.bug-claims.log between the RC's "opened_at" and "closed_at", both
+inclusive (no upper bound when "closed_at" is absent; empty when "opened_at"
+is), in file order, each ID once. "operator_interventions" holds one object
+per "## Operator Override" block in the project's release-state.md whose
+"Version:" is the RC. A missing claims log or override block gives []. Both
+are read by pgai_agent_kanban.metrics.rc_events, which documents the formats.
+history.csv counts the two lists as "bugs_filed_during" and
+"operator_waivers".
 
 CODE-GRAPH QUERIES
 ==================
@@ -130,6 +157,26 @@ known provider prefix is left unchanged (and a single warning is emitted).
 Every "by_agent" key is an agent name normalised by
 pgai_agent_kanban.lib.agent_metrics.normalise_agent_name(): a recorded agent
 field of "- agent: tester" is written as "tester".
+
+PURGED TASKS
+============
+
+"task_figures" saves what each counted task added. A rewrite counts every
+task that has a tokens.json from that file and carries over, as saved, the
+entries of tasks the saved rollup counted that have no tokens.json anywhere
+in the project now (a purged folder), so a purged task stays counted in
+"tasks", "tokens", "wall" and "codegraph_queries". A task that now names
+another release is counted only there. A saved rollup without
+"task_figures" that counts more tasks than are left is kept as saved, with
+one WARNING line naming it: nothing says what the missing tasks added.
+
+UNKNOWN RELEASE
+===============
+
+A version no task names and with no release-state/<version>.json gets no
+rollup: the run writes nothing, prints the
+metrics_aggregator.unknown_release refusal and exits 1. A saved rollup of
+such a version (its tasks all purged since) is kept as it is.
 
 ARCHIVED TASKS
 ==============
@@ -251,10 +298,11 @@ one specific historical rollup corrected re-runs this CLI for that version
 by hand (--rc), which is the supported regeneration path. Two reasons
 converge on not backfilling automatically:
 
-  1. aggregate_rc() always recomputes a rollup from scratch from its source
-     tokens.json files (see IDEMPOTENCY below) and never reads or merges
-     into a prior rollup -- there is no code path that could patch a field
-     into an existing file even if backfilling were wanted.
+  1. aggregate_rc() always recomputes a rollup from its source
+     tokens.json files (see IDEMPOTENCY below); from a prior rollup it reads
+     only the "task_figures" of purged tasks -- there is no code path that
+     could patch a field into an existing file even if backfilling were
+     wanted.
   2. projects/<name>/metrics/rc/*.json is the only per-RC, per-agent
      source that exists. The other persisted metrics record,
      metrics/history.csv, carries only an RC-level figure with no
@@ -274,7 +322,8 @@ IDEMPOTENCY
 ===========
 
 The rollup is fully recomputed from source tokens.json (and
-codegraph_queries.json) files on each call.
+codegraph_queries.json) files on each call, plus the saved "task_figures"
+entries of purged tasks (PURGED TASKS above).
 Writing is done atomically: the payload is serialised with deterministic key
 ordering (sort_keys=True) and written through the shared atomic writer
 (pgai_agent_kanban.lib.atomic_write: a same-directory temp file, fsync, then
@@ -299,7 +348,8 @@ USAGE (CLI)
 
   Exit codes:
     0 -- success (warnings may be emitted to stderr)
-    1 -- a missing project directory, or a --day that is not YYYY-MM-DD
+    1 -- a missing project directory, a --day that is not YYYY-MM-DD, or an
+         --rc no task and no release-state file names (UNKNOWN RELEASE)
     2 -- usage error, including no kanban root: one line naming --kanban-root
 """
 
@@ -334,7 +384,19 @@ from pgai_agent_kanban.env import no_root_line, resolve_kanban_root  # noqa: E40
 from pgai_agent_kanban.lib.agent_metrics import normalise_agent_name  # noqa: E402
 from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
 from pgai_agent_kanban.lib.provider_usage import SCRIPT_PROVIDER, record_fresh_input_tokens  # noqa: E402
+from pgai_agent_kanban.lib.error_contract import emit_error_contract, shell_quote  # noqa: E402
+from pgai_agent_kanban.lib.metrics.common import load_json_object  # noqa: E402
 from pgai_agent_kanban.metrics.codegraph_queries import rollup_query_counts  # noqa: E402
+from pgai_agent_kanban.metrics.rc_events import (  # noqa: E402
+    CLAIMS_LOG_NAME,
+    bugs_claimed_during,
+    operator_overrides_for,
+)
+from pgai_agent_kanban.metrics.saved_task_figures import (  # noqa: E402
+    FIGURES_KEY,
+    held_task_ids,
+    merge_query_counts,
+)
 from pgai_agent_kanban.metrics.task_tokens import (  # noqa: E402
     README_MD,
     all_days,
@@ -675,6 +737,72 @@ def _detect_outcome(rc_version: str, project_dir: pathlib.Path) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Per-task figures and the saved rollup
+# ---------------------------------------------------------------------------
+
+
+def _task_figures(record: dict[str, Any]) -> dict[str, Any]:
+    """What one task adds to its RC rollup, as saved under ``task_figures``.
+
+    ``agent`` (its role), ``tokens`` (its totals), ``by_model`` (its tokens
+    by canonical model), and, when it has them, ``seconds`` (its usable
+    elapsed_seconds) and ``codegraph_queries`` (its code-graph verb runs).
+    """
+    tok = record["tokens"]
+    invocations = int(tok.get("invocations", 1) or 1)
+    _, inp, out, cr, cw, inv = _extract_token_counts(tok)
+    by_model: dict[str, dict[str, Any]] = {}
+    for canonical_model, m_inp, m_out, m_cr, m_cw, m_inv in _extract_model_usage_entries(tok, invocations):
+        if canonical_model not in by_model:
+            by_model[canonical_model] = _zero_token_entry()
+        _add_tokens(by_model[canonical_model], m_inp, m_out, m_cr, m_cw, m_inv)
+    entry: dict[str, Any] = {
+        "agent": normalise_agent_name(record["agent"]),
+        "tokens": {"input": inp, "output": out, "cache_read": cr, "cache_write": cw, "invocations": inv},
+        "by_model": by_model,
+    }
+    elapsed = _extract_elapsed_seconds(tok)
+    if elapsed is not None:
+        entry["seconds"] = elapsed
+    task_dir = record.get("task_dir")
+    queries = rollup_query_counts([task_dir]) if task_dir is not None else None
+    if queries is not None:
+        entry["codegraph_queries"] = queries
+    return entry
+
+
+def _token_entry_from(counts: Any) -> tuple[int, int, int, int, int]:
+    """The five token counts of a saved token entry, in ``_add_tokens`` order; zeros where absent."""
+    counts = counts if isinstance(counts, dict) else {}
+    return tuple(  # type: ignore[return-value]
+        int(counts.get(key, 0) or 0) for key in ("input", "output", "cache_read", "cache_write", "invocations")
+    )
+
+
+def _saved_task_total(saved: dict[str, Any]) -> int:
+    """The ``tasks.total`` a saved rollup records; 0 when it records none."""
+    tasks = saved.get("tasks")
+    total = tasks.get("total") if isinstance(tasks, dict) else None
+    return total if isinstance(total, int) and not isinstance(total, bool) else 0
+
+
+def _refuse_unknown_release(project: str, rc_version: str, project_dir: pathlib.Path) -> None:
+    """Refuse to save a rollup for a version no task and no release-state file names; exits 1."""
+    # BLOCK-WORTHY (docs/blocking-site-census.md): a version nothing records
+    # (a typo) has nothing to aggregate, and saving its empty rollup would
+    # leave a release that never was among the real ones; nothing is written.
+    emit_error_contract(
+        "metrics_aggregator.unknown_release",
+        f"no task names release {rc_version} and {project_dir / 'release-state' / (rc_version + '.json')} "
+        "does not exist; no rollup was written.",
+        f"ls -1 {shell_quote(project_dir / 'release-state')} {shell_quote(project_dir / 'metrics' / 'rc')}",
+        project=project,
+    )
+    # CENSUS-ANCHOR: metrics-aggregator-unknown-release-01
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
 # Core: aggregate_rc
 # ---------------------------------------------------------------------------
 
@@ -715,55 +843,76 @@ def aggregate_rc(
     out_dir = project_dir / "metrics" / "rc"
 
     rc_version = normalise_version(version)
+    out_path = out_dir / f"{rc_version}.json"
+    state_path = project_dir / "release-state" / f"{rc_version}.json"
 
     records = scan_tasks(tasks_dir)
 
     # Filter to tasks attributed to this RC
     matching = [r for r in records if normalise_version(r.get("rc_version") or "") == rc_version]
 
+    # A release nothing records -- no task names it and it has no
+    # release-state file -- gets no rollup; one saved earlier whose tasks
+    # were all purged since is kept exactly as it is.
+    if not matching and not state_path.exists():
+        if out_path.exists():
+            print(
+                f"[metrics_aggregator] no task names {rc_version} any more; its saved rollup is kept: {out_path}",
+                file=sys.stderr,
+            )
+            return out_path
+        _refuse_unknown_release(project, rc_version, project_dir)
+
+    # Each task's own figures, then the saved figures of the tasks the
+    # existing rollup counted that have no tokens.json anywhere in the
+    # project now (a purged folder): a rewrite never drops what was counted.
+    saved = load_json_object(out_path)[0] or {}
+    if saved and not isinstance(saved.get(FIGURES_KEY), dict) and _saved_task_total(saved) > len(matching):
+        print(
+            f"WARNING: {out_path} counts more tasks than are left and does not record what each added; "
+            "it is kept as saved.",
+            file=sys.stderr,
+        )
+        return out_path
+    figures: dict[str, dict[str, Any]] = {str(r["task_id"]): _task_figures(r) for r in matching}
+    live_task_ids = {str(r["task_id"]) for r in records}
+    for task_id in sorted(held_task_ids(saved) - live_task_ids):
+        figures[task_id] = saved[FIGURES_KEY][task_id]
+
     # Counters
-    tasks_total = len(matching)
+    tasks_total = len(figures)
     tasks_by_agent: dict[str, int] = {}
     total_tok = _zero_token_entry()
     by_model: dict[str, dict[str, Any]] = {}
     by_agent: dict[str, dict[str, Any]] = {}
     wall_by_agent: dict[str, dict[str, Any]] = {}
 
-    for r in matching:
-        tok = r["tokens"]
-        agent = normalise_agent_name(r["agent"])
-        invocations = int(tok.get("invocations", 1) or 1)
-
-        # Accumulate task count by agent
+    for task_id in sorted(figures):
+        entry = figures[task_id]
+        agent = str(entry.get("agent") or "unknown")
         tasks_by_agent[agent] = tasks_by_agent.get(agent, 0) + 1
 
-        # Accumulate per-agent wall-clock seconds from this task's own
-        # elapsed_seconds. A task with no usable value (absent or
-        # non-numeric) contributes nothing -- it is never counted as a
-        # zero-second task, since that would silently pull an agent's
-        # average down.
-        elapsed = _extract_elapsed_seconds(tok)
-        if elapsed is not None:
+        # A task with no usable elapsed_seconds contributes nothing to the
+        # wall block -- it is never counted as a zero-second task, since
+        # that would silently pull an agent's average down.
+        elapsed = entry.get("seconds")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
             if agent not in wall_by_agent:
                 wall_by_agent[agent] = {"seconds": 0, "task_count": 0}
             wall_by_agent[agent]["seconds"] += elapsed
             wall_by_agent[agent]["task_count"] += 1
 
-        # Extract token counts (with canonicalization)
-        _, inp, out, cr, cw, inv = _extract_token_counts(tok)
-        _add_tokens(total_tok, inp, out, cr, cw, inv)
-
-        # by_agent
+        task_tok = _token_entry_from(entry.get("tokens"))
+        _add_tokens(total_tok, *task_tok)
         if agent not in by_agent:
             by_agent[agent] = _zero_token_entry()
-        _add_tokens(by_agent[agent], inp, out, cr, cw, inv)
+        _add_tokens(by_agent[agent], *task_tok)
 
-        # by_model (one entry per model, for new schema potentially multiple)
-        model_entries = _extract_model_usage_entries(tok, invocations)
-        for canonical_model, m_inp, m_out, m_cr, m_cw, m_inv in model_entries:
+        models = entry.get("by_model")
+        for canonical_model, counts in sorted(models.items() if isinstance(models, dict) else []):
             if canonical_model not in by_model:
                 by_model[canonical_model] = _zero_token_entry()
-            _add_tokens(by_model[canonical_model], m_inp, m_out, m_cr, m_cw, m_inv)
+            _add_tokens(by_model[canonical_model], *_token_entry_from(counts))
 
     # --- Outcome and timestamps from release-state JSON ---
     # Read projects/<name>/release-state/<version>.json when present.
@@ -773,7 +922,6 @@ def aggregate_rc(
     closed_at: str | None = None
     wall_time_minutes: float | None = None
 
-    state_path = project_dir / "release-state" / f"{rc_version}.json"
     if state_path.exists():
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -841,16 +989,21 @@ def aggregate_rc(
         "wall": {
             "by_agent": wall_by_agent,
         },
-        "bugs_filed_during_verification": [],
-        "operator_interventions": [],
+        # Both lists come from records the kanban already keeps (BUGS AND
+        # OPERATOR INTERVENTIONS in the module docstring); either source
+        # absent gives [].
+        "bugs_filed_during_verification": bugs_claimed_during(
+            project_dir / "bugs" / CLAIMS_LOG_NAME, opened_at, closed_at
+        ),
+        "operator_interventions": operator_overrides_for(project_dir / "release-state.md", rc_version),
         "input_files": {},
+        FIGURES_KEY: {task_id: figures[task_id] for task_id in sorted(figures)},
     }
     # Absent, not zero, for an RC with no counted query (CODE-GRAPH QUERIES above).
-    codegraph_queries = rollup_query_counts(r["task_dir"] for r in matching)
+    codegraph_queries = merge_query_counts(figures[task_id].get("codegraph_queries") for task_id in sorted(figures))
     if codegraph_queries is not None:
         payload["codegraph_queries"] = codegraph_queries
 
-    out_path = out_dir / f"{rc_version}.json"
     _write_rollup_json(out_path, payload)
     print(f"[metrics_aggregator] RC rollup written: {out_path}", file=sys.stderr)
     return out_path
@@ -899,8 +1052,11 @@ def day_rollup(
     Includes all tasks whose tokens.json 'timestamp' falls within the named
     UTC day (YYYY-MM-DD format), read directly from the tokens.json files
     (same as aggregate_rc), with the RC of each counted task listed in
-    rcs_included, the RCs that shipped that day in rcs_shipped, and the
-    tasks' summed elapsed_seconds in wall. This is the computation
+    rcs_included, the RCs that shipped that day in rcs_shipped, the
+    counted tasks' IDs, sorted, in task_ids (so a rebuild after some of the
+    day's task folders were purged is told apart from one after a task was
+    recorded again on a later day), and the tasks' summed elapsed_seconds
+    in wall. This is the computation
     aggregate_day() writes to
     metrics/day/<day>.json; the dashboard Metrics pane reads it through
     ``--day DAY --print`` so it can show the day without writing a file.
@@ -912,7 +1068,7 @@ def day_rollup(
 
     Returns:
       The payload dict: date, project, rcs_included, rcs_shipped, tasks,
-      tokens, wall. Exits 1
+      task_ids, tokens, wall. Exits 1
       (as the CLI does) when the project directory is missing or *day* is
       not YYYY-MM-DD.
     """
@@ -979,6 +1135,7 @@ def day_rollup(
             "total": len(matching),
             "by_agent": tasks_by_agent,
         },
+        "task_ids": sorted(str(r["task_id"]) for r in matching),
         "tokens": {
             "total": total_tok,
             "by_model": by_model,

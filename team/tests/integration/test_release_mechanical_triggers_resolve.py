@@ -25,7 +25,10 @@ under pytest's tmp_path.
     push-watchdog.sh --project pushes ai_main and the release tag and
     deletes the RC branch the Push Lag Event named, leaving every other
     remote branch -- one a hand-added event item names but that is not the
-    project's RC branch for that version included.
+    project's RC branch for that version included. The event names the RC
+    commit the release squashed on its "RC Tip:" line; a remote RC branch
+    that gained a commit since (another clone pushed it) is kept by the
+    watchdog, while main and the tag are still pushed.
     Its notice promises that retry only for push_to_remote = true; with the
     key absent (the release still pushes) the check does not push, and the
     notice says nothing retries it and names push-watchdog.sh.
@@ -396,6 +399,7 @@ def test_push_failure_ships_locally_and_the_push_lag_check_pushes_later(tmp_path
     lane.open_rc_with_work()
     lane.git("push", "-q", "origin", _RC)
     remote_main_before = lane.remote_heads()[_MAIN]
+    rc_tip = lane.git("rev-parse", _RC)
     lane.reject_pushes(True)
 
     result = lane.run(_RELEASE, "--project", _PROJECT, *flags)
@@ -408,6 +412,7 @@ def test_push_failure_ships_locally_and_the_push_lag_check_pushes_later(tmp_path
     assert re.search(rf"^## Last Released\s*\n{re.escape(_VERSION)}", state, re.MULTILINE), state
     assert "## Push Lag Event" in state and f"refs/tags/{_TAG} (push failed)" in state, state
     assert f"{_RC} (still on origin; deletion failed)" in state, state
+    assert f"\nRC Tip: {rc_tip}\n" in state, state
     assert "cm-release.trigger-6.push-lag" in result.stderr, _out(result)
     # Nothing reached the remote, and the RC branch is still there.
     assert lane.remote_heads()[_MAIN] == remote_main_before
@@ -443,6 +448,35 @@ def test_push_failure_ships_locally_and_the_push_lag_check_pushes_later(tmp_path
     assert (
         "Push Lag Event item 'feature/keep (still on origin; deletion failed)' is not deleted" in pushed.stderr
     ), _out(pushed)
+
+
+def test_the_push_watchdog_keeps_an_rc_branch_that_gained_a_commit_after_the_release(tmp_path: pathlib.Path) -> None:
+    lane = _Lane(tmp_path, push=True)
+    lane.open_rc_with_work()
+    lane.git("push", "-q", "origin", _RC)
+    lane.reject_pushes(True)
+    result = lane.run(_RELEASE, "--project", _PROJECT)
+    assert result.returncode == 0, _out(result)
+    assert "RC Tip: " in lane.release_state(), lane.release_state()
+
+    # Another clone pushes one more commit to the RC branch once the remote accepts.
+    lane.reject_pushes(False)
+    other = tmp_path / "other"
+    _git("clone", "-q", "-b", _RC, str(lane.bare), str(other), env=lane.env)
+    (other / "more.txt").write_text("teammate work\n", encoding="utf-8")
+    _git("-C", str(other), "add", "-A", env=lane.env)
+    _git("-C", str(other), "commit", "-q", "-m", "teammate work", env=lane.env)
+    _git("-C", str(other), "push", "-q", "origin", _RC, env=lane.env)
+    teammate = _git("-C", str(other), "rev-parse", "HEAD", env=lane.env)
+
+    pushed = lane.run(_PUSH_WATCHDOG, "--project", _PROJECT)
+    assert pushed.returncode == 0, _out(pushed)
+    assert lane.remote_heads()[_MAIN] == lane.git("rev-parse", _MAIN), _out(pushed)
+    assert _TAG in lane.remote_tags(), _out(pushed)
+    assert lane.remote_heads()[_RC] == teammate, _out(pushed)
+    assert f"{_RC} is kept on origin: its tip {teammate} is a commit the release did not hold" in pushed.stderr, (
+        _out(pushed)
+    )
 
 
 @pytest.mark.parametrize("push_key", ["true", "absent"])

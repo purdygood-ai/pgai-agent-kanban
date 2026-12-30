@@ -34,8 +34,9 @@ Coverage:
         trigger-8 HALT adds its window record under release-state/;
       * a full release on an identical copy of the sandbox, taken before
         the decider ran, reaches the same decision: the same ship decision and notes status when the decider
-        exits 0, and a HALT file carrying the same error key when it
-        exits 3.
+        exits 0, and a HALT file carrying the same error key and remedy
+        when it exits 3; the remedy of a trigger 2 or 3 HALT names the
+        forced ship, and that of a trigger 8 HALT does not.
   - The trigger-8 pattern check reads the RC branch's release-notes/ whether
     or not the dev tree has the RC branch checked out, and agrees with the
     full run either way.
@@ -351,7 +352,7 @@ class _Copy:
 
 
 def _assert_full_run_agrees(
-    decided: subprocess.CompletedProcess, full: subprocess.CompletedProcess, copy: _Copy
+    decided: subprocess.CompletedProcess, full: subprocess.CompletedProcess, copy: _Copy, lane: Lane
 ) -> None:
     fields, rest = _parse(decided)
     if decided.returncode == 4:
@@ -371,6 +372,12 @@ def _assert_full_run_agrees(
         assert full.returncode != 0, f"decider halted, full run shipped\n{_diag(full)}"
         assert not _git_tag_exists(copy.repo, copy.version), _diag(full)
         assert copy.halt_key() == rest[0].split()[1], _diag(full)
+        # The same remedy, read in the copy's paths, as the HALT file holds.
+        remedy = rest[2].removeprefix("remedy:").strip()
+        for path in ("root", "repo"):
+            remedy = remedy.replace(str(getattr(lane, path)), str(getattr(copy, path)))
+        halt = re.search(r"^# remedy:\s+(.*)$", (copy.proj / "HALT").read_text(encoding="utf-8"), re.MULTILINE)
+        assert halt and halt.group(1) == remedy, _diag(full)
 
 
 # ---------------------------------------------------------------------------
@@ -395,9 +402,12 @@ def test_decide_only_writes_nothing_and_agrees_with_the_full_run(tmp_path, scena
     window = "v0.1.0.md,v0.2.0.md,v0.3.0.md" if expected.trigger == "8" and expected.decision == "HALT" else None
     _assert_unchanged(before, _snapshot(lane), decided, window=window)
     _assert_decision(decided, expected, resolved)
+    if expected.decision == "HALT":
+        # Only a stop --force may pass names the forced ship.
+        assert ("--force" in decided.stdout) == (expected.trigger in ("2", "3")), _diag(decided)
 
     full = copy.release(extra_env)
-    _assert_full_run_agrees(decided, full, copy)
+    _assert_full_run_agrees(decided, full, copy, lane)
     if (scenario_id == "trigger_8_last_three_non_functional" and resolved == "always") or scenario_id in (
         "unrecognized_tester_state",
         "unmatched_row",
@@ -436,7 +446,7 @@ def test_pattern_check_reads_the_rc_branch_notes_without_a_checkout(tmp_path, ch
     _assert_unchanged(before, _snapshot(lane), decided, window="v0.1.0.md,v0.2.0.md,v0.3.0.md")
     _assert_decision(decided, Expected("HALT", "8", "none", _KEY_T8), "matrix")
 
-    _assert_full_run_agrees(decided, copy.release(None), copy)
+    _assert_full_run_agrees(decided, copy.release(None), copy, lane)
 
 
 def _unhalt(lane: Lane) -> subprocess.CompletedProcess:

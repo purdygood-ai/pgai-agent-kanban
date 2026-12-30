@@ -32,7 +32,9 @@
 # --------------
 # Like every other entry point in this directory, this script sources
 # lib/env_bootstrap.sh as its first act, so PGAI_AGENT_KANBAN_ROOT_PATH is
-# resolved and exported before any config lookup runs. Reads [governance]
+# resolved and exported before any config lookup runs when any source names
+# a root. It sets ENV_BOOTSTRAP_ROOT_OPTIONAL=1 first: with no root at all it
+# still runs, and candidate 2 below is skipped. Reads [governance]
 # budget_bytes_<role> keys via team/scripts/lib/ini_parser.sh's read_ini.
 # Config path resolution, highest priority first:
 #   1. --kanban-cfg PATH   Explicit override (tests use this).
@@ -101,6 +103,8 @@
 # from one "<role>\t<assembled>\t<budget>" line per over-budget role.
 
 set -euo pipefail
+# This lint narrates and never blocks, so it runs without a kanban root too.
+ENV_BOOTSTRAP_ROOT_OPTIONAL=1
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 

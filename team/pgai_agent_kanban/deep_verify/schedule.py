@@ -7,10 +7,16 @@ per-project weekly cost gate: cron's day-of-week field can name "Sunday",
 but pseudocron's job table matches on minute-of-hour alone (see
 docs/pseudocron.md) and fires the same command every hour that minute
 comes around. So the due-check has to live here, inside the dispatch path,
-not in either schedule file: a scheduled invocation asks "has a week
-elapsed since the last recorded run for this project, and are we in the
-off-hours window?", runs the project's deep-verify hook when the answer is yes, and
-narrates one line and exits cleanly when it is not.
+not in either schedule file: a scheduled invocation asks "are we in the
+off-hours window, and is this project's last ledger record from a scheduled
+slot at least seven days back?", runs the project's deep-verify hook when the
+answer is yes, and narrates one line and exits cleanly when it is not.
+
+A scheduled slot is one opening of the off-hours window: the slot of a moment
+is the most recent window start at or before it (UTC). A record is stamped
+when its run ends, so counting in slots rather than in elapsed seconds keeps
+a run that started at the scheduled minute -- or outlasted the window -- in
+the slot it was scheduled for, and the same check one week later is due.
 
 This module is a pure decision layer -- it reads no files and starts no
 processes. Its caller (deep-verify.sh) supplies every input as a plain
@@ -49,7 +55,7 @@ Usage (import):
         now=datetime.datetime(2026, 9, 3, 3, 15, tzinfo=datetime.timezone.utc),
         offhours_window_raw="03:00-03:59",
     )
-    decision.due        # True -- 8 days have elapsed
+    decision.due        # True -- the last record's slot is 8 days back
     decision.narration  # one human-readable line naming the project
 
 Usage (CLI, consumed by deep-verify.sh via team/scripts/lib/pp_run_ops.sh):
@@ -104,11 +110,13 @@ VALID_MODES = (MODE_WEEKLY, MODE_OFF)
 # stops running.
 DEFAULT_MODE = MODE_WEEKLY
 
+# The distance, in scheduled slots, between the last record's slot and the
+# slot of the check that runs again (see scheduled_slot()).
 WEEKLY_INTERVAL = datetime.timedelta(days=7)
 
 # Off-hours default: a single-hour slot that does not collide with the
 # shipped cron template's cleanup jobs (Sunday 04:00 full cleanup, daily
-# 04:15 trivial-log purge, daily 04:30 log cleanup -- see
+# 04:15 trivial-log purge, daily 04:15 log cleanup -- see
 # team/scripts/cron-suggested.template.txt).
 DEFAULT_OFFHOURS_WINDOW = "03:00-03:59"
 
@@ -198,6 +206,23 @@ def _within_window(now: datetime.datetime, window: tuple[datetime.time, datetime
     return current >= start or current <= end
 
 
+def scheduled_slot(moment: datetime.datetime, window_start: datetime.time) -> datetime.datetime:
+    """The scheduled slot *moment* belongs to: the most recent opening of the
+    off-hours window at or before it, in UTC.
+
+    That is *window_start* on *moment*'s UTC date when its time of day is at or
+    after the window start, otherwise *window_start* on the UTC date before. An
+    overnight window needs nothing extra: for ``23:30-01:00``, 00:30 on Monday
+    belongs to the slot opened at 23:30 on Sunday. A naive *moment* is read as
+    UTC.
+    """
+    utc = moment.astimezone(datetime.UTC) if moment.tzinfo is not None else moment.replace(tzinfo=datetime.UTC)
+    opening = datetime.datetime.combine(utc.date(), window_start, tzinfo=datetime.UTC)
+    if utc < opening:
+        opening -= datetime.timedelta(days=1)
+    return opening
+
+
 def evaluate_due(
     *,
     project: str,
@@ -217,8 +242,13 @@ def evaluate_due(
          due-check work correctly under pseudocron, which cannot express
          an hour-of-day restriction in its job table and so would
          otherwise fire this check every hour, all day, every day.
-      2. Ledger age -- never run, or the most recent run is >= 7 days old:
-         due. Otherwise: not due, with the exact next-due timestamp named.
+      2. Ledger age, in scheduled slots -- never run: due. A last-run
+         time that cannot be read counts as never run (due, the narration
+         quoting the value), so one damaged record does not turn the
+         schedule off for good. Otherwise due when the slot of *now* opened
+         at least 7 days after the slot of the last record
+         (scheduled_slot()); not due otherwise, naming the next due slot:
+         the last record's slot plus 7 days.
     """
     if mode == MODE_OFF:
         return DueDecision(
@@ -242,15 +272,25 @@ def evaluate_due(
             f"deep-verify: project={project} never deep-verified before; running now",
         )
 
-    last_run = parse_iso(last_run_iso)
-    elapsed = now - last_run
-    if elapsed >= WEEKLY_INTERVAL:
+    try:
+        last_run = parse_iso(last_run_iso)
+    except ValueError:
         return DueDecision(
             True,
-            f"deep-verify: project={project} last run {format_days_hours(elapsed)} ago " "(>= 7 days); running now",
+            f"deep-verify: project={project} latest ledger record's time {last_run_iso!r} cannot be read; "
+            "counting it as never deep-verified; running now",
+        )
+    elapsed = now - last_run
+    window_start = window[0]
+    last_slot = scheduled_slot(last_run, window_start)
+    next_due = last_slot + WEEKLY_INTERVAL
+    if scheduled_slot(now, window_start) >= next_due:
+        return DueDecision(
+            True,
+            f"deep-verify: project={project} last run {format_days_hours(elapsed)} ago "
+            f"(scheduled slot {last_slot.strftime('%Y-%m-%dT%H:%M:%S+00:00')}, 7 or more days back); running now",
         )
 
-    next_due = last_run + WEEKLY_INTERVAL
     return DueDecision(
         False,
         f"deep-verify: project={project} scheduled run not due (last run "
@@ -292,10 +332,15 @@ string for an "or_empty" value that is absent):
   mode                          the project's resolved deep_verify mode:
                                 weekly or off (empty means weekly)
   last_run_iso_or_empty         the ledger's most recent run timestamp
-                                (ISO-8601), or empty when never run
+                                (ISO-8601), or empty when never run; a
+                                value that is not a time counts as empty
   now_iso                       the current time (ISO-8601)
   offhours_window_raw_or_empty  the project's deep_verify_offhours_window
                                 value, HH:MM-HH:MM, or empty for the default
+
+A weekly run is due inside the off-hours window when there is no last run,
+or when the scheduled slot of now (the most recent window start at or before
+it, UTC) opened at least 7 days after the slot of the last run.
 
 Prints exactly two lines: due=true|false, then narration=<text>.
 

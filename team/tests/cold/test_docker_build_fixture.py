@@ -65,7 +65,9 @@ from typing import NamedTuple
 import pytest
 
 from pgai_agent_kanban.lib.tmux_version import read_tmux_version
+from tests.fixtures.base_image_probe import environmental_build_gap
 from tests.fixtures.binary_guard import require_docker_daemon
+from tests.fixtures.build_image_cleanup import removing_images_built_within
 from tests.fixtures.container_images import load_selected_container_images
 from tests.fixtures.docker_cli_pins import cli_pins_build_args
 
@@ -137,7 +139,9 @@ def built_image_tag(request: pytest.FixtureRequest, operator_container_tier: Non
     Skips (narrated) without the operator's container-tier authorization
     (operator_container_tier, tests/cold/conftest.py) -- checked before any
     docker command -- and, naming whichever of "binary absent" / "daemon
-    unreachable" is the actual cause, when Docker is not available.
+    unreachable" is the actual cause, when Docker is not available. A
+    failed build skips only when a base image it names cannot be pulled
+    (tests/fixtures/base_image_probe.py); otherwise it fails.
     """
     flavor: _FlavorConfig = request.param
 
@@ -181,23 +185,16 @@ def built_image_tag(request: pytest.FixtureRequest, operator_container_tier: Non
             f"\n[docker-build-fixture] [{flavor.name}] BUILD STDERR:\n" + result.stderr,
             flush=True,
         )
-        if flavor.name == "rocky9":
-            # The rocky9 base image installs its package set from EPEL and
-            # standard Rocky Linux repositories at build time; sandboxes
-            # without outbound network access cannot resolve packages the
-            # Dockerfile needs even though the base image itself pulls fine.
-            # Treat a failed rocky9 build as an environmental gap and
-            # narrate-skip rather than error, mirroring the docker-absent
-            # skip path above. A genuinely broken rocky9 Dockerfile still
-            # fails loud on a network-enabled host, where the build succeeds
-            # and every assertion below still runs normally.
-            _narrate_skip(
-                f"rocky9 image build failed (rc={result.returncode}); likely "
-                "missing outbound network access to EPEL/package mirrors in "
-                "this environment — see BUILD STDERR above for the "
-                "underlying package-resolution error"
-            )
-        pytest.fail(f"docker build [{flavor.name}] exited {result.returncode}; " "see build output above")
+        # A base image that cannot be pulled is an environmental gap for every
+        # flavor alike; with every base image reachable, the failure is the
+        # Dockerfile's.
+        gap_reason = environmental_build_gap("docker", flavor)
+        if gap_reason is not None:
+            _narrate_skip(gap_reason)
+        pytest.fail(
+            f"docker build [{flavor.name}] exited {result.returncode} and every base image it names "
+            f"pulled, so the Dockerfile is at fault; see build output above"
+        )
 
     print(
         f"[docker-build-fixture] [{flavor.name}] Image built successfully: {flavor.image_tag}",
@@ -250,32 +247,44 @@ def test_build_without_pinned_versions_fails_naming_the_missing_arg(
     already cached by the built_image_tag fixture's successful build in
     this same session, so this build reaches the guard in seconds rather
     than repeating the multi-minute package installs.
+
+    The layers the failed build committed before the guard, and the tag
+    should the build wrongly succeed, are removed when the test ends,
+    whether it passes or fails; images already on the machine stay.
     """
     require_docker_daemon(label="docker-build-fixture")
-    result = subprocess.run(
-        [
-            "docker",
-            "build",
-            "--tag",
-            f"pgai-kanban-unpinned-guard-fixture-{flavor.name}:test",
-            "--file",
-            str(flavor.dockerfile),
-            str(flavor.build_context),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    assert result.returncode != 0, (
-        f"docker build [{flavor.name}] with no --build-arg for the pinned CLI "
-        "versions must fail -- an unset ARG with no default must never let "
-        "the build proceed to a floating-latest install"
-    )
-    combined_output = result.stdout + result.stderr
-    assert "CLAUDE_CODE_VERSION" in combined_output, (
-        "expected the guard's failure message to name CLAUDE_CODE_VERSION "
-        f"(the first missing build-arg); got:\n{combined_output}"
-    )
+    tag = f"pgai-kanban-unpinned-guard-fixture-{flavor.name}:test"
+    with removing_images_built_within("docker", tags=[tag], label="docker-build-fixture"):
+        result = subprocess.run(
+            [
+                "docker",
+                "build",
+                "--tag",
+                tag,
+                "--file",
+                str(flavor.dockerfile),
+                str(flavor.build_context),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert result.returncode != 0, (
+            f"docker build [{flavor.name}] with no --build-arg for the pinned CLI "
+            "versions must fail -- an unset ARG with no default must never let "
+            "the build proceed to a floating-latest install"
+        )
+        combined_output = result.stdout + result.stderr
+        if "CLAUDE_CODE_VERSION" not in combined_output:
+            # A base image that cannot be pulled stops the build before the
+            # guard is reached: an environmental gap, not a missing guard.
+            gap_reason = environmental_build_gap("docker", flavor)
+            if gap_reason is not None:
+                _narrate_skip(gap_reason)
+        assert "CLAUDE_CODE_VERSION" in combined_output, (
+            "expected the guard's failure message to name CLAUDE_CODE_VERSION "
+            f"(the first missing build-arg); got:\n{combined_output}"
+        )
 
 
 # ---------------------------------------------------------------------------

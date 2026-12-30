@@ -14,9 +14,11 @@ The checks (names from the resolution matrix's ``triggers`` rows,
     ``## Active RC`` reads ``none``; a release-state record under
     ``release-state/`` or ``release-state/history/`` has ``outcome``
     ``cancelled`` and a ``closed_at`` no earlier than the HALT was written;
-    and no cargo file that record names (``bugs/`` or ``priority/``) still
+    no cargo file that record names (``bugs/`` or ``priority/``) still
     reads ``## Status`` ``running`` -- the bundle was taken apart for a
-    rebundle.
+    rebundle; and the release's own requirements file, when it is an
+    operator's file and not a generated bundle, does not read ``running``
+    either.
 ``task-reset`` (:func:`check_task_reset`)
     The named task's ``## State`` reads ``BACKLOG`` or ``WAITING``: it was
     reset and waits to run again.
@@ -63,12 +65,14 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.cm.bundle_family import find_bundle_file, is_generated_bundle  # noqa: E402
 from pgai_agent_kanban.cm.notes_status_section import (  # noqa: E402
     has_status_section,
     stamp_status_placeholder,
     status_section_has_placeholder,
 )
 from pgai_agent_kanban.cm.read_state_field import read_state_field  # noqa: E402
+from pgai_agent_kanban.lib.task_id_shape import TASK_SEQUENCE_FIELD  # noqa: E402
 from pgai_agent_kanban.lib.timeutil import try_parse_iso  # noqa: E402
 from pgai_agent_kanban.overwatch.resolution_matrix import (  # noqa: E402
     CLEAR_NOTES_STATUS_GREEN,
@@ -95,8 +99,9 @@ RESET_STATES = frozenset({"BACKLOG", "WAITING"})
 # The first ISO-8601 timestamp on a HALT's first line ("# HALT created by CM
 # at 2026-07-27T00:00:00Z", "... promotion at 2026-05-29T01:23:45+00:00: rc").
 _HEADER_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
-# A task ID: <ROLE>-YYYYMMDD-NNN-slug (the legacy CLAUDE- prefix included).
-_TASK_ID_RE = re.compile(r"\b[A-Z][A-Z0-9]*-\d{8}-\d{3}-[a-z0-9][a-z0-9-]*")
+# A task ID: <ROLE>-YYYYMMDD-NNN-slug (the legacy CLAUDE- prefix included;
+# NNN is the task-ID sequence field, three digits or four to six past 999).
+_TASK_ID_RE = re.compile(rf"\b[A-Z][A-Z0-9]*-\d{{8}}-{TASK_SEQUENCE_FIELD}-[a-z0-9][a-z0-9-]*")
 # "HALT-AFTER rc:v1.2.3 auto-promotion" -> v1.2.3 (liberal on spacing and case).
 _HALT_AFTER_VERSION_RE = re.compile(r"HALT-AFTER\s+rc\s*:\s*(v\d+\.\d+\.\d+)\b", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+$")
@@ -170,7 +175,10 @@ def _rc_records(project_root: pathlib.Path) -> list:
 
 
 def _cargo_still_running(project_root: pathlib.Path, cargo: object) -> list:
-    """Cargo basenames whose bug or priority file still reads ``## Status`` running."""
+    """Cargo basenames whose bug or priority file still reads ``## Status`` running.
+
+    A byte that is not UTF-8 in such a file reads as U+FFFD.
+    """
     running = []
     if not isinstance(cargo, list):
         return running
@@ -180,17 +188,35 @@ def _cargo_still_running(project_root: pathlib.Path, cargo: object) -> list:
         base = os.path.basename(name.strip())
         for directory in ("bugs", "priority"):
             path = project_root / directory / base
-            if path.is_file() and read_state_field(str(path), "Status").strip().lower() == _RUNNING:
+            if path.is_file() and read_state_field(str(path), "Status", errors="replace").strip().lower() == _RUNNING:
                 running.append(base)
                 break
     return running
+
+
+def _own_requirements_still_running(project_root: pathlib.Path, rc: str) -> list:
+    """The basename of *rc*'s own requirements file when it still reads ``## Status`` running.
+
+    Only an operator's file counts: a generated bundle is judged by the cargo
+    it carries, never by its own status. Empty when the release has no live
+    requirements file. A byte that is not UTF-8 in the file reads as U+FFFD.
+    """
+    path = find_bundle_file(str(project_root / "requirements"), rc)
+    if path is None or is_generated_bundle(path):
+        return []
+    if read_state_field(path, "Status", errors="replace").strip().lower() != _RUNNING:
+        return []
+    return [os.path.basename(path)]
 
 
 def check_rc_cancelled(
     project_root: str | os.PathLike[str],
     written_at: datetime.datetime | None,
 ) -> CauseCheck:
-    """``rc-cancelled``: an RC was cancelled after the HALT and its cargo rebundled.
+    """``rc-cancelled``: an RC was cancelled after the HALT and all its work returned.
+
+    "All its work returned" means no cargo item of the cancelled release and
+    not its own operator requirements file still reads ``running``.
 
     Args:
         project_root: ``<kanban_root>/projects/<name>``.
@@ -223,17 +249,21 @@ def check_rc_cancelled(
     _closed, path, record = newest
     rc = record.get("rc") or record.get("version") or path.stem
     running = _cargo_still_running(root, record.get("cargo"))
-    if running:
+    own_running = _own_requirements_still_running(root, rc)
+    if running or own_running:
+        still = [f"cargo still reads running: {', '.join(running)}"] if running else []
+        still += [f"its requirements file still reads running: {name}" for name in own_running]
         return CauseCheck(
             CLEAR_RC_CANCELLED,
             False,
-            f"{rc} was cancelled ({path.name}) but cargo still reads running: {', '.join(running)}",
+            f"{rc} was cancelled ({path.name}) but " + "; ".join(still),
             (str(release_state), str(path)),
         )
     return CauseCheck(
         CLEAR_RC_CANCELLED,
         True,
-        f"{rc} was cancelled at {record.get('closed_at')} ({path.name}), Active RC is none and no cargo reads running",
+        f"{rc} was cancelled at {record.get('closed_at')} ({path.name}), Active RC is none and no cargo "
+        "or requirements file reads running",
         (str(release_state), str(path)),
     )
 

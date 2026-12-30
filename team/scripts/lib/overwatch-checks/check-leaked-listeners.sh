@@ -14,9 +14,11 @@
 # scans for itself. Processes in the scanning shell's own process group (the
 # sweep and its children) are never recorded.
 #
-# Attribution: a cwd under <temp root>/projects/<name>/ belongs to project
-# <name> (when $KANBAN_ROOT/projects/<name> exists), and to the task whose
-# worktree holds it (<temp root>/projects/<name>/worktrees/<task-id>). A cwd
+# Attribution: a cwd under <temp root>/projects/<name>/ (or <name>@<hash>/)
+# belongs to project <name> (when $KANBAN_ROOT/projects/<name> exists and
+# that folder is this install's own for it, pgai_project_temp_path_into in
+# temp.sh; another install's folder belongs to no project), and to the task
+# whose worktree holds it (<folder>/worktrees/<task-id>). A cwd
 # elsewhere under the temp root belongs to the project whose tasks/ holds a
 # task ID named in that path (a pytest scratch directory carries one). A
 # process that belongs to no registered project is reported and left alone.
@@ -243,12 +245,18 @@ _cll_load_task_ids() {
 # ---------------------------------------------------------------------------
 _cll_attribute() {
     local temp_root="$1" cwd="$2"
-    local rest name task="" id proj_dir
+    local rest folder name task="" id proj_dir own_dir
     if [[ "${cwd}" == "${temp_root}/projects/"* ]]; then
         rest="${cwd#"${temp_root}/projects/"}"
-        name="${rest%%/*}"
+        folder="${rest%%/*}"
+        name="${folder%%@*}"
         if [[ -n "${name}" && -d "${KANBAN_ROOT}/projects/${name}" ]]; then
-            rest="${rest#"${name}"}"
+            # Only this install's own folder for the project counts; the
+            # folder of another install's project of the same name is not
+            # this install's.
+            pgai_project_temp_path_into own_dir "${temp_root}" "${name}"
+            [[ "${own_dir}" == "${temp_root}/projects/${folder}" ]] || return 1
+            rest="${rest#"${folder}"}"
             rest="${rest#/}"
             if [[ "${rest}" == worktrees/* ]]; then
                 id="${rest#worktrees/}"

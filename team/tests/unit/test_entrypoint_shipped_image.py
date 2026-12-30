@@ -43,6 +43,7 @@ from typing import NamedTuple
 
 import pytest
 
+from tests.fixtures.base_image_probe import environmental_build_gap
 from tests.fixtures.binary_guard import require_container_tier, require_docker_daemon
 from tests.fixtures.docker_cli_pins import cli_pins_build_args
 
@@ -119,7 +120,9 @@ def shipped_image_tag(request: pytest.FixtureRequest) -> str:
     Module-scoped so each flavor's image is built once and reused by every
     test in this module, then removed in teardown. Skips (with narration)
     without the operator's container-tier authorization -- checked before
-    any docker command -- or when Docker is unavailable.
+    any docker command -- or when Docker is unavailable. A failed build
+    skips only when a base image it names cannot be pulled
+    (tests/fixtures/base_image_probe.py); otherwise it fails.
     """
     flavor: _FlavorConfig = request.param
 
@@ -161,21 +164,16 @@ def shipped_image_tag(request: pytest.FixtureRequest) -> str:
             f"\n[entrypoint-shipped-image] [{flavor.name}] BUILD STDERR:\n" + result.stderr,
             flush=True,
         )
-        if flavor.name == "rocky9":
-            # The rocky9 base image installs its package set from EPEL and
-            # standard Rocky Linux repositories at build time; sandboxes
-            # without outbound network access cannot resolve packages the
-            # Dockerfile needs even though the base image itself pulls fine.
-            # Treat a failed rocky9 build as an environmental gap and
-            # narrate-skip rather than error, mirroring the docker-absent
-            # skip path above.
-            _narrate_skip(
-                f"rocky9 image build failed (rc={result.returncode}); likely "
-                "missing outbound network access to EPEL/package mirrors in "
-                "this environment — see BUILD STDERR above for the "
-                "underlying package-resolution error"
-            )
-        pytest.fail(f"docker build [{flavor.name}] exited {result.returncode}; " "see build output above")
+        # A base image that cannot be pulled is an environmental gap for every
+        # flavor alike; with every base image reachable, the failure is the
+        # Dockerfile's.
+        gap_reason = environmental_build_gap("docker", flavor)
+        if gap_reason is not None:
+            _narrate_skip(gap_reason)
+        pytest.fail(
+            f"docker build [{flavor.name}] exited {result.returncode} and every base image it names "
+            f"pulled, so the Dockerfile is at fault; see build output above"
+        )
 
     print(
         f"[entrypoint-shipped-image] [{flavor.name}] Image built: {flavor.image_tag}",

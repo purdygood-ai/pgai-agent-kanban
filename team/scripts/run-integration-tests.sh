@@ -62,12 +62,15 @@
 # coverage; the exit code is unaffected.
 #
 # Exit codes:
-#   0  = all tests passed (or suite is empty — pytest exit 5 treated as success)
+#   0  = all tests passed (or, on a --files or --quarantined run only, nothing
+#        collected — pytest exit 5 treated as success)
 #   1  = test failure, or (--files only) a per-file test-authoring lint
 #        finding in a named file, or (--pre-merge only) a failed affected
 #        integration test
 #   2  = pytest not installed, or (--pre-merge only) the pre-merge engine
 #        could not start (unknown base, no RC or main branch to default to)
+#   5  = pytest collected no tests on a run without --files or --quarantined
+#        (default or --full)
 #
 # Targeted runs (--files): pytest runs exactly the named test files, which
 # must exist under tests/integration/ (paths are relative to team/). The
@@ -251,7 +254,10 @@
 # "[pgai-sentinel] ..." verdict line and records the same quality-class
 # findings as a green one; the exit code stays pytest's. Only the
 # scratch-tests sweep is green-only, so a failing test's scratch survives
-# for debugging.
+# for debugging. The sentinel set is also compared, once per run, by the
+# exit hook of a run stopped by a signal and of a pre-merge run, which
+# never reach that point; the "[pgai-sentinel]" lines are the same, and
+# the exit code stays that of the tests or the signal.
 #
 # Pre-suite snapshots are removed on exit: the three snapshot files
 # (tmp_cleanliness_snapshot.*, listener_presuite_snapshot.*,
@@ -263,13 +269,29 @@
 # "[gated-runner] presuite_snapshot_cleanup: ..." line and never changes
 # the exit code.
 #
-# Stale tmux sockets: on every exit, targeted and pre-merge runs included,
-# the runner removes private tmux sockets that test runs left behind --
-# only pgai-* files in the current user's tmux directory
-# ($TMUX_TMPDIR/tmux-<uid>, /tmp when TMUX_TMPDIR is unset) that have no
-# live server and are at least a minute old. It never kills a server and
-# prints one "[gated-runner] tmux_socket_sweep: ..." line
-# (gated_runner_tmux_socket_sweep in team/scripts/lib/gated_runner_lint.sh).
+# Leftover tmux servers and stale tmux sockets: on every exit, targeted and
+# pre-merge runs included, the runner ends the private tmux servers a killed
+# test run left running -- only servers on a pgai-test-<pid>-<hex> socket
+# whose <pid> is no live process, in the current user's tmux directory
+# ($TMUX_TMPDIR/tmux-<uid>, /tmp when TMUX_TMPDIR is unset) and in the
+# per-test tmux directories (tmx-*/tmux-<uid> under the framework fallback
+# temp root FALLBACK_TEMP_ROOT)
+# -- and removes their sockets; a server whose <pid> is live, or on a socket
+# under any other name, is never ended. It then removes the stale private
+# tmux sockets test runs left behind -- only pgai-* files in the user's
+# tmux directory that have no live server and are at least a minute old --
+# and prints one "[gated-runner] tmux_socket_sweep: ..." line with both
+# counts (gated_runner_tmux_socket_sweep in
+# team/scripts/lib/gated_runner_lint.sh). It never changes the exit code.
+#
+# Processes the tests left running: on every exit, before this run's pytest basetemp is
+# removed, the runner ends each process whose command line names this run's pytest basetemp
+# or a path in it -- the command line, never the program's name, decides --
+# and prints one "[gated-runner] left_process_stop: ended a process a test
+# left running: pid=... command=..." line for each; the runner and the
+# processes that started it are never signaled. A test that leaves a
+# process is still at fault. It never changes the exit code
+# (gated_runner_left_process_stop in team/scripts/lib/gated_runner_lint.sh).
 #
 # Configuration:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
@@ -344,6 +366,12 @@ source "${_RIT_SCRIPT_DIR}/lib/gated_runner_args.sh"
 # Precedence: PGAI_DEV_TREE_PATH env var > kanban.cfg dev_tree_path > self-located root.
 _RIT_SELF_ROOT="$(cd "${_RIT_SCRIPT_DIR}/../.." && pwd)"
 unset _RIT_SCRIPT_DIR
+# Where the value came from, for the refusal below: the resolved path no
+# longer says whether it was exported or read from kanban.cfg.
+_RIT_DEV_TREE_SOURCE="$TEAM_ROOT/kanban.cfg"
+if [[ -n "${PGAI_DEV_TREE_PATH:-}" ]]; then
+  _RIT_DEV_TREE_SOURCE="the exported PGAI_DEV_TREE_PATH"
+fi
 export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
 # Apply self-locate fallback only when both env var and configured path are absent.
 if [[ -z "${PGAI_DEV_TREE_PATH:-}" && -d "${_RIT_SELF_ROOT}" ]]; then
@@ -360,7 +388,7 @@ if gated_runner_argv_requests_help "$@"; then
   _RI_HELP_ONLY=true
 fi
 if [[ "$_RI_HELP_ONLY" != "true" ]]; then
-  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$_RIT_DEV_TREE_SOURCE"
 fi
 
 # --- Now enable strict mode for our own code ---
@@ -392,18 +420,33 @@ PYTEST_EXIT=0
 # sourcing the shared cleanup_on_exit) because of the pytest-PID/SIGTERM
 # guard above, so the hook is wired in here directly instead of through
 # script_common.sh.
+#
+# pytest_cleanup_on_exit [signal]: as cleanup_on_exit, an optional signal
+# name (INT, HUP) makes the exit code 128 plus that signal's number, which
+# the pre-hook records -- inside a signal trap $? is the last completed
+# command's status, usually 0. The pre-hook is cleared before it is called:
+# a signal trap's `exit` re-enters this function through the EXIT trap, and
+# the hook runs once per run.
 pytest_cleanup_on_exit() {
-  local exit_code=$?
+  local exit_code=$? signal_number
+  if [[ -n "${1:-}" ]] && signal_number="$(kill -l "${1#SIG}" 2>/dev/null)" \
+      && [[ "$signal_number" =~ ^[0-9]+$ ]]; then
+    exit_code=$((128 + signal_number))
+  fi
   if [[ -n "$PYTEST_PID" ]] && kill -0 "$PYTEST_PID" 2>/dev/null; then
     kill -TERM "$PYTEST_PID" 2>/dev/null || true
     wait "$PYTEST_PID" 2>/dev/null || true
   fi
   if [[ -n "${CLEANUP_ON_EXIT_PRE_HOOK:-}" ]]; then
-    "$CLEANUP_ON_EXIT_PRE_HOOK" "$exit_code" || true
+    local pre_hook="$CLEANUP_ON_EXIT_PRE_HOOK"
+    CLEANUP_ON_EXIT_PRE_HOOK=""
+    "$pre_hook" "$exit_code" || true
   fi
   exit $exit_code
 }
 trap pytest_cleanup_on_exit EXIT
+trap 'pytest_cleanup_on_exit INT' SIGINT
+trap 'pytest_cleanup_on_exit HUP' SIGHUP
 
 # --- SIGTERM handler: keep waiting, do NOT relay signal to pytest ---
 # When the wrapper shell receives SIGTERM (e.g. from a Bash-tool harness
@@ -521,20 +564,25 @@ _RI_FINDINGS_FILE="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/findings-integration.json"
 _RI_RUN_TOKEN="$(gated_runner_claim_findings_file "$_RI_FINDINGS_FILE" "run-integration-tests.sh")"
 fi
 _ri_targeted_on_exit() {
+  gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT:-}" "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_write_targeted_exit_file "$_RI_TARGETED_EXIT_FILE" "${1:-0}"
+  gated_runner_left_process_stop "${_RIT_PYTEST_BASETEMP:-}"
   gated_runner_pytest_basetemp_cleanup "${_RIT_PYTEST_BASETEMP:-}"
   gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
     "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_tmux_socket_sweep
 }
 _ri_pre_merge_on_exit() {
+  gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT:-}" "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_write_targeted_exit_file "$_RI_PRE_MERGE_EXIT_FILE" "${1:-0}"
+  gated_runner_left_process_stop "${_RIT_PYTEST_BASETEMP:-}"
   gated_runner_pytest_basetemp_cleanup "${_RIT_PYTEST_BASETEMP:-}"
   gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
     "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_tmux_socket_sweep
 }
 _ri_write_findings_on_exit() {
+  gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT:-}" "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_write_findings_file "$_RI_FINDINGS_FILE" "run-integration-tests.sh"
   # Consumer-side refusal (team/scripts/lib/gated_runner_lint.sh): only
   # hand the file just written to the aggregate bug filer when this run's
@@ -550,7 +598,11 @@ _ri_write_findings_on_exit() {
     # see its comment for the full rationale (KANBAN_ROOT scoping, why a
     # filer failure is swallowed here rather than surfaced as a test
     # failure).
-    KANBAN_ROOT="$TEAM_ROOT" lint_bug_filer_file "${PGAI_PROJECT_NAME:-pgai-agent-kanban}" "$_RI_FINDINGS_FILE" >/dev/null 2>&1 || true
+    # It files for PGAI_PROJECT_NAME, the project the run is for, and is
+    # skipped when that is unset: a runner never assumes a project's name.
+    if [[ -n "${PGAI_PROJECT_NAME:-}" ]]; then
+      KANBAN_ROOT="$TEAM_ROOT" lint_bug_filer_file "$PGAI_PROJECT_NAME" "$_RI_FINDINGS_FILE" >/dev/null 2>&1 || true
+    fi
   fi
   # Append this certification run's record to the per-RC green ledger
   # (team/scripts/lib/green_ledger.sh). A no-op when the run aborted before
@@ -566,6 +618,7 @@ _ri_write_findings_on_exit() {
   # helper never affects this runner's own exit code. The three pre-suite
   # snapshots go too: the post-suite checks, their only reader, run before
   # every exit that follows pytest.
+  gated_runner_left_process_stop "${_RIT_PYTEST_BASETEMP:-}"
   gated_runner_pytest_basetemp_cleanup "${_RIT_PYTEST_BASETEMP:-}"
   gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
     "${_SENTINEL_SNAPSHOT_FILE:-}"
@@ -741,7 +794,9 @@ Options:
                   Skip pytest when this exact run is already certified green.
                   Every run without --files, --pre-merge or --count appends
                   {commit, suite, selection, exit, findings_sha} to the per-RC green ledger at
-                  <temp-root>/projects/<project>/green-ledger/<active-rc>/ledger.jsonl.
+                  <temp-root>/projects/<project>/green-ledger/<active-rc>/ledger.jsonl
+                  (projects/<project>@<hash> when another install sharing
+                  the temp root owns projects/<project>).
                   With this flag the pre-flight gates and quality-class
                   lints still run; then, if the ledger holds a green
                   integration run at git HEAD on a clean tree with the same
@@ -757,13 +812,16 @@ Options:
                   green ledger is never read or written.
 
 Exit codes:
-  0  = all tests passed (or suite is empty — pytest exit 5 treated as success),
-       or (--count only) the count was printed
+  0  = all tests passed (or, on a --files or --quarantined run only, nothing
+       collected — pytest exit 5 treated as success), or (--count only) the
+       count was printed
   1  = test failure, a refused flag combination (--full with --quarantined),
        or (--files only) a test anti-pattern or skip-citation finding in a
        named file, or (--pre-merge only) a failed affected integration test
   2  = pytest not installed, or (--pre-merge only) the pre-merge engine
        could not start (unknown base, no RC or main branch to default to)
+  5  = pytest collected no tests on a run without --files or --quarantined
+       (default or --full)
   With --count, a non-zero code other than a refusal is pytest's own
   collection exit code.
 EOF
@@ -1789,33 +1847,34 @@ gated_runner_run_instance_check "listener_cleanliness" PGAI_LISTENER_LEAKS_FOUND
 # Runs on every pytest outcome: a fixture that reaches the live root is
 # most likely on a red run, so the snapshot and this comparison bracket
 # the whole session rather than only a passing one.
-_run_integration_sentinel_leak_check() {
-  if ! pgai_sentinel_leak_check "${_SENTINEL_LIVE_ROOT}" "${_SENTINEL_SNAPSHOT_FILE}"; then
-    # Non-deterministic (exempt) per docs/coding-standards.md — which test
-    # resolved the live root instead of its synthetic board is not computable
-    # at detection time; pgai_sentinel_leak_check already printed each path.
-    echo "Next diagnostic step: the '[pgai-sentinel]' lines above name each added," >&2
-    echo "changed or removed sentinel; find the fixture that armed or cleared it" >&2
-    echo "with PGAI_AGENT_KANBAN_ROOT_PATH / KANBAN_ROOT still pointing at the live" >&2
-    echo "install rather than its own synthetic board, and restore the file by hand." >&2
-    return 1
-  fi
-}
-echo "Checking the live kanban root for leaked HALT / HALT-AFTER / DEFER-LOW-BUGS files..."
-gated_runner_run_instance_check "sentinel_leak" PGAI_SENTINEL_LEAKS_FOUND \
-  gated_runner_sentinel_finding -- _run_integration_sentinel_leak_check
+# The exit hooks make the same comparison on every way out this line is
+# not reached by (a signal, a pre-merge run); gated_runner_sentinel_check_once
+# makes it once per run, so a run that gets here does not report twice.
+gated_runner_sentinel_check_once "${_SENTINEL_LIVE_ROOT}" "${_SENTINEL_SNAPSHOT_FILE}"
 
 # --- Pytest verdict ---
 # Acted on only after the post-suite checks above have run and recorded
 # their findings; the exit code is pytest's, unchanged by any of them.
 #
-# Pytest exit code 5 means "no tests collected" (empty suite).
-# Treat this as a benign success: an intentionally-empty integration directory
-# (only __init__.py present) must not block TESTER PASS verdicts while the
-# integration suite awaits regeneration in a separate RC.
+# Pytest exit code 5 means "no tests collected". On a run that narrows the
+# selection on purpose -- --files or --quarantined -- that means the named
+# files hold no test the marker selection keeps: nothing ran and nothing
+# failed, so it is narrated and treated as a pass, as the unit runner does.
+# On every other run (a certification run, default or --full) the suite
+# collected nothing at all, which is a failure: the runner exits 5, so the
+# green ledger records 5 and --reuse-if-green never reuses it.
 # All other non-zero exit codes propagate as real failures.
-if [[ $PYTEST_EXIT -eq 5 ]]; then
+if [[ $PYTEST_EXIT -eq 5 && ( "$_RI_TARGETED" == "true" || "$QUARANTINED" == "true" ) ]]; then
   echo "Integration tests: no tests collected (exit code 5 — empty suite treated as success)" >&2
+elif [[ $PYTEST_EXIT -eq 5 ]]; then
+  echo "Integration tests FAILED: pytest collected no tests (exit code 5) on a full run" >&2
+  # BLOCK-WORTHY: verification unable to run -- a certification run that
+  # collected nothing tested nothing, so it must not read as a clean pass.
+  # CENSUS-ANCHOR: run-integration-tests-empty-full-run-01
+  pgai_emit_error_contract "run-integration-tests.full-run-collected-no-tests" \
+    "pytest collected no integration tests on a full run, so the suite verified nothing; the test directory is empty, every test was deselected by the marker selection, or collection failed." \
+    "cd \"${REPO_ROOT}/team\" && python3 -m pytest -p no:randomly -p no:cacheprovider --collect-only -q -m \"${_RI_MARKER_EXPRESSION}\" tests/integration/"
+  exit 5
 elif [[ $PYTEST_EXIT -ne 0 ]]; then
   # Non-deterministic (exempt) per docs/coding-standards.md "The
   # non-deterministic exemption" — a real test/assertion failure has no

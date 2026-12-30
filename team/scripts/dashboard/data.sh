@@ -4,9 +4,18 @@
 #
 # Usage:
 #   data.sh --project <name> [--kanban-root <path>]
+#   data.sh --project=<name> [--kanban-root <path>]
 #   data.sh -h|--help
 #
-# --project <name> is required when PGAI_PROJECT_NAME is not set.
+# --project <name> (or --project=<name>, the same flag as one word) is
+# required when PGAI_PROJECT_NAME is not set and wins over it when both are
+# given; with neither, data.sh exits 1 with the dashboard_data.project_required
+# block on stderr. The name (from either source) resolves by exact name, then
+# unambiguous prefix, against projects.cfg; a name that does not resolve
+# exits 1 with project_resolve.not_found (or .ambiguous) on stderr and
+# nothing on stdout, and so does a --project with no value or an empty one,
+# --project= included (dashboard_data.project_needs_value). A root with no
+# projects.cfg passes the name through.
 #
 # Output (stdout): key=value pairs, one per line. Consumers source or eval
 # this output to get variables, or they grep for specific keys.
@@ -14,7 +23,9 @@
 # Keys produced:
 #   KANBAN_VERSION        — VERSION file content (via get_kanban_version() in lib/version.sh)
 #   KANBAN_ROOT           — absolute path to kanban root
-#   ACTIVE_RC             — Active RC version from release-state.md, or "none"
+#   ACTIVE_RC             — Active RC version from release-state.md, "none",
+#                           or "unknown" when the file could not be read or
+#                           its value is not a version
 #   RC_OPENED_AT          — RC Opened At from release-state.md as written, or
 #                           empty when the file, heading or value is missing
 #   LAST_RELEASED         — pp_last_released_version's answer: release tag first,
@@ -23,9 +34,9 @@
 #   HALT_OVERWATCH_FLAG    — "yes" if HALT_OVERWATCH file exists, "no" otherwise
 #   HALT_TEXT             — per-project halt display string: "" (normal),
 #                           "HALT-AFTER <event>" (draining), "HALT" (halted),
-#                           "HALT, HALT-AFTER <event>" (a fleet HALT over a
-#                           draining project), or "unknown" (halt_state.py
-#                           failed: not read)
+#                           "HALT, HALT-AFTER <event>" (a HALT -- the project's
+#                           own or the fleet's -- over a pending HALT-AFTER),
+#                           or "unknown" (halt_state.py failed: not read)
 #   HALT_SUMMARY          — taskbar summary token: GLOBAL (global halt active),
 #                           PROJECT (one or more per-project halts, no global),
 #                           or "none" (no halts active).
@@ -88,9 +99,25 @@ while [[ $# -gt 0 ]]; do
       KANBAN_ROOT_ARG="${2:-}"
       shift 2
       ;;
-    --project)
-      PROJECT_NAME="${2:-}"
-      shift 2
+    --project | --project=*)
+      # --project=NAME is one word; --project NAME is two.
+      if [[ "$1" == --project=* ]]; then
+        PROJECT_NAME="${1#--project=}"
+        _project_words=1
+      else
+        PROJECT_NAME="${2:-}"
+        _project_words=2
+      fi
+      if [[ -z "$PROJECT_NAME" || "$PROJECT_NAME" == --* ]]; then
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would read another project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_data.project_needs_value" \
+          "data.sh: --project needs a value (see data.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: dashboard-data-project-needs-value-01
+        exit 1
+      fi
+      shift "$_project_words"
       ;;
     *)
       shift
@@ -149,13 +176,35 @@ export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
 set -euo pipefail
 
 # Resolve the project name: explicit --project arg takes precedence,
-# then the PGAI_PROJECT_NAME env var.  If neither is set, fail loud.
-# Silent first-project fallback has been removed (Category-B fail-loud sweep).
+# then the PGAI_PROJECT_NAME env var.  If neither is set, fail loud: a pane
+# for a project nobody named would show counts that were never read.
 _resolved_project="${PROJECT_NAME:-${PGAI_PROJECT_NAME:-}}"
 if [[ -z "$_resolved_project" ]]; then
-    echo "ERROR: no project specified; pass --project <name> or set PGAI_PROJECT_NAME" >&2
+    _dd_registered=()
+    while IFS= read -r _dd_name; do
+        [[ -n "$_dd_name" ]] && _dd_registered+=("$_dd_name")
+    done < <(KANBAN_ROOT="$KANBAN_ROOT" projects_cfg_list 2>/dev/null || true)
+    if [[ "${#_dd_registered[@]}" -gt 0 ]]; then
+        _dd_remedy="Name a registered project ($(_pp_join_names "${_dd_registered[@]}")): re-run with --project $(_pp_shell_quote "${_dd_registered[0]}"), or run: export PGAI_PROJECT_NAME=$(_pp_shell_quote "${_dd_registered[0]}")"
+    else
+        _dd_remedy="No project is registered yet; register one first: $(_pp_shell_quote "${KANBAN_ROOT}/scripts/create-project.sh") --project my-project"
+    fi
+    # BLOCK-WORTHY (docs/blocking-site-census.md): with no project named
+    # there is no project directory to read, and a pane of zeros would be
+    # indistinguishable from an idle project. The key's "required" segment
+    # makes GET /dashboard/{pane} answer 422.
+    # CENSUS-ANCHOR: dashboard-data-project-required-01
+    pgai_emit_error_contract "dashboard_data.project_required" \
+        "data.sh: no project specified; pass --project <name> or set PGAI_PROJECT_NAME. The dashboard panes show one project's state, so with none named nothing was read." \
+        "$_dd_remedy"
     exit 1
 fi
+# A named project resolves by exact name, then unambiguous prefix, as
+# show-queues.sh resolves it; a name projects.cfg does not register refuses
+# here (project_resolve.not_found / .ambiguous, BLOCK-WORTHY per
+# pp_resolve_project_name's own header) with nothing on stdout. A root with
+# no projects.cfg passes the name through unchecked.
+_resolved_project="$(pp_resolve_project_name "$_resolved_project")" || exit 1
 TASKS_ROOT="$(pp_tasks_dir "$_resolved_project")"
 
 # Resolve branch_prefix for the active project.  Used to filter git tag and
@@ -222,11 +271,13 @@ emit PROJECT_NAME "$PROJECT_NAME_RESOLVED"
 # Release state
 # -------------------------------------------------------------------
 # Active RC and RC Opened At in one read through the one release-state
-# reader. ACTIVE_RC is a vX.Y.Z version, or "none" for a missing file, an
-# empty value, or anything that is not a version. RC_OPENED_AT is the value as
-# written with whitespace removed, or empty when the file, heading or value is
-# missing.
-_rs_fields="$(release_state_section "$RELEASE_STATE" "Active RC" "RC Opened At")" || true
+# reader. ACTIVE_RC is a vX.Y.Z version; "none" for a missing file or
+# heading, an empty value, or "none"; "unknown" for a file that could not be
+# read (release_state_section's 2) or a value that is not a version, which
+# may hide an open RC. RC_OPENED_AT is the value as written with whitespace
+# removed, or empty when the file, heading or value is missing or unread.
+_rs_status=0
+_rs_fields="$(release_state_section "$RELEASE_STATE" "Active RC" "RC Opened At")" || _rs_status=$?
 _rs_arc=""
 RC_OPENED_AT=""
 { IFS= read -r _rs_arc || true; IFS= read -r RC_OPENED_AT || true; } <<< "$_rs_fields"
@@ -234,6 +285,8 @@ _rs_arc="${_rs_arc//[[:space:]]/}"
 RC_OPENED_AT="${RC_OPENED_AT//[[:space:]]/}"
 if [[ "$_rs_arc" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   ACTIVE_RC="$_rs_arc"
+elif (( _rs_status == 2 )) || [[ -n "$_rs_arc" && "$_rs_arc" != "none" ]]; then
+  ACTIVE_RC="unknown"
 else
   ACTIVE_RC="none"
 fi
@@ -252,7 +305,8 @@ emit LAST_RELEASED "$LAST_RELEASED"
 # HALT_FLAG, HALT_TEXT — detect halt state via the shared halt_state.py
 # helper (same helper used by attention.sh and the wake path).
 #
-# halt_state.py returns (state, event) where state is one of:
+# halt_state.py prints one "state<TAB>event" line per stop (halted first),
+# or "normal<TAB>None":
 #   normal   — no halt sentinel present
 #   draining — HALT-AFTER sentinel present with valid token (chain still running)
 #   halted   — HALT sentinel present (chain stopped)
@@ -266,7 +320,8 @@ emit LAST_RELEASED "$LAST_RELEASED"
 #   ""               when normal
 #   "HALT-AFTER <event>" when draining  → show-header renders yellow
 #   "HALT"               when halted    → show-header renders red
-#   "HALT, HALT-AFTER <event>" when draining under a global HALT
+#   "HALT, HALT-AFTER <event>" when a HALT-AFTER is pending under the
+#                        project's own HALT or a global HALT
 #   "unknown"            when halt_state.py ran and failed (the state was
 #                        not read; HALT_FLAG stays "no" unless a HALT file
 #                        is present)
@@ -284,8 +339,17 @@ if [[ -n "$_proj_root_for_halt" && -n "$_HS_PY" ]]; then
   _HS_PY_PYTHONPATH="$(dirname "$(dirname "$(dirname "$_HS_PY")")")"
   _hs_raw="$(PYTHONPATH="$_HS_PY_PYTHONPATH" python3 "$_HS_PY" "$_proj_root_for_halt" 2>/dev/null)" \
     || _hs_raw="unknown	None"
-  _hs_state="${_hs_raw%%	*}"
-  _hs_event="${_hs_raw##*	}"
+  # One line per stop, the halted one first: a HALT keeps the state halted
+  # and a HALT-AFTER beside it is kept to name (_hs_drain).
+  _hs_state="" _hs_drain=""
+  while IFS=$'\t' read -r _hs_line_state _hs_event; do
+    [[ "$_hs_event" == "None" ]] && _hs_event=""
+    case "$_hs_line_state" in
+      draining) _hs_drain="HALT-AFTER${_hs_event:+ ${_hs_event}}"; _hs_state="${_hs_state:-draining}" ;;
+      halted | normal) _hs_state="$_hs_line_state" ;;
+      *) _hs_state="unknown"; break ;;
+    esac
+  done <<< "$_hs_raw"
   if [[ "$_hs_state" != "halted" && "$_hs_state" != "draining" && "$_hs_state" != "normal" ]]; then
     # The probe failed or printed a state it does not define: not read, so
     # never shown as normal. A HALT file the shell can see still flags it.
@@ -296,13 +360,9 @@ if [[ -n "$_proj_root_for_halt" && -n "$_HS_PY" ]]; then
     fi
   elif [[ "$_hs_state" == "halted" ]]; then
     _HALT_FLAG="yes"
-    _HALT_TEXT="HALT"
+    _HALT_TEXT="HALT${_hs_drain:+, ${_hs_drain}}"
   elif [[ "$_hs_state" == "draining" ]]; then
-    if [[ -n "$_hs_event" && "$_hs_event" != "None" ]]; then
-      _HALT_TEXT="HALT-AFTER ${_hs_event}"
-    else
-      _HALT_TEXT="HALT-AFTER"
-    fi
+    _HALT_TEXT="$_hs_drain"
     # A global HALT stops every project, a draining one included: it halts
     # this project too, and the text keeps the pending HALT-AFTER beside it
     # (halt_state.halt_flag_and_text, the same pair).
@@ -327,7 +387,7 @@ else
 fi
 emit HALT_FLAG "$_HALT_FLAG"
 emit HALT_TEXT "$_HALT_TEXT"
-unset _HALT_TEXT _HALT_FLAG _HS_PY _HS_PY_PYTHONPATH _hs_raw _hs_state _hs_event
+unset _HALT_TEXT _HALT_FLAG _HS_PY _HS_PY_PYTHONPATH _hs_raw _hs_state _hs_event _hs_line_state _hs_drain
 
 # -------------------------------------------------------------------
 # HALT_SUMMARY, HALT_SCOPES — enumerate ALL active halts across every
@@ -401,7 +461,11 @@ fi
 # Keys produced:
 #   LAST_SHIPPED_1 .. LAST_SHIPPED_5  — semver tag name (e.g. "v0.21.28")
 #   LAST_SHIPPED_AGO_1 .. _5         — elapsed time string (e.g. "2 min ago")
-#   LAST_SHIPPED_NOTE                — why no tags could be read, or ""
+#   LAST_SHIPPED_NOTE                — why no tags could be read, or "":
+#                                      "git tree not available: <path>" for
+#                                      a missing tree or one that is not a
+#                                      repository, "git tags could not be
+#                                      read: <path>" when git tag fails
 # When fewer than 5 tags exist the remaining slots are emitted as empty.
 #
 # Elapsed-time granularity (coarse-grained, no millisecond precision):
@@ -417,8 +481,15 @@ if [[ -z "$_shipped_tree" ]]; then
   _shipped_note="git tree not available: (dev tree path not configured for project ${_resolved_project})"
 elif ! GIT_OPTIONAL_LOCKS=0 git -C "$_shipped_tree" rev-parse --git-dir >/dev/null 2>&1; then
   _shipped_note="git tree not available: ${_shipped_tree}"
+elif _shipped_out="$(GIT_OPTIONAL_LOCKS=0 git -C "$_shipped_tree" tag --list "$_TAG_PATTERN" \
+       --sort=-version:refname 2>/dev/null)"; then
+  # Cut to the newest five after git has exited, so the status tested is git's.
+  mapfile -t -n 5 _shipped_newest <<< "$_shipped_out"
+  printf -v _shipped_out '%s\n' "${_shipped_newest[@]}"
+  unset _shipped_newest
 else
-  _shipped_out="$(GIT_OPTIONAL_LOCKS=0 git -C "$_shipped_tree" tag --list "$_TAG_PATTERN" --sort=-version:refname 2>/dev/null | head -5 || true)"
+  _shipped_out=""
+  _shipped_note="git tags could not be read: ${_shipped_tree}"
 fi
 emit LAST_SHIPPED_NOTE "$_shipped_note"
 _now="$(date +%s)"

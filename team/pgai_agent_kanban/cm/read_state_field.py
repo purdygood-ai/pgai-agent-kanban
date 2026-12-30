@@ -6,7 +6,9 @@ This module is the one reader behind the release-state field reads the
 cm/*.sh scripts (team/scripts/cm/release.sh, team/scripts/cm/open-rc.sh,
 team/scripts/cm/cancel-rc.sh) and their Python callers share. The section
 itself is read by ``pgai_agent_kanban.task_status.read_section``, the one
-section reader, with its ``exact_heading`` and ``comments`` readings; the
+section reader, with its ``exact_heading``, ``comments`` and
+``closed_fences`` readings (a ``##`` line inside a closed code block is a
+sample, never the file's own heading; a fence never closed hides nothing); the
 reader's docstring carries the section rules (where a heading matches and
 where its section ends). The value is ``task_status.first_value_line`` over
 that body: blank lines, single-``#`` comment lines and HTML comment blocks
@@ -14,7 +16,8 @@ are skipped, and a ``---`` horizontal rule ends the field with no value, so
 a heading with no value never reads the value of the field after it and a
 template's "allowed values" comment is never the value. This module adds
 the "none" folding and the schema validation below. Shell callers reach the
-same reading through ``read_md_field --value --exact-heading --comments``
+same reading through
+``read_md_field --value --exact-heading --comments --closed-fences``
 (team/scripts/lib/md_field.sh).
 
 A TESTER verification report is not read through this module: its
@@ -135,8 +138,9 @@ _EMPTY = object()
 # ``exact_heading`` — the heading line is exactly "## <heading>" once
 # stripped, and any stripped line starting "##" ends the section;
 # ``comments`` — a "##" line inside an HTML comment block neither starts nor
-# ends a section.
-_SECTION_READING = {"exact_heading": True, "comments": True}
+# ends a section; ``closed_fences`` — nor does one inside a closed fenced
+# code block, so a bug file's sample ``## Status`` is never read as its own.
+_SECTION_READING = {"exact_heading": True, "comments": True, "closed_fences": True}
 
 
 def _first_value(body: str):

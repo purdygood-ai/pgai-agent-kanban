@@ -199,7 +199,7 @@ Examples
 
   # Scan only the named test files (e.g. for a targeted test run):
   python3 team/scripts/lint_test_anti_patterns.py \\
-      --files team/tests/unit/test_semver.py team/tests/unit/test_skip_bug_citation_scan.py
+      --files team/tests/unit/test_package_modules_run_by_path.py team/tests/unit/test_wake_bootstrap_bg_ceiling.py
 
   # Record findings for a downstream merge:
   python3 team/scripts/lint_test_anti_patterns.py \\
@@ -1745,7 +1745,7 @@ def _main_named_files(args: argparse.Namespace) -> int:
             + ", ".join(missing)
             + "\nPass existing test file paths, e.g.: python3 "
             f"{shlex.quote(script)} --files "
-            + shlex.quote(str(Path(script).parent.parent / "tests" / "unit" / "test_semver.py")),
+            + shlex.quote(str(Path(script).parent.parent / "tests" / "unit" / "test_package_modules_run_by_path.py")),
             file=sys.stderr,
         )
         return 2

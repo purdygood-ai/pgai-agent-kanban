@@ -40,7 +40,9 @@ Every result carries ``outcome``, which says how to read the rest:
                  ``complete`` saying whether a file the graph does not read could add one.
 ``not_indexed``  the subject is not in the graph: no indexed file defines the symbol,
                  or the file is not one the graph reads. ``gap`` names the files that
-                 are not indexed and where the subject's name appears in them.
+                 are not indexed and where the subject's name appears in them. For
+                 ``callers`` and ``tests-for`` ``hits`` holds the call sites the graph
+                 knows of a name no indexed file defines; it is empty otherwise.
 ``unavailable``  the graph is not offered for this project; ``reason`` says why.
 ``not_built``    no readable graph exists for the root yet; ``remedy`` names the build.
 
@@ -110,9 +112,9 @@ Matching
 --------
 A symbol matches the nodes whose name or qualified name it equals exactly:
 ``area``, ``shapes.geometry.Rectangle.area``, ``lib/common.sh::greet``,
-``bin/run.sh``. ``where`` and ``callees`` read definitions only; ``callers``
-and ``tests-for`` fall back to an ``external`` name, so the callers of a name
-no indexed file defines can still be listed. Besides the resolved edges, the
+``bin/run.sh``. A symbol no indexed file defines answers ``not_indexed`` for
+every question; ``callers`` and ``tests-for`` still walk its ``external`` name,
+so that answer lists the call sites the graph knows in ``hits``. Besides the resolved edges, the
 callers of a definition include the unresolved references written as its bare
 name in a file of the same language (an attribute call such as
 ``rect.area()``), with ``resolved`` false.
@@ -810,15 +812,20 @@ def _undefined_reason(graph: _Graph, symbol: str, references: Sequence[Node]) ->
 
 
 def _not_indexed(
-    question: Question, graph: _Graph, symbol: str, depth: int | None, references: Sequence[Node]
+    question: Question,
+    graph: _Graph,
+    symbol: str,
+    depth: int | None,
+    references: Sequence[Node],
+    hits: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
-    """The result for a symbol no indexed file defines."""
+    """The result for a symbol no indexed file defines; *hits* are the call sites the graph knows of it."""
     gap = _gap(graph, _names(references, symbol))
     reason = _undefined_reason(graph, symbol, references) + _gap_clause(gap, "define it")
     result = _envelope(question, graph, symbol, depth, Outcome.NOT_INDEXED, reason)
     result.update(
         matches=[_hit(graph, node) for node in references],
-        hits=[],
+        hits=list(hits),
         complete=not _gap_open(gap),
         gap=gap,
         suggestions=_suggestions(graph, symbol),
@@ -918,16 +925,15 @@ def callers(
 
     def answer(graph: _Graph) -> dict[str, Any]:
         definitions, references = _subjects(graph, symbol)
-        matches = definitions or references
-        if not matches:
-            return _not_indexed(Question.CALLERS, graph, symbol, levels, ())
-        hits = _walk(graph, matches, levels, upward=True, kinds=_CALL_KINDS)
+        hits = _walk(graph, definitions or references, levels, upward=True, kinds=_CALL_KINDS)
+        if not definitions:
+            return _not_indexed(Question.CALLERS, graph, symbol, levels, references, hits)
         return _answer(
             Question.CALLERS,
             graph,
             symbol,
             levels,
-            matches,
+            definitions,
             hits,
             noun="caller",
             none_reason=f"no indexed file calls {symbol}",
@@ -990,19 +996,22 @@ def tests_for(
 
     def answer(graph: _Graph) -> dict[str, Any]:
         definitions, references = _subjects(graph, symbol)
-        matches = definitions or references
-        if not matches:
-            return _not_indexed(Question.TESTS_FOR, graph, symbol, levels, ())
-
         hits = _walk(
-            graph, matches, levels, upward=True, kinds=_TEST_KINDS, keep=lambda node, _edge: graph.is_test(node)
+            graph,
+            definitions or references,
+            levels,
+            upward=True,
+            kinds=_TEST_KINDS,
+            keep=lambda node, _edge: graph.is_test(node),
         )
+        if not definitions:
+            return _not_indexed(Question.TESTS_FOR, graph, symbol, levels, references, hits)
         return _answer(
             Question.TESTS_FOR,
             graph,
             symbol,
             levels,
-            matches,
+            definitions,
             hits,
             noun="test",
             none_reason=f"no indexed test reaches {symbol}",

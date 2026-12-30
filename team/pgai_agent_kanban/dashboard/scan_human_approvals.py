@@ -2,7 +2,9 @@
 """
 scan_human_approvals.py — Scanner for pending HUMAN-APPROVE gate tasks.
 
-Scans all registered projects for tasks whose task ID starts with
+Scans all registered projects (the attention pane's project list: each
+project projects.cfg registers that has a folder, or every folder when it
+registers none) for tasks whose task ID starts with
 "HUMAN-APPROVE" and whose status is WAITING or BACKLOG (pending approval),
 then prints a formatted listing suitable for dashboard window 13. A gate
 that does not count under release.sh's per-cut rule
@@ -54,6 +56,7 @@ import pathlib
 import shlex
 import sys
 import time
+from collections.abc import Callable
 
 # Run by file path (``python3 .../scan_human_approvals.py``) or loaded from a
 # file outside its package, this module has no parent package and the
@@ -130,25 +133,25 @@ def _format_age(secs: int) -> str:
 
 
 def _iter_projects(kanban_root: pathlib.Path):
-    """Yield (project_name, project_tasks_path) for each registered project.
+    """Yield (project_name, project_tasks_path) for each project with a tasks/ folder.
 
-    Prefers multi-project layout (kanban_root/projects/<name>/tasks/).
-    Falls back to single-project layout (kanban_root/tasks/) when the
-    projects/ directory does not exist.
+    The project list the attention pane and the dashboard's halt readers
+    use (``halt_scope_projects`` over ``registered_projects``): each project
+    ``projects.cfg`` registers that has a folder under ``projects/``,
+    alphabetically -- or every folder when ``projects.cfg`` registers none.
+    Hidden folders are skipped; with no ``projects/`` folder nothing is
+    yielded.
     """
-    projects_dir = kanban_root / "projects"
-    if projects_dir.is_dir():
-        for entry in sorted(projects_dir.iterdir()):
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            tasks_dir = entry / "tasks"
-            if tasks_dir.is_dir():
-                yield (entry.name, tasks_dir)
-    else:
-        # Single-project fallback
-        tasks_dir = kanban_root / "tasks"
-        if tasks_dir.is_dir():
-            yield ("pgai-agent-kanban", tasks_dir)
+    # Imported here, not at module top: main_window imports status_line,
+    # which imports this module.
+    from pgai_agent_kanban.dashboard.main_window import halt_scope_projects
+    from pgai_agent_kanban.lib.metrics.common import registered_projects
+
+    kanban_root = pathlib.Path(kanban_root)
+    for name in halt_scope_projects(kanban_root, registered_projects(kanban_root)):
+        tasks_dir = kanban_root / "projects" / name / "tasks"
+        if not name.startswith(".") and tasks_dir.is_dir():
+            yield (name, tasks_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -158,9 +161,20 @@ def _iter_projects(kanban_root: pathlib.Path):
 _PENDING_STATES = {"WAITING", "BACKLOG"}
 _SKIP_DIRS = {"archive", "queues", "plans"}
 
+#: Receives each gate file a scan could not read, and the error it raised.
+UnreadableHook = Callable[[pathlib.Path, OSError], None]
 
-def _collect_pending_approvals(kanban_root: pathlib.Path) -> list[dict]:
+
+def _collect_pending_approvals(
+    kanban_root: pathlib.Path, on_unreadable: UnreadableHook | None = None
+) -> list[dict]:
     """Return a list of pending HUMAN-APPROVE task dicts sorted by project + task_id.
+
+    The projects walked are :func:`_iter_projects`'s. A gate whose status.md,
+    or README.md, cannot be read is passed to *on_unreadable* as
+    ``(path, exception)`` -- the attention pane counts it on its
+    ``unreadable:`` line -- and a gate whose status.md cannot be read is
+    skipped.
 
     Each dict contains:
       project      — project name
@@ -199,7 +213,9 @@ def _collect_pending_approvals(kanban_root: pathlib.Path) -> list[dict]:
 
             try:
                 status_text = status_file.read_text(errors="replace")
-            except OSError:
+            except OSError as exc:
+                if on_unreadable is not None:
+                    on_unreadable(status_file, exc)
                 continue
 
             state = _read_field(status_text, "State").upper()
@@ -227,8 +243,9 @@ def _collect_pending_approvals(kanban_root: pathlib.Path) -> list[dict]:
                     if rv:
                         release_ver = rv
                     goal_lines = section_lines(readme_text, "Goal", max_lines=4)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    if on_unreadable is not None:
+                        on_unreadable(readme_file, exc)
 
             results.append(
                 {
@@ -280,19 +297,26 @@ def _build_review_cmds(proj: str, task_id: str, rc: str) -> list[str]:
 
 
 def collect_pending_approvals(
-    kanban_root: str,
+    kanban_root: str | os.PathLike[str],
     project: str | None = None,
+    *,
+    on_unreadable: UnreadableHook | None = None,
 ) -> list[dict]:
     """Return pending HUMAN-APPROVE records as structured data.
 
-    Pure function: no I/O side effects, no print output.  Both the window-14
-    renderer (scan_pending_approvals) and the GET /approvals endpoint consume
-    this function — one implementation, two surfaces.
+    Pure function: no I/O side effects, no print output.  The window-13
+    renderer (scan_pending_approvals, through the same scan), the attention
+    pane, the status line's APPROVAL count and the GET /approvals endpoint
+    all read pending approvals here -- one implementation, every surface
+    shows the same gates.
 
     Args:
         kanban_root: Path to the kanban root directory (string or path-like).
         project:     When supplied, return only records for this project name.
-                     When None, return records for ALL projects (aggregation view).
+                     When None, return records for every project
+                     :func:`_iter_projects` walks (aggregation view).
+        on_unreadable: Called as ``(path, exception)`` for each gate file
+                     that cannot be read (see _collect_pending_approvals).
 
     Returns:
         List of dicts, one per pending HUMAN-APPROVE task, sorted by project
@@ -315,10 +339,11 @@ def collect_pending_approvals(
         Returns an empty list when no approvals are pending (clean system).
 
     Raises:
-        No exceptions.  Unreadable task folders are silently skipped.
+        No exceptions.  Unreadable task folders are skipped (and reported
+        to *on_unreadable* when given).
     """
     root = pathlib.Path(kanban_root)
-    raw_records = _collect_pending_approvals(root)
+    raw_records = _collect_pending_approvals(root, on_unreadable)
 
     records = []
     for r in raw_records:

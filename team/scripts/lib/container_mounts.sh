@@ -25,6 +25,14 @@
 #     kanban root (docker/entrypoint.sh verifies it and cd's there), and
 #     PGAI_AGENT_KANBAN_TEMP_DIR exported as the mounted temp root, so
 #     host and container resolve the same temp root.
+#   - Each registered project's dev tree (projects.cfg, each project's
+#     dev_tree_path through pp_resolve_dev_tree, so a blank one takes the
+#     install-wide [paths] dev_tree_path), which a wake of that project
+#     needs: one bind mount at its resolved path, and one more from there to
+#     the path as configured when the two differ (a symlink in it), each
+#     left out when a folder already mounted holds it. A tree that is not a
+#     directory on the host, or whose path holds a ':', adds nothing; a
+#     registry that cannot be read adds nothing and prints nothing.
 #   - Each extra "<host-path>:<container-path>" mount the caller was given
 #     (the --mount flag), as one more bind mount after the standard ones.
 #
@@ -69,6 +77,7 @@
 #             -v HOME:HOME -v ROOT:ROOT -v TEMP:TEMP
 #             -e HOME=HOME -e PGAI_AGENT_KANBAN_ROOT_PATH=ROOT
 #             -e PGAI_AGENT_KANBAN_TEMP_DIR=TEMP
+#             [-v TREE:TREE | -v TREE:CONFIGURED ...]  (dev trees, above)
 #             [-v EXTRA ...]
 #       Each argument is one array element, so a path holding a space
 #       reaches the engine as one argument.
@@ -168,6 +177,12 @@ container_mounts_assemble() {
     local engine_flags=()
     mapfile -t engine_flags < <(container_mounts_engine_flags "${kanban_root}")
 
+    local tree_flags=() tree_mount
+    while IFS= read -r tree_mount; do
+        [[ -n "${tree_mount}" ]] && tree_flags+=(-v "${tree_mount}")
+    done < <(_container_mounts_dev_tree_mounts "${kanban_root}" "${home}" "${kanban_root}" "${temp_root}" \
+        "${@}")
+
     CONTAINER_MOUNTS_KANBAN_ROOT="${kanban_root}"
     CONTAINER_MOUNTS_HOME="${home}"
     CONTAINER_MOUNTS_TEMP_ROOT="${temp_root}"
@@ -179,9 +194,83 @@ container_mounts_assemble() {
         -e "HOME=${home}"
         -e "PGAI_AGENT_KANBAN_ROOT_PATH=${kanban_root}"
         -e "PGAI_AGENT_KANBAN_TEMP_DIR=${temp_root}"
+        "${tree_flags[@]}"
         "${extra_flags[@]}"
     )
     return 0
+}
+
+# _container_mounts_dev_trees <kanban-root>
+# Print the dev tree of each project registered in <kanban-root>'s
+# projects.cfg, one per line as its setting spells it (pp_resolve_dev_tree:
+# the project's dev_tree_path, else the install-wide one). It runs in a
+# subshell with KANBAN_ROOT set to <kanban-root>, which projects.sh and
+# project_paths.sh read, and keeps their notes (no registry, a project
+# borrowing the install-wide tree) off the caller's output.
+_container_mounts_dev_trees() {
+    (
+        export KANBAN_ROOT="$1"
+        # shellcheck source=project_paths.sh
+        source "${_CONTAINER_MOUNTS_LIB_DIR}/project_paths.sh" || exit 0
+        # shellcheck source=projects.sh
+        source "${_CONTAINER_MOUNTS_LIB_DIR}/projects.sh" || exit 0
+        local names name
+        names="$(projects_cfg_list)" || exit 0
+        while IFS= read -r name; do
+            [[ -n "${name}" ]] && pp_resolve_dev_tree "${name}"
+        done <<< "${names}"
+        exit 0
+    ) 2>/dev/null
+}
+
+# _container_mounts_dev_tree_mounts <kanban-root> <mounted-dir>... [<host:container[:opts]>...]
+# Print the "<source>:<destination>" bind mounts the registered projects'
+# dev trees need, one per line: for each tree that is a directory on the
+# host and holds no ':', its resolved path mounted at itself, then -- when
+# the configured spelling is absolute and differs -- the resolved path
+# mounted at that spelling. A destination is left out when it lies in a
+# folder already mounted: one of the <mounted-dir>s, a --mount target
+# (the value's second field), or a mount printed before it, so a tree two
+# projects share is mounted once and an engine never sees a duplicate
+# mount point.
+_container_mounts_dev_tree_mounts() {
+    local kanban_root="$1"
+    shift
+    local -a covered=()
+    local arg rest
+    for arg in "$@"; do
+        if [[ "${arg}" == *:* ]]; then
+            rest="${arg#*:}"
+            covered+=("${rest%%:*}")
+        else
+            covered+=("${arg}")
+        fi
+    done
+    local tree resolved configured destination
+    while IFS= read -r tree; do
+        [[ -n "${tree}" && "${tree}" != *:* && -d "${tree}" ]] || continue
+        resolved="$(realpath -- "${tree}" 2>/dev/null)" || continue
+        configured="${tree%"${tree##*[!/]}"}"
+        for destination in "${resolved}" "${configured}"; do
+            [[ "${destination}" == /* ]] || continue
+            _container_mounts_covered "${destination}" "${covered[@]}" && continue
+            printf '%s:%s\n' "${resolved}" "${destination}"
+            covered+=("${destination}")
+        done
+    done < <(_container_mounts_dev_trees "${kanban_root}")
+    return 0
+}
+
+# _container_mounts_covered <path> <mounted-dir>...
+# Succeed when <path> is one of the <mounted-dir>s or lies inside one.
+_container_mounts_covered() {
+    local path="$1" dir
+    shift
+    for dir in "$@"; do
+        dir="${dir%/}"
+        [[ "${path}" == "${dir}" || "${path}" == "${dir}/"* || -z "${dir}" ]] && return 0
+    done
+    return 1
 }
 
 # _container_mounts_temp_root <caller-name> <kanban-root> <home>

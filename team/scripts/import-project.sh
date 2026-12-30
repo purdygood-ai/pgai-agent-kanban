@@ -5,8 +5,10 @@
 # and optionally register it in projects.cfg.
 #
 # dev_tree_path and git_repo_url in the imported project.cfg are kept when the
-# recorded dev_tree_path is a git checkout on this host, and blanked (with a
-# notice) when it is not.
+# recorded dev_tree_path is a git checkout on this host that no other project
+# registered in this kanban root names, and blanked (with a notice) when it is
+# not. A restore under the archive's own name of a project that is still
+# registered keeps them whoever else names that checkout.
 #
 # The archive is extracted into a private staging directory under projects/
 # (projects/.import-staging-XXXXXX) and the extracted tree is moved straight
@@ -21,6 +23,30 @@
 # byte, ARCHIVE-LEDGER.tsv included. The ledger's rows are left exactly as
 # exported: their paths are relative to the kanban root and keep naming the
 # project the items were archived from.
+#
+# The work files record absolute paths into the project's folder (bundled
+# items in requirements, --team-root and --requirements-path in queued PM
+# tickets, hook paths in project.cfg). Once the project is in
+# projects/<final-name>/, the MANIFEST's project_root -- the folder it was
+# exported from -- is replaced with that folder, in its plain form and in
+# the backslash-quoted form a ticket's command holds, in project.cfg,
+# requirements/*.md and each task's README.md, status.md and every
+# artifacts/*plan*.json (pgai_agent_kanban.lib.project_root_rewrite; a plan
+# whose own .materialized.<hash> receipt sits beside it is left as it is, and
+# an unfinished run's .materializing.<hash> record follows its plan's new
+# text).
+# A rewritten plan's project_name is set to the final name when it named the
+# original project (the top-level value only). One line says how many files
+# changed.
+# Equal folders change nothing; a MANIFEST with no project_root line changes
+# nothing and prints one WARNING. The paths are changed before the project
+# is registered, so no wake serves a project whose files name another folder.
+#
+# The MANIFEST's registration block is INI text copied verbatim from
+# projects.cfg to the end of the file, where a "##" line is a comment, so it
+# is never read with the Markdown section reader (read_md_field), which
+# would end it at such a line: it is everything after the "## registration"
+# line.
 #
 # Usage:
 #   import-project.sh --archive <path>
@@ -82,7 +108,8 @@
 #       invalid archive project name
 #   4 — projects/<final-name>/ (or archive/<final-name>/, when the export
 #       carries an archive) already exists and --force not given
-#   5 — staging, extraction, archive placement, or registration error
+#   5 — staging, extraction, archive placement, registration, or work-file
+#       path rewrite error
 
 set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
@@ -113,8 +140,9 @@ source "${SCRIPT_DIR}/lib/project_paths.sh"
 source "${SCRIPT_DIR}/lib/projects.sh"
 # shellcheck source=lib/error_contract.sh
 source "${SCRIPT_DIR}/lib/error_contract.sh"
-# shellcheck source=lib/md_field.sh
-source "${SCRIPT_DIR}/lib/md_field.sh"
+# pp_run_ops (the work-file path rewrite)
+# shellcheck source=lib/pp_run_ops.sh
+source "${SCRIPT_DIR}/lib/pp_run_ops.sh"
 
 # ---------------------------------------------------------------------------
 # Parse arguments
@@ -490,23 +518,43 @@ fi
 # ---------------------------------------------------------------------------
 # Env-specific fields: dev_tree_path and git_repo_url in project.cfg.
 # They are kept when the recorded dev_tree_path is a git checkout on this
-# host (a directory holding a .git entry): a restore on the host the archive
-# came from resumes against the same repository. Otherwise both are blanked
-# in place, preserving all INI structure and surrounding comments (matching
-# create-project.sh's fresh-project contract), and the notice below says so;
-# the wake runs no task of a project with a blank dev_tree_path until it is
-# set.
+# host (a directory holding a .git entry) that no other project registered
+# in this kanban root names: a restore on the host the archive came from
+# resumes against the same repository. A copy under a new name beside a
+# registered project using that checkout would cut, ship and delete the same
+# release branches in one repository, so it is blanked like a dev tree that
+# is not here; a restore under the archive's own name of a project that is
+# still registered keeps both fields whoever else names the checkout.
+# Blanking happens in place, preserving all INI structure and surrounding
+# comments (matching create-project.sh's fresh-project contract), and the
+# notice below says why; the wake runs no task of a project with a blank
+# dev_tree_path until it is set.
 # ---------------------------------------------------------------------------
 PROJECT_CFG="${FINAL_DIR}/project.cfg"
 BLANKED_FIELDS=()
 RECORDED_DEV_TREE=""
 KEPT_DEV_TREE=""
+DEV_TREE_OWNER=""
 
 if [[ -f "$PROJECT_CFG" ]]; then
     RECORDED_DEV_TREE="$(pp_dev_tree_path "$FINAL_NAME" 2>/dev/null)" || RECORDED_DEV_TREE=""
     if [[ -n "$RECORDED_DEV_TREE" && -d "$RECORDED_DEV_TREE" && -e "${RECORDED_DEV_TREE}/.git" ]]; then
         KEPT_DEV_TREE="$RECORDED_DEV_TREE"
     fi
+fi
+
+# Another registered project naming the same checkout (-ef sees through
+# symbolic links), parked or not, takes it from this one.
+if [[ -n "$KEPT_DEV_TREE" ]] && ! { [[ "$FINAL_NAME" == "$DEST_NAME" ]] && projects_cfg_has "$FINAL_NAME"; }; then
+    while IFS= read -r _other; do
+        [[ -n "$_other" && "$_other" != "$FINAL_NAME" ]] || continue
+        _other_tree="$(pp_dev_tree_path "$_other" 2>/dev/null)" || continue
+        if [[ -n "$_other_tree" && "$_other_tree" -ef "$KEPT_DEV_TREE" ]]; then
+            DEV_TREE_OWNER="$_other"
+            KEPT_DEV_TREE=""
+            break
+        fi
+    done < <(projects_cfg_list --registration-order 2>/dev/null || true)
 fi
 
 if [[ -n "$KEPT_DEV_TREE" ]]; then
@@ -543,6 +591,7 @@ fi
 MANIFEST_FILE="${FINAL_DIR}/MANIFEST"
 MANIFEST_KANBAN_VERSION=""
 MANIFEST_REGISTRATION_BLOCK=""
+MANIFEST_PROJECT_ROOT=""
 
 if [[ -f "$MANIFEST_FILE" ]]; then
     # Parse kanban_version: look for a line matching "kanban_version: <value>"
@@ -550,6 +599,10 @@ if [[ -f "$MANIFEST_FILE" ]]; then
     # Trim whitespace
     MANIFEST_KANBAN_VERSION="${MANIFEST_KANBAN_VERSION#"${MANIFEST_KANBAN_VERSION%%[![:space:]]*}"}"
     MANIFEST_KANBAN_VERSION="${MANIFEST_KANBAN_VERSION%"${MANIFEST_KANBAN_VERSION##*[![:space:]]}"}"
+
+    # Parse project_root from the MANIFEST head: the folder the project was
+    # exported from, value kept whole (the first such line wins).
+    MANIFEST_PROJECT_ROOT="$(awk '/^[[:space:]]*project_root[[:space:]]*:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "$MANIFEST_FILE" 2>/dev/null || true)"
 
     # Compare against the live kanban VERSION
     VERSION_FILE="${KANBAN_ROOT}/VERSION"
@@ -566,17 +619,59 @@ if [[ -f "$MANIFEST_FILE" ]]; then
         echo "  This is usually recoverable. Review project.cfg for schema differences before enabling releases." >&2
     fi
 
-    # Extract the registration block: the body of "## registration" (exact
-    # heading, letter case counts) up to the next "##" line or end of file,
-    # read by read_md_field.  The block includes the INI section header line
-    # itself (e.g. [project:NAME]) and all key=value lines.
-    MANIFEST_REGISTRATION_BLOCK="$(read_md_field --exact-heading "$MANIFEST_FILE" registration 2>/dev/null || true)"
+    # Extract the registration block: every line after the first
+    # "## registration" line (letter case counts) to the end of the file,
+    # where export-project.sh writes it.  The block is INI text copied
+    # verbatim from projects.cfg, in which a "##" line is a comment, so it
+    # does not end the block.  It includes the INI section header line itself
+    # (e.g. [project:NAME]) and all key=value lines; with no such heading it
+    # is empty.
+    MANIFEST_REGISTRATION_BLOCK="$(sed '1,/^## registration[[:space:]]*$/d' "$MANIFEST_FILE" 2>/dev/null || true)"
 
     # Trim leading/trailing blank lines from the block
     MANIFEST_REGISTRATION_BLOCK="$(printf '%s' "$MANIFEST_REGISTRATION_BLOCK" | sed '/./,$!d' | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba}')"
 else
     echo "WARNING: MANIFEST file not found in imported project at: ${MANIFEST_FILE}" >&2
     echo "  Import continues; registration block is unavailable." >&2
+fi
+
+# The registry: the path rewrite's refusal names it, and the registration
+# step below writes it.
+PROJECTS_CFG="${KANBAN_ROOT}/projects.cfg"
+
+# ---------------------------------------------------------------------------
+# Work-file paths: replace the folder the project was exported from (the
+# MANIFEST's project_root) with projects/<final-name>/ in project.cfg,
+# requirements/*.md and the tasks' README.md, status.md and every
+# artifacts/*plan*.json, so bundles, queued PM tickets and hook paths name
+# this project's own files, never the original's. A plan whose own
+# .materialized.<hash> receipt sits beside it and the archive ledger are
+# never rewritten; equal folders change nothing. This runs before the
+# registration below, so a project whose paths could not all be changed is
+# never served by a wake.
+# ---------------------------------------------------------------------------
+PATH_REWRITE_LINE=""
+# The new folder in the form export-project.sh records: the kanban root as
+# configured, trailing slashes dropped, made absolute when it is relative.
+NEW_PROJECT_ROOT="${KANBAN_ROOT%/}/projects/${FINAL_NAME}"
+if [[ "$NEW_PROJECT_ROOT" != /* ]]; then
+    NEW_PROJECT_ROOT="$(cd "$FINAL_DIR" && pwd)"
+fi
+if [[ -z "$MANIFEST_PROJECT_ROOT" ]]; then
+    echo "WARNING: the MANIFEST records no project_root, so the paths in the imported project's work files (project.cfg, requirements, task READMEs, status files and plans) were not changed and may still name the folder it was exported from." >&2
+elif ! PATH_REWRITE_LINE="$(pp_run_ops pgai_agent_kanban.lib.project_root_rewrite \
+        --project-dir "$FINAL_DIR" --old-root "$MANIFEST_PROJECT_ROOT" --new-root "$NEW_PROJECT_ROOT")"; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the project is in place,
+    # but some of its work files still name the folder it was exported
+    # from; a release or a PM run in this project would then change that
+    # folder's items. The project is not registered yet, so no wake serves
+    # it. Files already rewritten stay rewritten and the rewrite is safe to
+    # run again; nothing was deleted.
+    # CENSUS-ANCHOR: import-project-path-rewrite-01
+    pgai_emit_error_contract "import.path_rewrite_failed" \
+        "import-project.sh: the project was imported to ${FINAL_DIR}, but the paths in its work files could not all be changed from ${MANIFEST_PROJECT_ROOT} (the reason is above); until they are, a release or PM run in this project may change files under that folder. The project is not registered: once the paths are changed, add its section to ${PROJECTS_CFG}." \
+        "$(printf 'python3 %q --project-dir %q --old-root %q --new-root %q' "${SCRIPT_DIR%/scripts}/pgai_agent_kanban/lib/project_root_rewrite.py" "$FINAL_DIR" "$MANIFEST_PROJECT_ROOT" "$NEW_PROJECT_ROOT")"
+    exit 5
 fi
 
 # ---------------------------------------------------------------------------
@@ -603,8 +698,6 @@ fi
 # Guard: if projects.cfg already registers the final name (projects_cfg_has),
 # warn and skip (do NOT duplicate it).
 # ---------------------------------------------------------------------------
-PROJECTS_CFG="${KANBAN_ROOT}/projects.cfg"
-
 # _registration_entry_target — "colon-legacy" when projects.cfg exists in
 # the legacy NAME:PRIORITY[:COLOR] format (projects_cfg_format) and already
 # holds a data line; "ini" otherwise, a missing or empty registry included.
@@ -852,6 +945,9 @@ if [[ -n "$NEW_NAME" && "$FINAL_NAME" != "$DEST_NAME" ]]; then
 fi
 echo "  archive: ${ARCHIVE}"
 echo "  final location: ${FINAL_DIR}"
+if [[ -n "$PATH_REWRITE_LINE" ]]; then
+    echo "  ${PATH_REWRITE_LINE}"
+fi
 if [[ -d "$ARCHIVE_DEST" && "$CARRIES_ARCHIVE" == true ]]; then
     echo "  archived items placed in: ${ARCHIVE_DEST}"
     if [[ -n "$ARCHIVE_BACKUP_DIR" ]]; then
@@ -861,11 +957,18 @@ fi
 
 # ---------------------------------------------------------------------------
 # Operator notice: blanked env-specific fields and next-step guidance.
-# Mirrors the post-create notice from create-project.sh. Step 2 names the
-# remote init-project-git-repo.sh pushes to: the imported project.cfg's
-# git_remote_name (kept from the archive), or origin when none is set.
+# Mirrors the post-create notice from create-project.sh. Step 2 is the
+# step create-project.sh prints for the imported project.cfg's
+# push_to_remote, from the same function (ops base_branch_step): a project
+# that pushes runs init-project-git-repo.sh, which pushes to its
+# git_remote_name (kept from the archive) or origin when none is set; a
+# local-only one (push_to_remote = false, or a value that is neither true nor
+# false) creates <branch_prefix>main in its dev tree, pushing nothing.
 # ---------------------------------------------------------------------------
 if [[ -n "$KEPT_DEV_TREE" ]]; then
+    # The path rewrite may have pointed a dev tree inside the project's own
+    # folder at the imported copy: name the value project.cfg holds now.
+    KEPT_DEV_TREE="$(pp_dev_tree_path "$FINAL_NAME" 2>/dev/null)" || true
     echo ""
     echo "NOTICE: dev_tree_path and git_repo_url in ${PROJECT_CFG} were kept:"
     echo "  the recorded dev tree ${KEPT_DEV_TREE} is a git checkout on this host."
@@ -876,13 +979,21 @@ if [[ "${#BLANKED_FIELDS[@]}" -gt 0 ]]; then
     # with its own remedy when the operator runs step 2.
     _push_remote="$(pp_git_remote_name --quiet "$FINAL_NAME")" \
         || _push_remote="the configured remote once git_remote_name in project.cfg holds a valid remote name"
+    # The import has already succeeded, so a step that cannot be read is
+    # narrated in its place rather than failing the import.
+    _base_step="$(pp_run_ops pgai_agent_kanban.ops base_branch_step \
+        --project-cfg "$PROJECT_CFG" --project "$FINAL_NAME" --remote "$_push_remote")" \
+        || _base_step="Create the chain's base branch as push_to_remote in ${PROJECT_CFG} says (the step could not be read; the reason is above)"
     echo ""
     echo "NOTICE: The following env-specific fields in project.cfg have been blanked:"
     for _f in "${BLANKED_FIELDS[@]}"; do
         echo "  ${_f} ="
     done
     echo ""
-    if [[ -n "$RECORDED_DEV_TREE" ]]; then
+    if [[ -n "$DEV_TREE_OWNER" ]]; then
+        echo "  The recorded dev tree ${RECORDED_DEV_TREE} is the repository of project '${DEV_TREE_OWNER}',"
+        echo "  registered in this kanban root; two projects never share one repository."
+    elif [[ -n "$RECORDED_DEV_TREE" ]]; then
         echo "  The recorded dev tree ${RECORDED_DEV_TREE} is not a git checkout on this host."
     else
         echo "  The archive records no dev tree."
@@ -893,8 +1004,17 @@ if [[ "${#BLANKED_FIELDS[@]}" -gt 0 ]]; then
     echo "  Suggested next steps:"
     echo "    1. Edit project.cfg to set dev_tree_path and git_repo_url:"
     echo "       \$EDITOR ${PROJECT_CFG}"
-    echo "    2. Push the chain's base branches to ${_push_remote} (run once, before first release):"
-    echo "       init-project-git-repo.sh --project ${FINAL_NAME}"
+    # The step's first line is its title; its other lines come indented for
+    # create-project.sh's notice, which sits two columns left of this one.
+    _step_title=true
+    while IFS= read -r _line; do
+        if [[ "$_step_title" == true ]]; then
+            echo "    2. ${_line}"
+            _step_title=false
+        else
+            echo "  ${_line}"
+        fi
+    done <<<"$_base_step"
     echo "    3. When ready to authorize releases, raise the ceiling:"
     echo "       set-version-ceiling.sh --project ${FINAL_NAME} --minor <N>"
 fi

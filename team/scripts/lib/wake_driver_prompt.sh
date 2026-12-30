@@ -48,7 +48,7 @@
 # (wake_governance_composer.sh) -- both files self-sourced by
 # wake_driver_invoke.sh -- pp_integration_tests (project_paths.sh, sourced by
 # wake_bootstrap.sh), wake_bracket_compute_temp_subtree (wake_bracket.sh),
-# _resolve_training_gate and log() (wake_bootstrap.sh), and wd_prompt_files_enabled / wd_prompt_opening
+# _resolve_training_gate, _note_switch_read and log() (wake_bootstrap.sh), and wd_prompt_files_enabled / wd_prompt_opening
 # (wake_driver_prompt_files.sh, also self-sourced by wake_driver_invoke.sh);
 # config_stack_in_system_prompt_enabled (config_loader.sh),
 # provider_stack_file (the provider lib) and wd_stack_flag_refused_this_batch /
@@ -234,6 +234,9 @@ Do not over-log. One note per significant action, not one per line of code. The 
   # sites read both to decide whether a safeguard-refusal retry applies.
   _wd_prompt_sans_telemetry="$prompt"
   _wd_telemetry_gate_active="$(_resolve_training_gate "${_CURRENT_PROJECT:-}" "${SUBAGENT}")"
+  # The gate ran in a subshell: record here that this batch has read the
+  # project's [training] reasoning_trace, so a refusal is printed once.
+  _note_switch_read training "${_CURRENT_PROJECT:-}"
   # One-shot deprecation-warning guard propagation (mirrors Stage-2 pattern).
   if [[ "${PGAI_REASONING_TRACE:-0}" == "1" ]]; then
       _REASONING_TRACE_DEPRECATION_WARNED=true

@@ -22,11 +22,13 @@
 #
 # The last line is the project's resolved [release] ship_posture, matrix or
 # always, as set in project.cfg or kanban.cfg. With the key absent or
-# unrecognized it shows matrix, the resolver's warning line goes to stderr
-# and the project gets one operator inbox entry (exit stays 0).
+# unrecognized it shows matrix and the resolver's warning line goes to
+# stderr (exit stays 0); the operator inbox question is filed by the
+# OVERWATCH sweep and the release, not by this read.
 #
-# An argument not listed under Flags, or a project name no projects.cfg
-# entry matches, is refused on stderr with exit 1 and nothing is read.
+# An argument not listed under Flags, a --project with no value or an empty
+# one, or a project name no projects.cfg entry matches, is refused on stderr
+# with exit 1 and nothing is read.
 #
 # Usage:
 #   kanban-status.sh --project <name> [--kanban-root <path>] [--no-color]
@@ -87,7 +89,17 @@ KANBAN_ROOT_ARG=""
 _i=0
 while [[ $_i -lt ${#DATA_ARGS[@]} ]]; do
   case "${DATA_ARGS[$_i]}" in
-    --project)     PROJECT_ARG="${DATA_ARGS[$((_i + 1))]:-}"; _i=$((_i + 2)) ;;
+    --project)
+      PROJECT_ARG="${DATA_ARGS[$((_i + 1))]:-}"
+      if [[ -z "$PROJECT_ARG" || "$PROJECT_ARG" == --* ]]; then
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would show another project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "kanban_status.project_needs_value" \
+          "kanban-status.sh: --project needs a value (see kanban-status.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: kanban-status-project-needs-value-01
+        exit 1
+      fi
+      _i=$((_i + 2)) ;;
     --kanban-root) KANBAN_ROOT_ARG="${DATA_ARGS[$((_i + 1))]:-}"; _i=$((_i + 2)) ;;
     *)
       # BLOCK-WORTHY (docs/blocking-site-census.md): an argument this script

@@ -36,15 +36,13 @@ _PKG_DIR = pathlib.Path(__file__).resolve().parents[2] / "pgai_agent_kanban"
 _BRACKET_RE = re.compile(r"\[(HALT|HALT-AFTER)\s+(\S+?)(?:\s+([^\]]+?))?\s*\]")
 
 #: (sentinel files relative to the kanban root, the pair both routes report).
-#: Each layout leaves the header one bracket, so the header names the pair.
+#: Each layout leaves the header at most one bracket, so the header names the pair.
 HEADER_HALT_CASES = [
     pytest.param({}, (False, ""), id="no-sentinel"),
     pytest.param({"HALT": "halted\n"}, (True, "HALT"), id="kanban-wide-halt"),
     pytest.param({f"projects/{PROJECT_NAME}/HALT-AFTER": "rc\n"}, (False, "HALT-AFTER rc"), id="project-halt-after"),
-    pytest.param({"HALT-AFTER": "rc\n"}, (False, "HALT-AFTER rc"), id="kanban-wide-halt-after"),
-    pytest.param(
-        {"HALT": "halted\n", "HALT-AFTER": "rc\n"}, (True, "HALT"), id="kanban-wide-halt-beats-kanban-wide-halt-after"
-    ),
+    pytest.param({"HALT-AFTER": "rc\n"}, (False, ""), id="kanban-root-halt-after-is-ignored"),
+    pytest.param({"HALT": "halted\n", "HALT-AFTER": "rc\n"}, (True, "HALT"), id="kanban-wide-halt-only"),
 ]
 
 

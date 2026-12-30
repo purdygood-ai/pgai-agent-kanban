@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-shipped_bundle_items.py -- promote the items of shipped requirements bundles
-from ``running`` to ``done``.
+shipped_bundle_items.py -- promote the items a shipped requirements bundle
+fixed from ``running`` to ``done``.
 
 The recovery migration team/scripts/migrate/bug-status-done.sh closes
-bug/priority items left at ``running`` although the bundle that carried them
-has shipped. The script finds each project's requirements directory and the
-versions whose release tag exists in the project's dev tree (the tag carries
-the project's ``branch_prefix``, which the script strips, so the versions
-arrive here as ``vX.Y.Z``); this module does the per-directory work.
+bug/priority items left at ``running`` although the release that fixed them
+has shipped. The script finds each project's requirements directory, its
+tasks directory, and the versions whose release tag exists in the project's
+dev tree (the tag carries the project's ``branch_prefix``, which the script
+strips, so the versions arrive here as ``vX.Y.Z``); this module does the
+per-directory work.
 
 What ``promote_shipped_bundle_items`` does for one requirements directory:
 
@@ -26,32 +27,52 @@ What ``promote_shipped_bundle_items`` does for one requirements directory:
   from) treats every bundle as shipped.
 - For a shipped bundle, reads each ``(`<path>`)`` reference in its
   ``## Bundled Items`` section (the section ends at the next ``##`` or
-  ``###`` heading) and, for each referenced file that exists and whose
-  ``## Status`` value line reads ``running`` (case-insensitive), rewrites
-  that value to ``done`` in place, keeping the heading, the whitespace
-  around the value and every other byte. Any other status is reported and
+  ``###`` heading). A referenced file that exists and whose own ``## Status``
+  value line reads ``running`` (case-insensitive) is promoted only when a
+  ``DONE`` task of the bundle's version claims it -- the rule the release
+  close applies (``claimed_items.derive_shipped_item_ids_from_tasks``),
+  reading the live task folders under ``tasks_dir`` and the ones archived
+  from it. Promoting rewrites the value to ``done`` in place, keeping the
+  heading, the whitespace around the value and every other byte (a byte
+  that is not UTF-8 included), through ``lib/atomic_write``, so a write that
+  fails or is killed leaves the item's old text, its mode and its link. A
+  ``running`` item no such task claims was carried, not fixed: it keeps its
+  status and is reported as ``carried (no DONE task claims it)``, also under
+  ``--treat-all-shipped``; with no ``tasks_dir`` no task can claim anything,
+  so every ``running`` item is carried. Any other status is reported and
   left as it is; a missing or unreadable item is warned about and counted.
-- With ``dry_run`` it writes nothing and reports what it would promote.
+- An item's own ``## Status`` is its first ``## Status`` section under the
+  closed-fence reading (``read_section(..., closed_fences=True)``, matched by
+  ``pgai_agent_kanban.cm.item_status.own_status_running_match``): a
+  ``## Status`` sample inside a closed fenced code block is never rewritten
+  and never decides whether the item is ``running``; a fence never closed
+  hides nothing.
+- With ``dry_run`` it writes nothing and reports the same decisions, a
+  promotion as what it would promote.
 
-Every ``##`` section is read by ``pgai_agent_kanban.task_status.read_section``.
-Output is one line per event, then a five-line count summary, all on the
+Every ``##`` section is read by ``pgai_agent_kanban.task_status.read_section``
+with ``closed_fences=True``: the bundle's ``## Target Version`` and
+``## Bundled Items`` and the item's ``## Status`` alike, so a sample inside a
+closed fenced code block never decides what shipped.
+Output is one line per event, then a six-line count summary, all on the
 given stream and flushed line by line. Running it again over promoted items
 changes nothing.
 
 Usage (CLI):
     python3 -m pgai_agent_kanban.cm.shipped_bundle_items [--dry-run] \\
-        <requirements_dir> [<shipped_tag> ...]
+        --tasks-dir <tasks_dir> <requirements_dir> [<shipped_tag> ...]
     python3 -m pgai_agent_kanban.cm.shipped_bundle_items [--dry-run] \\
-        --treat-all-shipped <requirements_dir>
-    With no SHIPPED_TAG and no --treat-all-shipped nothing is promoted.
+        --tasks-dir <tasks_dir> --treat-all-shipped <requirements_dir>
+    With no SHIPPED_TAG and no --treat-all-shipped nothing is promoted;
+    with no --tasks-dir every running item is carried.
     Exits 0 after processing; 2 is a usage error (--treat-all-shipped
     given with tags). A failed item write is not caught: it ends the run
     with a traceback and exit 1.
 
 Usage (import):
     from pgai_agent_kanban.cm.shipped_bundle_items import promote_shipped_bundle_items
-    counts = promote_shipped_bundle_items(requirements_dir, {"v1.2.3"}, dry_run=True)
-    counts = promote_shipped_bundle_items(requirements_dir, None, dry_run=True)  # every bundle
+    counts = promote_shipped_bundle_items(requirements_dir, {"v1.2.3"}, dry_run=True, tasks_dir=tasks_dir)
+    counts = promote_shipped_bundle_items(requirements_dir, None, dry_run=True, tasks_dir=tasks_dir)  # every bundle
 """
 
 from __future__ import annotations
@@ -75,6 +96,9 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.cm.claimed_items import derive_shipped_item_ids_from_tasks, item_id_from_filename  # noqa: E402
+from pgai_agent_kanban.cm.item_status import own_status_running_match  # noqa: E402
+from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
 from pgai_agent_kanban.task_status import read_section  # noqa: E402
 
 __all__ = ["PromotionCounts", "promote_shipped_bundle_items", "main"]
@@ -85,24 +109,18 @@ _TARGET_VERSION_RE = re.compile(r"v[\d.]+", re.IGNORECASE)
 # An item path in backtick-paren notation on a ## Bundled Items line.
 _ITEM_PATH_RE = re.compile(r"\(\`([^`]+)\`\)")
 
-# The ## Status heading and a "running" value on the next line, the value
-# rewritten in place to "done".
-_STATUS_RUNNING_RE = re.compile(
-    r"^(##\s+Status\s*\n\s*)running(\s*)$",
-    re.MULTILINE | re.IGNORECASE,
-)
-
-
 @dataclasses.dataclass
 class PromotionCounts:
     """The counts the summary prints. ``promoted`` counts items promoted,
-    or that would be under ``dry_run``."""
+    or that would be under ``dry_run``; ``carried`` counts ``running`` items
+    no DONE task of the bundle's version claims, left as they are."""
 
     bundles_processed: int = 0
     bundles_shipped: int = 0
     promoted: int = 0
     skipped_not_running: int = 0
     skipped_missing: int = 0
+    carried: int = 0
 
 
 def promote_shipped_bundle_items(
@@ -110,12 +128,17 @@ def promote_shipped_bundle_items(
     shipped_tags: Iterable[str] | None,
     dry_run: bool,
     out: TextIO | None = None,
+    tasks_dir: pathlib.Path | str | None = None,
 ) -> PromotionCounts:
     """Promote the ``running`` items of every shipped bundle under
-    *requirements_dir* to ``done`` (module docstring). *shipped_tags* is the
-    set of shipped ``vX.Y.Z`` versions: empty promotes nothing and says so;
-    ``None`` treats every bundle as shipped. Writes nothing under *dry_run*.
-    Reports on *out* (default stdout) and returns the counts it summarised."""
+    *requirements_dir* that a DONE task of the bundle's version claims to
+    ``done`` (module docstring). *shipped_tags* is the set of shipped
+    ``vX.Y.Z`` versions: empty promotes nothing and says so; ``None`` treats
+    every bundle as shipped. *tasks_dir* is the project's live ``tasks/``
+    directory; its archived task folders are read with it. ``None`` reads no
+    task, so every ``running`` item is carried. Writes nothing under
+    *dry_run*. Reports on *out* (default stdout) and returns the counts it
+    summarised."""
     stream = out if out is not None else sys.stdout
 
     def say(line: str) -> None:
@@ -125,6 +148,17 @@ def promote_shipped_bundle_items(
     every_bundle_shipped = shipped_tags is None
     shipped = set() if every_bundle_shipped else set(shipped_tags)
     counts = PromotionCounts()
+    # The identifiers the DONE tasks of each version claim, read once per version.
+    claimed_by_version: dict[str, set[str]] = {}
+
+    def claimed_by(version: str) -> set[str]:
+        if version not in claimed_by_version:
+            claimed_by_version[version] = (
+                derive_shipped_item_ids_from_tasks(pathlib.Path(tasks_dir), version)
+                if tasks_dir is not None
+                else set()
+            )
+        return claimed_by_version[version]
 
     if not every_bundle_shipped and not shipped:
         say("  no shipped release tag given: no bundle is treated as shipped, nothing is promoted")
@@ -136,14 +170,14 @@ def promote_shipped_bundle_items(
             continue
 
         try:
-            text = bundle_file.read_text(encoding="utf-8")
+            text = bundle_file.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             say(f"  WARN: cannot read {bundle_file.name}: {e}")
             continue
 
         counts.bundles_processed += 1
 
-        tv_body = read_section(text, "Target Version")
+        tv_body = read_section(text, "Target Version", closed_fences=True)
         tv_m = _TARGET_VERSION_RE.match(tv_body) if tv_body else None
         if not tv_m:
             say(f"  skip (no ## Target Version): {bundle_file.name}")
@@ -156,7 +190,7 @@ def promote_shipped_bundle_items(
         counts.bundles_shipped += 1
         say(f"  bundle: {bundle_file.name} (version={target_version}, SHIPPED)")
 
-        items_body = read_section(text, "Bundled Items", end_at_subheading=True) or ""
+        items_body = read_section(text, "Bundled Items", end_at_subheading=True, closed_fences=True) or ""
         item_paths = []
         for line in items_body.splitlines():
             m = _ITEM_PATH_RE.search(line)
@@ -175,31 +209,35 @@ def promote_shipped_bundle_items(
                 continue
 
             try:
-                content = p.read_text(encoding="utf-8")
+                content = p.read_text(encoding="utf-8", errors="surrogateescape")
             except OSError as e:
                 say(f"    WARN: cannot read {p.name}: {e}")
                 counts.skipped_missing += 1
                 continue
 
-            status_m = _STATUS_RUNNING_RE.search(content)
+            # The item's own ## Status under the closed-fence reading: a
+            # sample inside a closed fenced code block is never matched.
+            status_m = own_status_running_match(content)
             if not status_m:
-                cur_body = read_section(content, "Status")
+                cur_body = read_section(content, "Status", closed_fences=True)
                 cur_val = cur_body.split()[0] if cur_body else "no-status-field"
                 say(f"    skip (status={cur_val}): {p.name}")
                 counts.skipped_not_running += 1
                 continue
 
+            item_id = item_id_from_filename(p.name)
+            if not item_id or item_id not in claimed_by(target_version):
+                # The release carried this item without fixing it: closing it
+                # would record a fix that never shipped.
+                say(f"    carried (no DONE task claims it): {p.name}")
+                counts.carried += 1
+                continue
+
             if dry_run:
                 say(f"    [DRY RUN] would promote (running -> done): {p.name}")
             else:
-                new_content = (
-                    content[: status_m.start()]
-                    + status_m.group(1)
-                    + "done"
-                    + status_m.group(2)
-                    + content[status_m.end() :]
-                )
-                p.write_text(new_content, encoding="utf-8")
+                new_content = content[: status_m.end(1)] + "done" + content[status_m.start(2) :]
+                atomic_write(p, new_content, prefix=".shipped_bundle_items_tmp_", errors="surrogateescape")
                 say(f"    promoted (running -> done): {p.name}")
             counts.promoted += 1
 
@@ -209,6 +247,7 @@ def promote_shipped_bundle_items(
     say(f"  Items promoted:    {counts.promoted}")
     say(f"  Items skipped (not running): {counts.skipped_not_running}")
     say(f"  Items missing:     {counts.skipped_missing}")
+    say(f"  Items carried (no DONE task claims them): {counts.carried}")
     return counts
 
 
@@ -218,13 +257,21 @@ def main(argv: list | None = None) -> int:
         prog="python3 -m pgai_agent_kanban.cm.shipped_bundle_items",
         description=(
             "Promote the bug/priority items of every shipped requirements bundle "
-            "in REQUIREMENTS_DIR from 'running' to 'done'. A bundle is shipped "
-            "when its Target Version is one of the SHIPPED_TAG values; with no "
-            "tags given, nothing is promoted. --treat-all-shipped treats every "
+            "in REQUIREMENTS_DIR from 'running' to 'done' when a DONE task of the "
+            "bundle's version under TASKS_DIR (or archived from it) claims them; "
+            "any other running item was carried and is left as it is. A bundle is "
+            "shipped when its Target Version is one of the SHIPPED_TAG values; with "
+            "no tags given, nothing is promoted. --treat-all-shipped treats every "
             "bundle as shipped, for a project with no dev tree to read tags from."
         ),
     )
     parser.add_argument("--dry-run", action="store_true", help="Report what would change; write nothing.")
+    parser.add_argument(
+        "--tasks-dir",
+        metavar="TASKS_DIR",
+        help="The project's tasks/ directory; its DONE tasks, and the ones archived from it, "
+        "say which items a release fixed. Without it every running item is carried.",
+    )
     parser.add_argument(
         "--treat-all-shipped",
         action="store_true",
@@ -243,7 +290,7 @@ def main(argv: list | None = None) -> int:
             "--treat-all-shipped takes no SHIPPED_TAG; pass the shipped versions " "or --treat-all-shipped, not both"
         )
     shipped_tags = None if args.treat_all_shipped else args.shipped_tags
-    promote_shipped_bundle_items(args.requirements_dir, shipped_tags, args.dry_run)
+    promote_shipped_bundle_items(args.requirements_dir, shipped_tags, args.dry_run, tasks_dir=args.tasks_dir)
     return 0
 
 

@@ -36,8 +36,8 @@ Command line
         an empty line for a heading with no value.
 
     READING is any of ``--exact-heading``, ``--free-spacing``,
-    ``--comments``, ``--end-at-subheading`` and ``--end-at-rule``, the
-    :func:`read_section` keywords of the same names.
+    ``--comments``, ``--end-at-subheading``, ``--end-at-rule`` and
+    ``--closed-fences``, the :func:`read_section` keywords of the same names.
 
     Exit status: 0 when every heading is present (an empty body or value
     prints an empty line); 3 when a heading is absent -- body mode prints
@@ -74,9 +74,10 @@ Command line
 Public API:
     read_section(text, heading, ...) -> str | None   section body, None if absent
     section_regex(heading, ...) -> re.Pattern        read_section's compiled pattern
-    section_value(text, heading, fences=False)       first value line of a section
+    section_value(text, heading, ...) -> str         first value line of a section
+    mask_closed_fences(text) -> str                  text with closed code blocks' ``#`` masked
     read_section_uncommented(text, heading)          body without HTML comments
-    section_lines(text, heading, max_lines)          non-blank body lines, stripped
+    section_lines(text, heading, max_lines, ...)     non-blank body lines, stripped
     first_value_line(body) -> str                    release-state value of a body
     is_horizontal_rule(line) -> bool                 a line of three or more dashes
     record_field(text, heading, field, default)      one ``key: value`` record value
@@ -107,7 +108,7 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.lib.markdown_fence import is_fence_closer, match_fence_opener  # noqa: E402
+from pgai_agent_kanban.lib.markdown_fence import find_fence_close, is_fence_closer, match_fence_opener  # noqa: E402
 
 #: Exit status of a read whose heading is absent.
 EXIT_SECTION_ABSENT = 3
@@ -133,6 +134,7 @@ READING_FLAGS: tuple[str, ...] = (
     "comments",
     "end_at_subheading",
     "end_at_rule",
+    "closed_fences",
 )
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -215,22 +217,25 @@ _SECTION_FLAGS = re.M | re.I
 _INERT_MARK = "\x00"
 
 
-def _mask_inert_lines(text: str, *, fences: bool, comments: bool) -> str:
+def _mask_inert_lines(text: str, *, fences: bool, comments: bool, closed_fences: bool = False) -> str:
     """Return *text* with every ``#`` on a fenced or commented line masked.
 
     A line inside a fenced code block (opener and closer included, paired
     by ``lib/markdown_fence``; an unclosed block runs to the end of the
-    text) is inert when *fences* is set.  A line inside an HTML comment
-    block is inert when *comments* is set: the block opens on a line whose
-    text starts ``<!--`` once complete one-line ``<!-- ... -->`` comments
-    are removed, and closes on the first later line containing ``-->``,
-    both lines included; an unclosed block runs to the end of the text.
+    text) is inert when *fences* is set.  With *closed_fences* instead,
+    only a block that has its closer is inert: an opener no later line
+    closes is an ordinary line, so a stray fence hides nothing.  A line
+    inside an HTML comment block is inert when *comments* is set: the
+    block opens on a line whose text starts ``<!--`` once complete
+    one-line ``<!-- ... -->`` comments are removed, and closes on the
+    first later line containing ``-->``, both lines included; an unclosed
+    block runs to the end of the text.
 
     Masking replaces characters one for one and leaves every newline in
     place, so a match found in the masked text has the same offsets in
     *text*.
     """
-    if not fences and not comments:
+    if not fences and not comments and not closed_fences:
         return text
 
     lines = text.split("\n")
@@ -251,7 +256,9 @@ def _mask_inert_lines(text: str, *, fences: bool, comments: bool) -> str:
                 if _HTML_COMMENT_RE.sub("", rest).strip().startswith("<!--"):
                     in_comment = True
         else:
-            opener = match_fence_opener(stripped) if fences else None
+            opener = match_fence_opener(stripped) if fences or closed_fences else None
+            if opener is not None and not fences and find_fence_close(lines, idx + 1, opener[0]) == len(lines):
+                opener = None
             if opener is not None:
                 fence_token, inert = opener[0], True
             elif comments and _HTML_COMMENT_RE.sub("", stripped).strip().startswith("<!--"):
@@ -259,6 +266,18 @@ def _mask_inert_lines(text: str, *, fences: bool, comments: bool) -> str:
         if inert:
             lines[idx] = line.replace("#", _INERT_MARK)
     return "\n".join(lines)
+
+
+def mask_closed_fences(text: str) -> str:
+    """Return *text* with every ``#`` inside a closed fenced code block masked.
+
+    The *closed_fences* masking :func:`read_section` applies, for a writer
+    that searches a section itself: a match found in the result has the same
+    offsets in *text*, and a ``## `` line inside a closed block (opener and
+    closer included) cannot match a heading.  A fence never closed masks
+    nothing.
+    """
+    return _mask_inert_lines(text, fences=False, comments=False, closed_fences=True)
 
 
 def _split_heading_line(heading_line: str, heading: str) -> tuple[str, str]:
@@ -336,6 +355,7 @@ def read_section(
     comments: bool = False,
     last: bool = False,
     heading_prefix: bool = False,
+    closed_fences: bool = False,
 ) -> str | None:
     """Return the body of the ``## <heading>`` section in *text*, or ``None``.
 
@@ -373,7 +393,9 @@ def read_section(
     - **Fenced code.**  Off by default, matching ``task_status.replace_section``.
       With *fences*, a ``## `` line inside a fenced code block (``` or
       ``~~~``, paired through ``lib/markdown_fence``) neither starts nor
-      ends a section.
+      ends a section; a block never closed runs to the end of the text.
+      With *closed_fences*, the intake-file reading, only a closed block
+      is skipped and an unclosed fence hides nothing.
     - **First occurrence.**  A repeated heading reads its first section
       unless *last* is set.
 
@@ -403,6 +425,11 @@ def read_section(
                  line, trailing blanks allowed -- ends the section too, so a
                  ``---`` rule is never part of the body.
         fences:  Fenced code blocks are skipped, as described above.
+        closed_fences: Closed fenced code blocks are skipped; a fence no
+                 later line closes is read as an ordinary line.  The
+                 reading for requirement, bug, priority and bundle files
+                 (``lib/md_fields``), whose samples must never read as
+                 their own sections.
         comments: A ``## `` line inside an HTML comment block (opened by a
                  line starting ``<!--``, closed by the first later line
                  containing ``-->``) neither starts nor ends a section.
@@ -422,7 +449,7 @@ def read_section(
         empty section), or ``None`` when the heading is absent.
     """
     normalised = text.replace("\r\n", "\n")
-    searched = _mask_inert_lines(normalised, fences=fences, comments=comments)
+    searched = _mask_inert_lines(normalised, fences=fences, comments=comments, closed_fences=closed_fences)
     pattern = section_regex(
         heading,
         end_at_subheading=end_at_subheading,
@@ -449,7 +476,7 @@ def read_section(
     return body
 
 
-def section_value(text: str, heading: str, *, fences: bool = False) -> str:
+def section_value(text: str, heading: str, *, fences: bool = False, closed_fences: bool = False) -> str:
     """Return the value of the ``## <heading>`` section in *text*, or ``""``.
 
     The value is the first non-blank line of the body once HTML comments
@@ -464,11 +491,14 @@ def section_value(text: str, heading: str, *, fences: bool = False) -> str:
         heading: Section heading name, without the ``## `` prefix.
         fences:  A ``## `` line inside a fenced code block neither starts
                  nor ends the section (:func:`read_section`'s *fences*).
+        closed_fences: The same for a closed fenced code block only; an
+                 unclosed fence hides nothing (:func:`read_section`'s
+                 *closed_fences*).
 
     Returns:
         The value, or ``""`` when the heading is absent or carries no value.
     """
-    body = read_section(text, heading, fences=fences)
+    body = read_section(text, heading, fences=fences, closed_fences=closed_fences)
     if not body:
         return ""
     for line in _HTML_COMMENT_RE.sub("", body).splitlines():
@@ -501,7 +531,9 @@ def read_section_uncommented(text: str, heading: str, **reading: bool) -> str | 
     return _HTML_COMMENT_RE.sub("", body).strip()
 
 
-def section_lines(text: str, heading: str, max_lines: int | None = None) -> list[str]:
+def section_lines(
+    text: str, heading: str, max_lines: int | None = None, *, closed_fences: bool = False
+) -> list[str]:
     """Return the non-blank lines of the ``## <heading>`` section in *text*.
 
     Each line is stripped of surrounding whitespace; blank lines are
@@ -512,11 +544,14 @@ def section_lines(text: str, heading: str, max_lines: int | None = None) -> list
         text:      Full status.md contents.
         heading:   Section heading name, without the ``## `` prefix.
         max_lines: Keep at most this many lines; ``None`` keeps all.
+        closed_fences: A ``## `` line inside a closed fenced code block
+                   neither starts nor ends the section; an unclosed fence
+                   hides nothing (:func:`read_section`'s *closed_fences*).
 
     Returns:
         The lines, or ``[]`` when the heading is absent or the body is empty.
     """
-    body = read_section(text, heading) or ""
+    body = read_section(text, heading, closed_fences=closed_fences) or ""
     lines = [line.strip() for line in body.splitlines() if line.strip()]
     return lines if max_lines is None else lines[:max_lines]
 
@@ -594,12 +629,13 @@ def read_state(status_file: str | os.PathLike[str], *, upper: bool = True) -> st
     Returns:
         The state (uppercased unless *upper* is ``False``), or ``""`` when
         the file cannot be read, has no ``## State`` heading, or the
-        section carries no value.
+        section carries no value.  A byte that is not UTF-8 elsewhere in
+        the file is replaced, never taken for an absent state.
     """
     try:
-        with open(status_file, encoding="utf-8") as handle:
+        with open(status_file, encoding="utf-8", errors="replace") as handle:
             text = handle.read()
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         return ""
     value = section_value(text, "State")
     return value.upper() if upper else value
@@ -669,10 +705,11 @@ def read_text_plain(path: str | os.PathLike[str], errors: str = "strict") -> str
     ``team/scripts/lib/atomic_write.sh``).
 
     *errors* is the UTF-8 decoding policy. The default ``"strict"`` refuses
-    a file holding a byte that is not valid UTF-8, so a path that writes
-    the text back (``render``) never silently replaces one. The read-only
-    readers pass ``"replace"``: such a byte reads as U+FFFD and every
-    section of the file stays readable.
+    a file holding a byte that is not valid UTF-8. The wake-facing readers
+    and ``render`` pass ``"replace"``: such a byte reads as U+FFFD and every
+    section of the file stays readable, and ``render`` writes it back as
+    U+FFFD, so a status.md a session left one cut character in can still
+    be moved by the wake.
     """
     text, reason = _read_text_or_reason(path, errors)
     if text is None:
@@ -838,6 +875,12 @@ def _parser():
     )
     reading.add_argument(
         "--end-at-rule", action="store_true", help="A '---' horizontal rule starting a line ends the section too."
+    )
+    reading.add_argument(
+        "--closed-fences",
+        action="store_true",
+        help="A '##' line inside a closed fenced code block neither starts nor ends a section; "
+        "a fence never closed hides nothing.",
     )
     return parser
 

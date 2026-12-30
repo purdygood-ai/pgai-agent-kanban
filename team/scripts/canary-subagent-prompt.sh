@@ -11,25 +11,26 @@
 #   canary-subagent-prompt.sh [--kanban-root PATH] [--timeout SECONDS]
 #
 # OPTIONS:
-#   --kanban-root PATH   The kanban root whose logs/ receives the memo,
-#                        whose kanban.cfg names the auth mode and whose
-#                        secrets file is loaded (default
+#   --kanban-root PATH   The kanban root whose logs/ receives the memo and
+#                        whose shell-env, claude-env, kanban.cfg auth mode
+#                        and secrets file are loaded (default
 #                        $PGAI_AGENT_KANBAN_ROOT_PATH, else this script's
 #                        own install root).
 #   --timeout SECONDS    How long the model call may take (default 300).
 #   -h, --help           Show this help and exit 0.
 #
 # WHAT IT RUNS:
-#   First AI_AUTH_MODE is resolved and exported in the order
-#   lib/wake_bootstrap.sh uses before the wake's provider calls: a set,
-#   non-empty AI_AUTH_MODE in the caller's environment is kept, else
-#   kanban.cfg [providers] ai_auth_mode under the kanban root, else oauth.
-#   When <kanban root>/secrets exists, it is then sourced by bash in that
-#   environment and the CLI calls below run with it loaded, so the model
-#   call has the credentials the wake's provider calls have, in either auth
-#   mode. Without it they run in the caller's environment plus
-#   AI_AUTH_MODE. No value from the file is printed, logged or written.
-#   claude --version, then one `claude -p` call with --session-id, the flag
+#   First the environment a wake gives its provider CLI is loaded, by the
+#   code lib/wake_env_exec.sh runs: the kanban root's shell-env, then its
+#   claude-env (lib/env_bootstrap.sh), then AI_AUTH_MODE and the root's
+#   secrets file (wake_secrets_source, lib/wake_secrets.sh: a set, non-empty
+#   AI_AUTH_MODE is kept, else kanban.cfg [providers] ai_auth_mode, else
+#   oauth, exported before secrets is sourced). The CLI calls below run in
+#   that environment, so the model call has the credentials and settings
+#   the wake's provider calls have, in either auth mode. Whatever secrets
+#   prints goes to stderr; no value either file sets is printed, logged or
+#   written. The Claude CLI is used whatever [providers] active says.
+#   Then it runs claude --version, then one `claude -p` call with --session-id, the flag
 #   naming a scratch file that holds a nonce line, and an inline --agents
 #   throwaway agent (pgai-stack-canary) asked to repeat that line from its
 #   system prompt. Neither prompt carries the nonce. The scratch folder
@@ -57,15 +58,20 @@
 #   0  PASS (memo written)
 #   1  FAIL (memo written)
 #   2  the canary could not run, or a usage error: one line on stderr and
-#      the memo left as it was. "Could not run" is: <kanban root>/secrets
-#      exists but sourcing it fails; no claude on PATH; claude --version
-#      fails; the scratch folder cannot be made; claude -p cannot start,
-#      runs past --timeout, or exits non-zero other than by refusing the
-#      flag; or the CLI wrote no wrapper record for the session id. A
-#      non-zero exit is reported with the CLI's own reason: its standard
-#      output's last non-empty line, else its standard error's. A CLI that
-#      is not logged in is named as such, with the remedy: log in, or put
-#      the login in <kanban root>/secrets.
+#      the memo left as it was. "Could not run" is: no kanban root; a
+#      claude-env or a secrets file under it with a bash syntax error (the
+#      refusal, env_bootstrap.claude_env_syntax_error or
+#      wake_secrets.syntax_error, is on stderr, and no CLI is started); no
+#      claude on PATH; claude --version fails; the scratch folder cannot be
+#      made; claude -p cannot start, runs past --timeout, or exits non-zero
+#      other than by refusing the flag; or the CLI wrote no wrapper record
+#      for the session id. A non-zero exit is reported with the CLI's own
+#      reason: its standard output's last non-empty line, else its standard
+#      error's. A CLI that is not logged in is named as such, with the
+#      remedy: log in, or put the login in <kanban root>/secrets; with
+#      ANTHROPIC_BASE_URL set and ANTHROPIC_AUTH_TOKEN empty (a private
+#      model server with no token), set ANTHROPIC_AUTH_TOKEN there instead,
+#      any value if the server asks for none.
 #
 # EXAMPLE:
 #   bash scripts/canary-subagent-prompt.sh
@@ -78,8 +84,30 @@ _SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "${_SCRIPT_DIR}/lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+# The wake environment: shell-env and claude-env (env_bootstrap.sh), then
+# AI_AUTH_MODE and secrets (wake_secrets_source, which needs ini_parser.sh
+# and the path_builtins.sh env_bootstrap.sh sourced). A refusal of either
+# file means the canary could not run: exit 2, as for any other.
+# BLOCK-WORTHY (docs/blocking-site-census.md): no kanban root, or a
+# claude-env with a syntax error; env_bootstrap.sh printed its refusal.
+# CENSUS-ANCHOR: canary-subagent-prompt-env-01
 # shellcheck source=lib/env_bootstrap.sh
-source "${_SCRIPT_DIR}/lib/env_bootstrap.sh"
+source "${_SCRIPT_DIR}/lib/env_bootstrap.sh" || exit 2
+# shellcheck source=lib/ini_parser.sh
+source "${_SCRIPT_DIR}/lib/ini_parser.sh"
+# shellcheck source=lib/wake_secrets.sh
+source "${_SCRIPT_DIR}/lib/wake_secrets.sh"
+set +u  # operator files are not written for nounset
+if ! wake_secrets_source "${PGAI_AGENT_KANBAN_ROOT_PATH}" >&2; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): a canary run on a
+    # half-applied secrets file would judge a CLI in an environment no wake
+    # has; wake_secrets.syntax_error is already on stderr and no CLI started.
+    # CENSUS-ANCHOR: canary-subagent-prompt-secrets-syntax-01
+    exit 2
+fi
+set -u
+[[ -z "${WAKE_SECRETS_MODE_WARNING}" ]] || echo "${WAKE_SECRETS_MODE_WARNING}" >&2
+unset WAKE_SECRETS_MODE_WARNING
 # shellcheck source=lib/pp_run_ops.sh
 source "${_SCRIPT_DIR}/lib/pp_run_ops.sh"
 

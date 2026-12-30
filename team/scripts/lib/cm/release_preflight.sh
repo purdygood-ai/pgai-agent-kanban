@@ -3,21 +3,17 @@
 #
 # CM release preflight stage: project/config resolution, RC branch discovery
 # and validation, the release-state.md field readers, the HALT-writing
-# primitives, and the squash auto-resolve helper. Sourced by
-# team/scripts/cm/release.sh; extracted from that script's former inline
-# Steps 1-4a (plus the argument/config resolution that precedes them) so
-# release.sh's own body stays a thin driver over sourced lib stages. This is
-# a behavior-preserving move: no stdout/stderr line, exit code, HALT-file
-# write, or release-state.md write changes as a result of this file
-# existing — it is one stage split out of a larger driver so each stays a
-# focused, independently testable unit.
+# primitives, and the squash auto-resolve helper: Steps 1-4a of
+# team/scripts/cm/release.sh, which sources it.
 #
 # Public entry point
 # -------------------
 #   cm_release_preflight
 #       Resolves project/repo context, discovers and validates the active RC
-#       branch, reads release-state.md, and checks out the RC branch — the
-#       original Steps 1 through 4a. Takes no arguments; reads PROJECT_ARG
+#       branch (finishing the close of one an interrupted run already tagged,
+#       release_resume.sh), reads release-state.md, sets uncommitted changes
+#       aside (release_set_aside.sh) and checks out the RC branch -- Steps 1
+#       through 4a. Takes no arguments; reads PROJECT_ARG
 #       (set by release.sh's own --project/--help arg-parsing loop) and the
 #       ambient environment. Must be called directly (never via command
 #       substitution) — several of its internal error paths call `exit`
@@ -33,17 +29,13 @@
 # Other functions in this file (cm_halt, write_halt_file,
 # append_halt_event_to_release_state, append_autoresolve_note_to_release_state,
 # _cm_record_operator_override_event, _cm_autoresolve_ud_conflicts,
-# cm_release_cleanup_on_exit -- plus read_field and read_md_field, which
-# this file sources from lib/cm/common.sh and lib/md_field.sh) are shared
-# primitives, not private helpers of cm_release_preflight alone — cm_halt in
-# particular is called throughout the rest of release.sh (Steps 5-16) and
-# from team/scripts/lib/cm/release_ship_policy.sh (which also calls
-# _cm_record_operator_override_event from its _cm_apply_matrix_trigger
-# helper; release_close.sh's Step 12 post-write block appends the
-# recorded event to release-state.md, same as the auto-resolve log), and
-# _cm_autoresolve_ud_conflicts is called from release.sh's Step 6 squash.
-# They are defined at source time (available as soon as this file is sourced,
-# independent of when cm_release_preflight itself is invoked).
+# cm_release_cleanup_on_exit -- plus read_field and read_md_field, sourced
+# from lib/cm/common.sh and lib/md_field.sh) are shared primitives defined at
+# source time: cm_halt is called throughout release.sh (Steps 5-16) and from
+# release_ship_policy.sh (which also calls _cm_record_operator_override_event;
+# release_close.sh's Step 12 appends the recorded event to release-state.md,
+# as it does the auto-resolve log), and _cm_autoresolve_ud_conflicts from the
+# Step 6 squash.
 #
 # Dependencies (must already be sourced by the caller before this file)
 # -----------------------------------------------------------------------
@@ -84,27 +76,23 @@ fi
 # cm_release_cleanup_on_exit
 #
 # The script's single EXIT trap (registered by cm_release_preflight below).
-# Rollback guard (verify-before-destroy): if the script exits non-zero (a
-# failed step, or INT/TERM/HUP routed to 130/143/129 by release.sh) after
-# main has already received local commits (MAIN_SHA is set at Step 6, before
-# the squash) but BEFORE all verification completed (_CM_VERIFICATION_COMPLETE
-# is set once the pre-tag hook chain, the pre-tag VERSION gate, and the tag
-# itself have all succeeded), a gate fired partway through committing release
-# artifacts onto main. Reset local main back to the commit it was on when
-# this release attempt began rather than leave those partial commits
-# stranded. The RC branch and release-state.md are never touched before
-# verification completes, so no explicit restoration is needed for either.
+# Rollback guard (verify-before-destroy): on a non-zero exit (a failed step,
+# or INT/TERM/HUP routed to 130/143/129 by release.sh) once MAIN_SHA is set
+# (Step 6) and before _CM_VERIFICATION_COMPLETE (set once the tag exists),
+# local main is put back at MAIN_SHA and checked out, whatever branch a hook
+# left checked out; when this release's tag RELEASE_TAG is already on main
+# and newer than MAIN_SHA (a stop while `git tag` ran), main goes back to the
+# tagged commit and no further. The RC branch and release-state.md are never
+# touched before the tag. Every exit then puts back what Step 4a set aside, and lets the release lock go.
 # -----------------------------------------------------------------------
 cm_release_cleanup_on_exit() {
-  local exit_code=$?
-  # Disable errexit for the remainder of this function. A trap handler must
-  # never let one of its own housekeeping commands (an expected-to-sometimes-fail
-  # "git merge --abort" when no merge is in progress, an unset scratch variable,
-  # etc.) short-circuit the function under `set -e` — that would silently skip
-  # the rollback guard below and reintroduce the exact stranding failure mode
-  # this trap exists to prevent. A further INT, TERM or HUP while it runs is
-  # absorbed (release.sh routes the first one here), and a write to a gone
-  # stderr reader fails instead of raising SIGPIPE, so the rollback finishes.
+  local exit_code=$? _rb_sha="${MAIN_SHA:-}" _rb_what="its pre-release commit" _rb_tag=""
+  # Disable errexit for the rest of this function: one of its own housekeeping
+  # commands ("git merge --abort" with no merge in progress, an unset scratch
+  # variable) must never short-circuit the rollback below under `set -e`. A
+  # further INT, TERM or HUP while it runs is absorbed (release.sh routes the
+  # first one here), and a write to a gone stderr reader fails instead of
+  # raising SIGPIPE, so the rollback finishes.
   set +e
   trap ':' INT TERM HUP; trap '' PIPE
   jobs -p 2>/dev/null | xargs -r kill 2>/dev/null
@@ -121,13 +109,19 @@ cm_release_cleanup_on_exit() {
 
   if [[ $exit_code -ne 0 && "${_CM_VERIFICATION_COMPLETE:-0}" != "1" \
         && -n "${MAIN_SHA:-}" && -n "${REPO_ROOT:-}" && -n "${MAIN_BRANCH:-}" ]]; then
+    [[ -n "${RELEASE_TAG:-}" ]] && _rb_tag="$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+    if [[ -n "$_rb_tag" && "$_rb_tag" != "$MAIN_SHA" ]] && git -C "$REPO_ROOT" merge-base --is-ancestor "$MAIN_SHA" "$_rb_tag" \
+        && git -C "$REPO_ROOT" merge-base --is-ancestor "$_rb_tag" "refs/heads/${MAIN_BRANCH}"; then
+      _rb_sha="$_rb_tag" _rb_what="the commit tagged ${RELEASE_TAG}"
+    fi
     echo "" >&2
-    echo "[cm-release] Stopped (exit ${exit_code}) before verification completed — rolling back local ${MAIN_BRANCH} to its pre-release commit ($(echo "$MAIN_SHA" | cut -c1-7))." >&2
+    echo "[cm-release] Stopped (exit ${exit_code}) before verification completed — rolling back local ${MAIN_BRANCH} to ${_rb_what} (${_rb_sha:0:7})." >&2
     git -C "$REPO_ROOT" merge --abort >/dev/null 2>&1
-    git -C "$REPO_ROOT" reset --hard "$MAIN_SHA" >/dev/null 2>&1
-    echo "[cm-release] Rollback complete: ${MAIN_BRANCH} restored to its pre-release state. RC branch and release-state.md were never touched." >&2
+    git -C "$REPO_ROOT" checkout --force -B "$MAIN_BRANCH" "$_rb_sha" >/dev/null 2>&1
+    echo "[cm-release] Rollback complete: ${MAIN_BRANCH} restored to ${_rb_what}. RC branch and release-state.md were never touched." >&2
   fi
-
+  cm_release_put_back_changes  # release_set_aside.sh
+  cm_release_give_back_lock  # release_lock.sh: last, once main and the set-aside changes are back
   exit $exit_code
 }
 
@@ -136,9 +130,21 @@ cm_release_cleanup_on_exit() {
 # RELEASE_STATE, or "none" (lib/cm/common.sh).
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-# cm_release_stop_inbox_entry, which every cm_halt calls (release_stop_inbox.sh).
+# cm_release_stop_inbox_entry, which every cm_halt calls (release_stop_inbox.sh),
+# the set-aside and put-back of uncommitted changes (release_set_aside.sh),
+# Step 2's resume checks (release_resume.sh), the leftover release task check
+# (release_leftover_task.sh) and the release lock (release_lock.sh), so a caller of this file alone resolves
+# them; each has its own guard.
 # shellcheck source=release_stop_inbox.sh
 source "$(dirname "${BASH_SOURCE[0]}")/release_stop_inbox.sh"
+# shellcheck source=release_set_aside.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_set_aside.sh"
+# shellcheck source=release_resume.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_resume.sh"
+# shellcheck source=release_leftover_task.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_leftover_task.sh"
+# shellcheck source=release_lock.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_lock.sh"
 
 # Helper: write the HALT file with a structured comment header.
 # Usage: write_halt_file <error_key> <message> <remedy>
@@ -379,18 +385,16 @@ _cm_autoresolve_ud_conflicts() {
 
   echo "[cm-release] Squash produced conflicts; inspecting git status..."
 
-  # Collect all conflict lines from git status --porcelain.
-  local porcelain_output
-  porcelain_output="$(git -C "$repo_root" status --porcelain 2>&1)"
-
-  # Scan for any UU (content conflict) entries first.
-  # If ANY UU entry exists, we must not auto-resolve — return 1 immediately.
+  # One "XY <path>" record per path, read straight from git: -z never quotes
+  # a name (a space, a quote or a non-ASCII letter), and --no-renames keeps a
+  # rename from adding a second record that holds only the old name.
   local has_uu=0
   local has_ud=0
   local ud_paths=()
   local ud_actions=()
 
-  while IFS= read -r _line; do
+  local _line
+  while IFS= read -r -d '' _line; do
     [[ -z "$_line" ]] && continue
     local _xy="${_line:0:2}"
     local _path="${_line:3}"
@@ -420,10 +424,10 @@ _cm_autoresolve_ud_conflicts() {
         echo "[cm-release] Unexpected conflict type '${_xy}' for path: $_path — cannot auto-resolve." >&2
         ;;
       *)
-        # Non-conflict status entries (M, A, D, R, etc.) — ignore.
+        # Non-conflict status entries (M, A, D, etc.) — ignore.
         ;;
     esac
-  done <<< "$porcelain_output"
+  done < <(git -C "$repo_root" status --porcelain -z --no-renames 2>/dev/null)
 
   # If no conflicts detected at all, this shouldn't happen (squash failed but no U entries).
   # Return 2 so the caller halts with a diagnostic.
@@ -463,11 +467,13 @@ _cm_autoresolve_ud_conflicts() {
   done
 
   # Verify no U entries remain.
-  local _remaining_u
-  _remaining_u="$(git -C "$repo_root" status --porcelain 2>/dev/null | grep -E '^(UU|UD|DU|AA|DD|AU|UA|DA|AD)' || true)"
+  local _remaining_u=""
+  while IFS= read -r -d '' _line; do
+    [[ "${_line:0:2}" =~ ^(UU|UD|DU|AA|DD|AU|UA|DA|AD)$ ]] && _remaining_u+="${_line}"$'\n'
+  done < <(git -C "$repo_root" status --porcelain -z --no-renames 2>/dev/null)
   if [[ -n "$_remaining_u" ]]; then
     echo "[cm-release] ERROR: U entries remain after auto-resolve attempt:" >&2
-    echo "$_remaining_u" >&2
+    printf '%s' "$_remaining_u" >&2
     echo "[cm-release] Halting for operator inspection." >&2
     return 2
   fi
@@ -554,7 +560,7 @@ cm_release_preflight() {
   # git step; a decide-only or push_to_remote=false run contacts none, so it
   # resolves quietly and narrates a placeholder instead (the squash stage still
   # refuses the value on a real local-only run, as it did before).
-  local _pf_remote
+  local _pf_remote _pf_tags
   if [[ "$_CM_PUSH_TO_REMOTE" == "true" && "${_CM_DECIDE_ONLY:-false}" != "true" ]]; then
     if ! _pf_remote="$(pp_git_remote_name "$PROJECT_NAME")"; then
       # BLOCK-WORTHY (docs/blocking-site-census.md): a git_remote_name that
@@ -579,19 +585,18 @@ cm_release_preflight() {
     echo "[cm-release] Push policy: push_to_remote=false — branches and tag stay local. Operator must push manually."
   fi
 
-  # --- Clean exit handling ---
-  # This is the ONLY EXIT trap for the whole script (do not add another `trap ...
-  # EXIT` further down in release.sh — it would silently replace this one and
-  # disable both the job cleanup and the rollback guard for the remainder of the
-  # run; clean up any later scratch file by extending cm_release_cleanup_on_exit
-  # instead, as done there for _cl_buf).
+  # --- Clean exit handling, then the release lock ---
+  # The ONLY EXIT trap for the whole script: another `trap ... EXIT` in release.sh would replace it and disable the
+  # job cleanup, the rollback guard and the lock release; extend cm_release_cleanup_on_exit instead (as for _cl_buf).
+  # The project's release lock is taken right after it and held until exit (release_lock.sh; none on --decide-only).
   trap cm_release_cleanup_on_exit EXIT
+  cm_release_take_lock
 
   # --- Paths ---
-  # Canonical release state file: project-scoped live install path.
-  # This is the ONLY file cm/release.sh reads from and writes to.
-  # The dev tree's team/release-state.md is NOT consulted.
+  # Canonical release state file: project-scoped live install path, the ONLY
+  # one cm/release.sh reads and writes (never the dev tree's copy).
   RELEASE_STATE="$(pp_release_state "$PROJECT_NAME")"
+  cm_release_leftover_task_check  # release_leftover_task.sh: a task for another version ships nothing (exit 5/6)
 
   # Accumulator for auto-resolved UD/DU paths (set by _cm_autoresolve_ud_conflicts).
   # Appended to release-state.md after Step 12's in-place field update.
@@ -602,22 +607,20 @@ cm_release_preflight() {
   # Appended to release-state.md after Step 12's rewrite, same as above.
   _CM_OPERATOR_OVERRIDE_LOG=""
 
-  # --- Step 1: git fetch <remote> --tags ---
-  # Fetch first so we can find and read the RC branch without depending on the working tree.
-  # Gated by push_to_remote flag: skipped entirely when push_to_remote=false (no remote).
-  # A decide-only run never fetches: it reads local refs and changes none.
+  # --- Step 1: git fetch <remote> --no-tags, then <remote>'s tags ---
+  # Fetch first so we can find and read the RC branch; skipped when push_to_remote=false (no remote) and
+  # in a decide-only run (local refs only). A failing tag fetch (a tag moved on the remote) only warns.
   if [[ "${_CM_DECIDE_ONLY:-false}" == "true" ]]; then
     echo "[Step 1] decide-only — skipping git fetch ${_pf_remote} (the decision reads local refs only)."
   elif [[ "$_CM_PUSH_TO_REMOTE" == "true" ]]; then
     echo "[Step 1] Fetching ${_pf_remote} and tags..."
-    git_step "git fetch ${_pf_remote} --tags" git -C "$REPO_ROOT" fetch "$_pf_remote" --tags
+    git_step "git fetch ${_pf_remote} --no-tags" git -C "$REPO_ROOT" fetch "$_pf_remote" --no-tags
+    _pf_tags="$(git -C "$REPO_ROOT" fetch "$_pf_remote" --tags 2>&1)" || echo "[Step 1] WARNING: git fetch ${_pf_remote} --tags failed; no local tag was moved and the release goes on: ${_pf_tags//$'\n'/; }" >&2
   else
     echo "[Step 1] push_to_remote=false — skipping git fetch ${_pf_remote} (local-only install, no remote to fetch from)."
   fi
 
-  # --- Defensive stash check ---
-  # Warn if stashes exist. Stashed changes could indicate uncommitted work that
-  # was intended for the RC. This is advisory; the human operator decides.
+  # --- Defensive stash check: stashes may hold work meant for the RC (advisory; the operator decides) ---
   local STASH_OUTPUT
   STASH_OUTPUT="$(git -C "$REPO_ROOT" stash list 2>/dev/null || true)"
   if [[ -n "$STASH_OUTPUT" ]]; then
@@ -641,6 +644,7 @@ cm_release_preflight() {
 
   if [[ ${#RC_BRANCHES[@]} -eq 0 ]]; then
     cm_release_resume_close  # release_resume.sh: finishes a tagged release's interrupted close, else returns
+    cm_release_leftover_task_check_none_open  # release_leftover_task.sh: a task for a shipped version (exit 6)
     echo "ERROR: no local ${_RC_GLOB} branch found." >&2
     echo "There is no active release candidate to close." >&2
     # BLOCK-WORTHY: cm/release.sh cannot ship a release with no RC branch
@@ -663,6 +667,7 @@ cm_release_preflight() {
   ACTIVE_RC="${RC_BRANCH#${_RELEASE_PREFIX}rc/}"
 
   echo "  Found RC branch: $RC_BRANCH"
+  cm_release_resume_tagged_rc  # release_resume.sh: finishes the close of an RC already tagged, else returns
 
   # --- Step 3: Validate RC branch exists locally and on the remote (gated by push_to_remote) ---
   #   push_to_remote=true  — validate the RC branch exists on the remote (original behavior).
@@ -698,11 +703,11 @@ cm_release_preflight() {
         # Re-establish the RC branch on the remote from the known-good local ref so downstream
         # steps (squash, merge, tag) can proceed without manual intervention.
         echo "[Step 3] ${_pf_remote} RC absent and tag absent — local RC branch present; re-establishing ${RC_BRANCH} on ${_pf_remote}..."
-        _step3_push_out=$(git -C "$REPO_ROOT" push "$_pf_remote" "${RC_BRANCH}" 2>&1); _step3_push_rc=$?
+        _step3_push_rc=0; _step3_push_out=$(git -C "$REPO_ROOT" push "$_pf_remote" "${RC_BRANCH}" 2>&1) || _step3_push_rc=$?
         if [[ $_step3_push_rc -ne 0 ]]; then
-          echo "ERROR: failed to re-push ${RC_BRANCH} to ${_pf_remote} (rc=${_step3_push_rc})" >&2
-          echo "  git push output: ${_step3_push_out}" >&2
-          echo "  Recover manually: git push ${_pf_remote} ${RC_BRANCH}" >&2
+          printf 'ERROR: failed to re-push %s to %s (rc=%s)\n  git push output: %s\n' "$RC_BRANCH" "$_pf_remote" "$_step3_push_rc" "$_step3_push_out" >&2
+          pgai_emit_error_contract "cm-release.rc-repush-failed" "the RC branch ${RC_BRANCH} is missing on ${_pf_remote} and pushing it again failed (git exit ${_step3_push_rc}); push it by hand (remedy), then re-run the release. release-state.md has NOT been modified." \
+            "$(printf 'git -C %q push %q %q' "$REPO_ROOT" "$_pf_remote" "$RC_BRANCH")"
           # BLOCK-WORTHY: a failed re-push of the RC branch leaves the remote
           # and local disagreeing about the release's own source branch.
           # CENSUS-ANCHOR: release-preflight-rc-repush-failure-01
@@ -775,26 +780,21 @@ cm_release_preflight() {
   # via `git show <ref>:<path>`. None of that is meaningful unless the dev
   # tree's working copy is actually the RC's tree.
   #
-  # This checkout decides which branch a release hook's own git operations
-  # land on. cm_resolve_and_enforce_hook's rc_branch-aware git-show
-  # resolution (team/scripts/lib/cm_release_hooks.sh) makes hook CONTENT
-  # discovery independent of the current checkout, but a hook that COMMITS
-  # (e.g. a version bump) still executes via `cd "$REPO_ROOT"` in
-  # _run_release_hook — its commit lands on whatever branch the working copy
-  # is on. Resolution settles "which script runs"; this checkout settles
-  # "what branch the script's own git operations land on", so a hook-wired
-  # release works even when the dev tree was parked on another branch at
-  # invocation time. Checking out the RC branch here — before any RC-scoped
-  # step reads or writes the working tree — covers every RC-scoped step at
-  # once instead of asking each to route through git plumbing.
+  # It also decides which branch a release hook's own commits land on: hook
+  # CONTENT resolves from the RC branch whatever is checked out
+  # (cm_release_hooks.sh), but a hook runs in $REPO_ROOT (_run_release_hook).
+  # Linked worktrees on the RC branch are detached and uncommitted changes set aside first, so the
+  # checkout never stops on them and no commit or rollback ships or deletes them.
   #
-  # A decide-only run does not check out: the only RC-scoped read it makes
-  # is Step 4c's release-notes/ scan, which cm_release_decide_only_locate_notes
-  # (release_decide_only.sh) serves from the RC branch without moving HEAD.
+  # A decide-only run does not check out or set aside: the only RC-scoped read
+  # it makes is Step 4c's release-notes/ scan, which
+  # cm_release_decide_only_locate_notes (release_decide_only.sh) serves from
+  # the RC branch without moving HEAD.
   if [[ "${_CM_DECIDE_ONLY:-false}" == "true" ]]; then
     cm_release_decide_only_locate_notes
     return 0
   fi
+  cm_release_free_rc_branch; cm_release_set_aside_changes  # release_set_aside.sh; nothing may move HEAD between 4a and the approval gate
   echo "[Step 4a] Checking out $RC_BRANCH so all RC-scoped steps (hooks included) operate on the RC's own working tree..."
-  git_step "git checkout $RC_BRANCH" git -C "$REPO_ROOT" checkout "$RC_BRANCH"
+  git_step "git checkout $RC_BRANCH" git_checkout "$REPO_ROOT" "$RC_BRANCH"  # git_checkout.sh, via release_resume.sh
 }

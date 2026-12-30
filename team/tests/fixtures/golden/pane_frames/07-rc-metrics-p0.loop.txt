@@ -23,5 +23,4 @@
     0 open / 1 deferred / 1 needs-operator[K
 [K
 [2mUpdated: <DATETIME>[0m[K
-[2mHistory CSV: projects/*/metrics/history.csv[0m[K
-[J
+[2mHistory CSV: projects/*/metrics/history.csv[0m[K[J

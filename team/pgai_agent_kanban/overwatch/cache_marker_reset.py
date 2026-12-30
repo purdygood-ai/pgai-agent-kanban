@@ -18,7 +18,10 @@ the longer one's line. No other line is touched,
 including a line for the same item that carries another marker.
 
 The cache file is read as UTF-8 with undecodable bytes replaced, and
-written back as UTF-8 in place.
+written back as UTF-8 by an atomic rename that keeps its permission bits.
+The read and the write are made holding ``serialized_update`` on
+``<cache file>.lock``, the lock every queue writer holds, so a marker
+another writer sets at the same moment is kept.
 
 Usage:
     python3 -m pgai_agent_kanban.overwatch.cache_marker_reset [--] CACHE_FILE ITEM_ID
@@ -41,9 +44,25 @@ Public API:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import pathlib
 import re
 import sys
+from collections.abc import Iterator
+
+# Run by file path (``python3 .../cache_marker_reset.py``) or loaded from a
+# file outside its package, this module has no parent package and the
+# interpreter puts only its own directory on sys.path, so the package import
+# below would not resolve. Put this file's own package root -- the directory
+# holding the pgai_agent_kanban/ this file sits in -- at the front of sys.path
+# so the import resolves from the same tree, never another. Imported as a
+# package member, sys.path is left untouched.
+if not __package__:
+    _OWN_PACKAGE_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+    if _OWN_PACKAGE_ROOT not in sys.path:
+        sys.path.insert(0, _OWN_PACKAGE_ROOT)
+
+from pgai_agent_kanban.lib.atomic_write import atomic_write, serialized_update  # noqa: E402
 
 __all__ = [
     "CacheMarkerResetError",
@@ -83,20 +102,46 @@ def reset_processed_marker(cache_file: pathlib.Path | str, item_id: str) -> int:
             line for *item_id* (nothing is written), or cannot be written.
     """
     cache_path = pathlib.Path(cache_file)
-    try:
-        text = cache_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as e:
-        raise CacheMarkerResetError(f"Cannot read cache file: {e}") from e
+    with _cache_lock(cache_path):
+        try:
+            text = cache_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            raise CacheMarkerResetError(f"Cannot read cache file: {e}") from e
 
-    new_text, n = reset_processed_marker_text(text, item_id)
-    if n == 0:
-        raise CacheMarkerResetError(f"Could not find [x] entry for {item_id} in {cache_path}; no change made.")
+        new_text, n = reset_processed_marker_text(text, item_id)
+        if n == 0:
+            raise CacheMarkerResetError(f"Could not find [x] entry for {item_id} in {cache_path}; no change made.")
 
-    try:
-        cache_path.write_text(new_text, encoding="utf-8")
-    except OSError as e:
-        raise CacheMarkerResetError(f"Failed to write cache file: {e}") from e
+        try:
+            atomic_write(cache_path, new_text, prefix=".cache_marker_reset_tmp_", preserve_mode=True)
+        except OSError as e:
+            raise CacheMarkerResetError(f"Failed to write cache file: {e}") from e
     return n
+
+
+@contextlib.contextmanager
+def _cache_lock(cache_path: pathlib.Path) -> Iterator[None]:
+    """Hold the queue lock on *cache_path* (``<cache file>.lock``) for one reset.
+
+    A cache file that does not exist is left to the read to report; no
+    lock file (or directory) is created for it.
+
+    Raises:
+        CacheMarkerResetError: the lock could not be taken.
+    """
+    if not cache_path.is_file():
+        yield
+        return
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(
+                serialized_update(
+                    f"{cache_path}.lock", holder="overwatch.cache_marker_reset", op="reset_processed_marker"
+                )
+            )
+        except OSError as e:
+            raise CacheMarkerResetError(f"Cannot lock cache file: {e}") from e
+        yield
 
 
 def _build_parser() -> argparse.ArgumentParser:

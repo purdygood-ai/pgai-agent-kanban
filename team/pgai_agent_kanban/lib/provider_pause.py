@@ -20,6 +20,10 @@ count:
 * ``Claude AI usage limit reached|1760151600``
 * ``Claude usage limit reached. Your limit resets 3pm (UTC).``
 * ``You've hit your limit · resets 3pm (America/New_York)``
+* ``You've hit your Sonnet limit · resets Dec 25, 3pm (UTC)`` /
+  ``You've reached your Fable 5 limit.`` — "You've hit (or reached) your
+  NAME limit" counts whatever NAME is, up to three words, except a spend
+  limit
 * ``5-hour limit reached ∙ resets 4pm`` / ``Weekly limit reached · resets ...``
 * ``ERROR: You've hit your usage limit. Try again in 2h.``
 * ``error: usage_limit_exceeded``
@@ -29,8 +33,9 @@ words are not enough: a sentence that merely mentions "usage limit", a
 "usage-limit pause" or the ``usage_limit_pause_seconds`` key, or quotes a
 signature mid-line, is prose about the feature, not the provider reporting
 a limit, and records nothing. Billing failures (``insufficient_quota``, a
-credit balance too low) are deliberately not matched: they do not reset on
-a clock.
+credit balance too low, "You've hit your monthly spend limit", "You're out
+of usage credits") are deliberately not matched: they do not reset on a
+clock. Any limit name counts except a spend limit.
 
 The reset time is read from the output when it states one, in any of these
 shapes (examples):
@@ -38,15 +43,19 @@ shapes (examples):
 * ``Claude AI usage limit reached|1760151600`` — epoch seconds after ``|``;
 * ``resets 2026-10-11T15:00:00Z`` — an ISO-8601 time after "reset";
 * ``try again in 2h 30m`` / ``resets in 45 minutes`` — a relative delay;
-* ``resets 3pm (America/New_York)`` / ``reset at 15:00`` — a clock time,
-  in the named IANA zone or else the host's local zone, at its next
-  occurrence;
-* ``resets Oct 14, 9am (UTC)`` — a month, day and clock time, the same way,
-  in its next occurrence.
+* ``resets 3pm (America/New_York)`` / ``reset at 15:00`` /
+  ``try again at 6:05 AM`` — a clock time, in the named IANA zone or else
+  the host's local zone, at its next occurrence;
+* ``resets Oct 14, 9am (UTC)`` / ``try again at Dec 25th, 2026 3:05 PM``
+  — a month, day, optional year and clock time, the same way: a stated
+  year as written, else the next occurrence.
 
 A stated time already past, or more than :data:`MAX_STATED_PAUSE_S` ahead,
-is not trusted. Without a trusted stated time the pause lasts the configured
-default (``[wake] usage_limit_pause_seconds``, exported as
+is not trusted, and neither is a clock time with no date whose latest
+occurrence is 30 minutes ago or less, the same instant included (that limit
+has just reset; a clock time passed longer ago means its next occurrence).
+Without a trusted stated time the pause lasts the configured default
+(``[wake] usage_limit_pause_seconds``, exported as
 ``USAGE_LIMIT_PAUSE_SECONDS``; :data:`DEFAULT_PAUSE_S` when blank).
 
 The marker
@@ -138,11 +147,14 @@ TAIL_LINES = 50
 #: matched against one line at a time. The ``^`` anchor is the point: the
 #: CLI's message opens its line (after whitespace and an optional
 #: ``Error:`` / ``API Error:`` label), while an agent's prose about the
-#: feature carries the same words mid-sentence. Billing failures are excluded.
+#: feature carries the same words mid-sentence. "You've hit your NAME limit"
+#: takes any NAME of up to three words, so a new model's limit needs no code
+#: change, except one with the word ``spend`` in it. Billing failures are
+#: excluded.
 USAGE_LIMIT_RE = re.compile(
     r"^\s*(?:(?:api\s+)?error\s*:?\s*)?"
     r"(?:claude(?:\s+ai)?\s+usage\s+limit\s+reached"
-    r"|you(?:'|\u2019|\s+ha)?ve\s+(?:hit|reached)\s+your\s+(?:usage\s+|weekly\s+|daily\s+|session\s+|opus\s+)?limit"
+    r"|you(?:'|\u2019|\s+ha)?ve\s+(?:hit|reached)\s+your\s+(?:(?!spend\b)[\w'\u2019.+-]+\s+){0,3}limit"
     r"|\d+[- ]hour\s+limit\s+reached"
     r"|(?:weekly|daily|session|opus)\s+limit\s+reached"
     r"|usage_limit_(?:exceeded|reached))\b",
@@ -163,16 +175,23 @@ _RELATIVE_RE = re.compile(
 )
 _DURATION_PART_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _CLOCK_RE = re.compile(
-    r"reset(?:s)?(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?" r"(?:\s*\(\s*([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\s*\))?",
+    r"(?:reset(?:s)?(?:\s+at)?|try\s+again\s+at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"
+    r"(?:\s*\(\s*([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\s*\))?",
     re.IGNORECASE,
 )
 
 _DATE_CLOCK_RE = re.compile(
-    r"reset(?:s)?(?:\s+(?:at|on))?\s+([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?"
+    r"(?:reset(?:s)?(?:\s+(?:at|on))?|try\s+again\s+(?:at|on))\s+"
+    r"([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:(\d{4}),?\s+)?(?:at\s+)?"
     r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"
     r"(?:\s*\(\s*([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\s*\))?",
     re.IGNORECASE,
 )
+
+#: A clock time (no date) whose latest occurrence is this recent, the same
+#: instant included, is not trusted: the limit it names has just reset, and
+#: reading it as the next day's occurrence would pause for about a day.
+_CLOCK_JUST_PASSED_S = 30 * 60
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 _MARKER_DIR = "provider-pause"
@@ -241,25 +260,38 @@ def _hour_minute(hour_text: str, minute_text: str | None, meridiem: str | None) 
 
 
 def _clock_reset(match: re.Match[str], now: datetime.datetime) -> datetime.datetime | None:
+    """The next occurrence of a stated clock time, or None when it is not one.
+
+    None also when the clock time's latest occurrence is
+    :data:`_CLOCK_JUST_PASSED_S` ago or less (midnight between them or not):
+    that limit has just reset, so the default pause applies instead.
+    """
     hour_text, minute_text, meridiem, zone = match.groups()
     clock = _hour_minute(hour_text, minute_text, meridiem)
     if clock is None:
         return None
     local_now = now.astimezone(_local_zone(zone))
-    candidate = local_now.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
-    if candidate <= local_now:
-        candidate += datetime.timedelta(days=1)
-    return candidate.astimezone(datetime.UTC)
+    latest = local_now.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
+    if latest > local_now:
+        latest -= datetime.timedelta(days=1)
+    if (local_now - latest).total_seconds() <= _CLOCK_JUST_PASSED_S:
+        return None
+    return (latest + datetime.timedelta(days=1)).astimezone(datetime.UTC)
 
 
 def _date_clock_reset(match: re.Match[str], now: datetime.datetime) -> datetime.datetime | None:
-    month_text, day_text, hour_text, minute_text, meridiem, zone = match.groups()
+    """A stated date and clock time, or None when it is not one or is past.
+
+    A stated year is used as written; without one, the next occurrence.
+    """
+    month_text, day_text, year_text, hour_text, minute_text, meridiem, zone = match.groups()
     month_key = month_text[:3].lower()
     clock = _hour_minute(hour_text, minute_text, meridiem)
     if month_key not in _MONTHS or clock is None:
         return None
     local_now = now.astimezone(_local_zone(zone))
-    for year in (local_now.year, local_now.year + 1):
+    years = (int(year_text),) if year_text else (local_now.year, local_now.year + 1)
+    for year in years:
         try:
             candidate = local_now.replace(
                 year=year,

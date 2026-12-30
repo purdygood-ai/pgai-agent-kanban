@@ -367,7 +367,7 @@
   "unknown-flag": {
    "locks": {},
    "rc": 1,
-   "stderr": "release-locks.sh: unknown argument: --bogus\n",
+   "stderr": "release-locks.sh: unknown argument: --bogus (see release-locks.sh --help)\n",
    "stdout": ""
   }
  }

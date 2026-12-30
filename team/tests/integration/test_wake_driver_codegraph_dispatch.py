@@ -302,6 +302,10 @@ def _build_root(
         encoding="utf-8",
     )
     (root / "projects.cfg").write_text("", encoding="utf-8")
+    # A task a dispatch leaves BLOCKED nudges a background OVERWATCH sweep, whose block triage holds a
+    # repair HALT on the project while it works and would skip the test's next wake. HALT_OVERWATCH stops
+    # that sweep at its pre-flight and leaves every other agent's wake as it is.
+    (root / "HALT_OVERWATCH").write_text("", encoding="utf-8")
     (root / "logs").mkdir()
     (root / "locks").mkdir()
     for tree in ("scripts", "pgai_agent_kanban", "workflows", "pm-agent", "config"):

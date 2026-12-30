@@ -122,8 +122,14 @@ def _write_projects_cfg(kanban_root: pathlib.Path, projects: list[tuple[str, int
 
 
 def _make_project_dir(kanban_root: pathlib.Path, name: str) -> pathlib.Path:
+    """A project directory with a tasks folder and a project.cfg naming an existing dev tree.
+
+    The wake skips a project whose project.cfg names no existing dev tree,
+    and why.sh reports it HALTED; the project directory itself serves.
+    """
     project_dir = kanban_root / "projects" / name
     (project_dir / "tasks").mkdir(parents=True, exist_ok=True)
+    (project_dir / "project.cfg").write_text(f"[project]\ndev_tree_path = {project_dir}\n", encoding="utf-8")
     return project_dir
 
 

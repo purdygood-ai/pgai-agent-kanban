@@ -444,23 +444,37 @@ def backfill_outcome(ledger_path: str, entry_id: str, outcome: str) -> bool:
     return True
 
 
-def backfill_family_outcome(ledger_path: str, family_key: str, outcome: str) -> list:
+def backfill_family_outcome(ledger_path: str, family_key: str | None, outcome: str, cargo: list | None = None) -> list:
     """Backfill *outcome* onto every still-pending entry tagged *family_key*.
 
     A bundle family may accumulate more than one resolution entry across
     several cancel/rebundle cycles before it either ships or hits the retry
     ceiling; once the terminal state is known, every entry in that family's
-    story gets the same terminal Outcome. Already-backfilled entries
-    (matching a prior call) are skipped rather than re-raising — this
-    function is the batch-idempotent counterpart of backfill_outcome().
+    story gets the same terminal Outcome. An entry that already carries an
+    outcome -- this one or another (a family that shipped once and later
+    reached the ceiling with the same bugs) -- is skipped, never rewritten.
+
+    *cargo*, when given, is a shipped release's bundled-item names
+    (bug file names, ``<bug id>-<slug>.md``): a pending entry that names at least one bug,
+    every one of them in *cargo*, is backfilled too, whatever its family
+    key. The finding that stopped a release is normally bundled with it the
+    next time, under another family key, and that release still carries the
+    entry's work.
 
     Returns the list of entry_ids that were actually rewritten (pending ->
-    outcome). An empty list means either the family has no entries, or every
-    entry was already backfilled to this exact outcome.
+    outcome). An empty list means no entry matched or every match already
+    carried an outcome.
     """
+    carried = None if cargo is None else {str(item).removesuffix(".md") for item in cargo}
     updated = []
-    for entry_id in find_entry_ids_by_family(ledger_path, family_key):
-        if backfill_outcome(ledger_path, entry_id, outcome):
+    for entry in parse_entries(ledger_path):
+        entry_id = entry.get("entry_id")
+        if not entry_id or entry.get("outcome") is not None:
+            continue
+        findings = set(entry.get("findings") or [])
+        same_family = bool(family_key) and entry.get("family_key") == family_key
+        bugs_shipped = carried is not None and bool(findings) and findings <= carried
+        if (same_family or bugs_shipped) and backfill_outcome(ledger_path, entry_id, outcome):
             updated.append(entry_id)
     return updated
 

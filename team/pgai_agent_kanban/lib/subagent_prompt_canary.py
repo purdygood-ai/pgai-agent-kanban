@@ -7,17 +7,13 @@ system prompt.
 The flag is hidden from ``claude --help``, so whether the installed CLI
 honours it is checked by running it once:
 
-0. The auth mode is resolved as the wake resolves it: a set, non-empty
-   ``AI_AUTH_MODE`` in this process's environment is kept; otherwise it is
-   ``kanban.cfg [providers] ai_auth_mode`` under the kanban root, else
-   ``oauth``. ``AI_AUTH_MODE`` is exported with that value in the
-   environment every CLI call runs in. When ``<kanban root>/secrets`` exists
-   it is then sourced by bash in that environment, as the wake sources it
-   before its provider calls, so a file that branches on ``AI_AUTH_MODE``
-   takes the same branch it takes for the wake, and the CLI runs in the
-   resulting environment. Without the file the CLI runs in this process's
-   environment plus ``AI_AUTH_MODE``. No value read from the file is
-   printed, logged or written.
+0. Every CLI call runs in this process's environment, which loads nothing
+   of its own. ``scripts/canary-subagent-prompt.sh`` starts this module in
+   the environment a wake gives its provider CLI, loaded by the code
+   ``lib/wake_env_exec.sh`` runs: the kanban root's shell-env and
+   claude-env (``lib/env_bootstrap.sh``), then ``AI_AUTH_MODE`` and the
+   root's secrets file (``wake_secrets_source``, ``lib/wake_secrets.sh``).
+   Run directly, the CLI gets the caller's environment as it is.
 1. ``claude --version`` -- the CLI version the verdict is for.
 2. A nonce line (``PGAI-CANARY-NONCE <hex>``) is written into a stack-like
    file in a scratch folder under the framework temp root
@@ -43,14 +39,17 @@ Verdict:
           subagent.
 
 The canary could not run (no verdict, the memo is left as it was) when
-the secrets file exists but sourcing it fails, there is no ``claude`` on
-PATH, ``claude --version`` fails, the scratch folder cannot be made,
+there is no ``claude`` on PATH, ``claude --version`` fails, the scratch folder cannot be made,
 ``claude -p`` cannot start, runs past the time limit or exits non-zero for
 any reason other than refusing the flag, or the CLI wrote no wrapper record
 for the session id. A non-zero exit is reported with the CLI's own reason:
 the last non-empty line of its standard output, else of its standard error.
 A CLI that says it is not logged in is named as such, with the remedy: log
-in, or put the login in ``<kanban root>/secrets``.
+in, or put the login in ``<kanban root>/secrets``. When ``ANTHROPIC_BASE_URL``
+is set and ``ANTHROPIC_AUTH_TOKEN`` is empty or unset (a private model server
+with no token), the remedy names that variable instead: set it in
+``<kanban root>/secrets``, any value if the server asks for none. Neither
+value is printed.
 
 On a verdict the canary memo ``<kanban root>/logs/canary-subagent-prompt.json``
 is replaced with one JSON object::
@@ -71,7 +70,6 @@ Exit codes: 0 PASS; 1 FAIL; 2 the canary could not run, or a usage error.
 Public API:
     EXIT_PASS, EXIT_FAIL, EXIT_NOT_RUN, PASS, FAIL
     FLAG, AGENT_NAME, SUBAGENT_TOOL_NAMES, NONCE_PREFIX, MEMO_RELPATH, SECRETS_RELPATH, SCRATCH_PREFIX
-    KANBAN_CFG_RELPATH, AUTH_MODE_VAR, DEFAULT_AUTH_MODE
     ToolCall, SessionReading, CanaryResult
     canary_argv(claude, session_id, stack_file) -> list[str]
     tool_calls(paths) -> tuple[ToolCall, ...]
@@ -79,8 +77,7 @@ Public API:
     read_session(records_dir, session_id) -> SessionReading | None
     judge(reading, nonce) -> tuple[str, list[str]]
     refuses_flag(output) -> bool   (FLAG and refuses_flag are pgai_agent_kanban.lib.stack_flag_refusal's)
-    resolve_auth_mode(kanban_root, environ=None) -> str
-    run_canary(timeout=DEFAULT_TIMEOUT_SECONDS, secrets_file=None, auth_mode=None) -> CanaryResult
+    run_canary(timeout=DEFAULT_TIMEOUT_SECONDS, login_file=None) -> CanaryResult
     memo_path(kanban_root) -> pathlib.Path
     write_memo(path, result) -> None
     main(argv=None) -> int
@@ -114,7 +111,6 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.env import resolve_kanban_root  # noqa: E402
-from pgai_agent_kanban.lib import ini  # noqa: E402
 from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
 from pgai_agent_kanban.lib.claude_session_usage import (  # noqa: E402
     find_session_files,
@@ -122,20 +118,17 @@ from pgai_agent_kanban.lib.claude_session_usage import (  # noqa: E402
     session_records_dir,
 )
 from pgai_agent_kanban.lib.stack_flag_refusal import FLAG, refuses_flag  # noqa: E402
-from pgai_agent_kanban.lib.temp_root import resolve_temp_root  # noqa: E402
+from pgai_agent_kanban.lib.temp_root import ensure_temp_root, resolve_temp_root  # noqa: E402
 
 __all__ = [
     "AGENT_NAME",
-    "AUTH_MODE_VAR",
     "CanaryResult",
-    "DEFAULT_AUTH_MODE",
     "DEFAULT_TIMEOUT_SECONDS",
     "EXIT_FAIL",
     "EXIT_NOT_RUN",
     "EXIT_PASS",
     "FAIL",
     "FLAG",
-    "KANBAN_CFG_RELPATH",
     "MEMO_RELPATH",
     "NONCE_PREFIX",
     "PASS",
@@ -151,7 +144,6 @@ __all__ = [
     "memo_path",
     "read_session",
     "refuses_flag",
-    "resolve_auth_mode",
     "run_canary",
     "tool_calls",
     "write_memo",
@@ -179,15 +171,6 @@ MEMO_RELPATH = pathlib.Path("logs") / "canary-subagent-prompt.json"
 #: The login file the wake sources before its provider calls, relative to the kanban root.
 SECRETS_RELPATH = pathlib.Path("secrets")
 
-#: The kanban config whose ``[providers] ai_auth_mode`` names the auth mode, relative to the kanban root.
-KANBAN_CFG_RELPATH = pathlib.Path("kanban.cfg")
-
-#: The variable the secrets file branches on, exported before it is sourced.
-AUTH_MODE_VAR = "AI_AUTH_MODE"
-
-#: The auth mode when neither the environment nor kanban.cfg names one.
-DEFAULT_AUTH_MODE = "oauth"
-
 #: The scratch folder's name prefix under the framework temp root.
 SCRATCH_PREFIX = "canary-subagent-prompt-"
 
@@ -195,15 +178,6 @@ SCRATCH_PREFIX = "canary-subagent-prompt-"
 DEFAULT_TIMEOUT_SECONDS = 300
 
 _VERSION_TIMEOUT_SECONDS = 60
-
-# Sources the secrets file ($1) in the environment it is given -- which
-# carries AI_AUTH_MODE, exported before sourcing as the wake exports it --
-# then prints the resulting environment NUL-separated. The file's own
-# standard output is discarded so only the environment reaches the reader.
-_SOURCE_AND_PRINT_ENV = 'source "$1" >/dev/null || exit; env -0'
-
-#: Where bash is looked for when it is not on PATH.
-_BASH_FALLBACKS = ("/bin/bash", "/usr/bin/bash")
 
 # How the CLI says it has no login, in its own failure output.
 _NOT_LOGGED_IN_RE = re.compile(r"\bnot\s+logged\s+in\b", re.IGNORECASE)
@@ -385,62 +359,8 @@ def _not_run(reason: str, cli_version: str = "") -> CanaryResult:
     return CanaryResult(exit_code=EXIT_NOT_RUN, verdict=None, cli_version=cli_version, not_run=reason)
 
 
-def resolve_auth_mode(kanban_root: pathlib.Path, environ: Mapping[str, str] | None = None) -> str:
-    """The auth mode the wake would export as ``AI_AUTH_MODE`` for *kanban_root*.
-
-    A set, non-empty ``AI_AUTH_MODE`` in *environ* (default this process's
-    environment) wins and kanban.cfg is not read; otherwise it is
-    ``[providers] ai_auth_mode`` in ``<kanban_root>/kanban.cfg``, read by the
-    bash ``read_ini`` rules the wake reads it with (a present key keeps its
-    value, an empty one included); else ``oauth``.
-    """
-    current = (os.environ if environ is None else environ).get(AUTH_MODE_VAR, "")
-    if current:
-        return current
-    value = ini.read_line_value(kanban_root / KANBAN_CFG_RELPATH, "providers", "ai_auth_mode")
-    return DEFAULT_AUTH_MODE if value is None else value
-
-
-def _login_environment(
-    secrets_file: pathlib.Path, base_env: Mapping[str, str] | None = None
-) -> tuple[dict[str, str] | None, str]:
-    """``(environment, "")`` with *secrets_file* sourced by bash, or ``(None, why)`` when that fails.
-
-    The file is sourced in *base_env* (default this process's environment),
-    and the environment is what bash leaves after sourcing it -- what the
-    wake's own provider calls run in when *base_env* carries the auth mode
-    the wake exports. The file's output is never shown: *why* names the file
-    and the exit status only, because the file holds credentials.
-    """
-    bash = shutil.which("bash") or next((path for path in _BASH_FALLBACKS if os.access(path, os.X_OK)), None)
-    if bash is None:
-        return None, f"cannot load the login from {secrets_file}: no bash on PATH to source it with"
-    try:
-        proc = subprocess.run(
-            [bash, "-c", _SOURCE_AND_PRINT_ENV, "canary-secrets", str(secrets_file)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_VERSION_TIMEOUT_SECONDS,
-            env=None if base_env is None else dict(base_env),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"cannot load the login from {secrets_file}: sourcing it did not finish ({type(exc).__name__})"
-    if proc.returncode != 0:
-        return None, (
-            f"cannot load the login from {secrets_file}: sourcing it exited {proc.returncode} "
-            "(its output is not shown, as it may hold a credential); check the file with: "
-            f"bash -n {secrets_file}"
-        )
-    environment = {}
-    for entry in proc.stdout.split(b"\0"):
-        name, sep, value = entry.partition(b"=")
-        if sep and name:
-            environment[os.fsdecode(name)] = os.fsdecode(value)
-    return environment, ""
-
-
-def _cli_version(claude: str, env: Mapping[str, str] | None = None) -> tuple[str | None, str]:
-    """``(version, "")`` from ``claude --version`` run in *env*, or ``(None, why)`` when it fails."""
+def _cli_version(claude: str) -> tuple[str | None, str]:
+    """``(version, "")`` from ``claude --version``, or ``(None, why)`` when it fails."""
     try:
         proc = subprocess.run(
             [claude, "--version"],
@@ -448,7 +368,6 @@ def _cli_version(claude: str, env: Mapping[str, str] | None = None) -> tuple[str
             capture_output=True,
             text=True,
             timeout=_VERSION_TIMEOUT_SECONDS,
-            env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"'{claude} --version' did not run: {exc}"
@@ -459,36 +378,39 @@ def _cli_version(claude: str, env: Mapping[str, str] | None = None) -> tuple[str
 
 
 def _make_scratch() -> pathlib.Path:
-    parent = pathlib.Path(resolve_temp_root())
-    parent.mkdir(parents=True, exist_ok=True)
+    """A new scratch folder in the temp root, created or made private first (``ensure_temp_root``)."""
+    parent = pathlib.Path(ensure_temp_root())
     return pathlib.Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=parent))
 
 
-def run_canary(
-    timeout: int = DEFAULT_TIMEOUT_SECONDS,
-    secrets_file: pathlib.Path | None = None,
-    auth_mode: str | None = None,
-) -> CanaryResult:
+def _not_logged_in_remedy(where: pathlib.Path | str) -> str:
+    """The remedy a not-logged-in reason ends with; *where* is the secrets file to name.
+
+    A private model server with no token (``ANTHROPIC_BASE_URL`` set,
+    ``ANTHROPIC_AUTH_TOKEN`` empty or unset) reads as not logged in too, and
+    then the token is the fix, not a login. Neither variable's value is read
+    into the text.
+    """
+    if os.environ.get("ANTHROPIC_BASE_URL") and not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        return (
+            "; the CLI is not logged in: the private model server ANTHROPIC_BASE_URL names reads its token from"
+            f" ANTHROPIC_AUTH_TOKEN: set it in {where}, any value if the server asks for none"
+        )
+    return f"; the CLI is not logged in: log in (claude, then /login), or put the login in {where}"
+
+
+def run_canary(timeout: int = DEFAULT_TIMEOUT_SECONDS, login_file: pathlib.Path | None = None) -> CanaryResult:
     """Run the canary once and return its result. Writes no memo.
 
-    When *auth_mode* is given it is exported as ``AI_AUTH_MODE`` first, in a
-    copy of this process's environment (``resolve_auth_mode`` gives the
-    wake's value). When *secrets_file* is a file it is then sourced in that
-    environment (``_login_environment``) and the CLI runs in the result;
-    otherwise the CLI runs in that environment as it is. *secrets_file* is
-    also the path a not-logged-in reason names as the place for the login.
+    Every CLI call runs in this process's environment; the script that
+    starts this module has loaded the wake environment into it.
+    *login_file* is the path a not-logged-in reason names as the place for
+    the login (the kanban root's secrets file).
     """
-    env: dict[str, str] | None = None
-    if auth_mode is not None:
-        env = {**os.environ, AUTH_MODE_VAR: auth_mode}
-    if secrets_file is not None and secrets_file.is_file():
-        env, why = _login_environment(secrets_file, env)
-        if env is None:
-            return _not_run(why)
-    claude = shutil.which("claude", path=None if env is None else env.get("PATH", os.defpath))
+    claude = shutil.which("claude")
     if claude is None:
         return _not_run("no claude CLI on PATH")
-    version, why = _cli_version(claude, env)
+    version, why = _cli_version(claude)
     if version is None:
         return _not_run(why)
     try:
@@ -510,7 +432,6 @@ def run_canary(
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env=env,
             )
         except subprocess.TimeoutExpired:
             return _not_run(f"'claude -p' did not finish within {timeout} seconds", version)
@@ -523,10 +444,10 @@ def run_canary(
                 return CanaryResult(EXIT_FAIL, FAIL, version, session_id, (reason,), time=_now())
             reason = _cli_reason(proc.stdout, proc.stderr)
             if _NOT_LOGGED_IN_RE.search(output):
-                login_file = secrets_file if secrets_file is not None else f"<kanban root>/{SECRETS_RELPATH}"
-                reason += f"; the CLI is not logged in: log in (claude, then /login), or put the login in {login_file}"
+                where = login_file if login_file is not None else f"<kanban root>/{SECRETS_RELPATH}"
+                reason += _not_logged_in_remedy(where)
             return _not_run(f"'claude -p' exited {proc.returncode}: {reason}", version)
-        records_dir = session_records_dir(env)
+        records_dir = session_records_dir()
         reading = read_session(records_dir, session_id)
         if reading is None:
             return _not_run(f"no session records for {session_id} under {records_dir}", version)
@@ -561,12 +482,13 @@ Check, with one model call, whether the installed Claude CLI's hidden
 The script scripts/canary-subagent-prompt.sh runs this module; its --help
 says the same.
 
-First it exports AI_AUTH_MODE as the wake does: a set, non-empty value in
-the environment is kept, else kanban.cfg [providers] ai_auth_mode under the
-kanban root, else oauth. When <kanban root>/secrets exists it is then sourced
-in that environment, as the wake sources it, so the CLI runs with the
-credentials the wake's provider calls have in either auth mode; no value
-from it is shown.
+The CLI runs in this process's environment. The script starts this module
+in the environment a wake gives its provider CLI, loaded by the code
+lib/wake_env_exec.sh runs: the kanban root's shell-env and claude-env
+(lib/env_bootstrap.sh), then AI_AUTH_MODE and its secrets file
+(wake_secrets_source, lib/wake_secrets.sh); a syntax error in either file
+stops the script with exit 2 before any CLI starts. Run directly, this
+module loads nothing: the CLI gets the caller's environment as it is.
 It runs 'claude --version', writes a nonce line into a stack-like file, and
 runs 'claude -p' once with --session-id, the flag naming that file, and an
 inline --agents agent ({AGENT_NAME}) asked to repeat the nonce line from its
@@ -590,14 +512,15 @@ Exit codes:
   0  PASS (memo written)
   1  FAIL (memo written)
   2  the canary could not run, or a usage error: one line on stderr, the
-     memo left as it was. Could not run: the secrets file cannot be
-     sourced, no claude on PATH, 'claude --version' fails, the scratch
+     memo left as it was. Could not run: no claude on PATH, 'claude --version' fails, the scratch
      folder cannot be made, 'claude -p' cannot start, runs past --timeout
      or exits non-zero other than by refusing the flag, or no wrapper
      record for the session id. A non-zero exit carries the CLI's own
      reason (its stdout's last line, else its stderr's); a CLI that is not
      logged in is named, with the remedy: log in, or put the login in
-     <kanban root>/secrets.
+     <kanban root>/secrets; with ANTHROPIC_BASE_URL set and
+     ANTHROPIC_AUTH_TOKEN empty, set ANTHROPIC_AUTH_TOKEN there instead,
+     any value if the server asks for none.
 
 Example:
   python3 -m pgai_agent_kanban.lib.subagent_prompt_canary --timeout 600
@@ -624,9 +547,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--kanban-root",
         metavar="PATH",
-        help="Kanban root whose logs/ receives the memo, whose kanban.cfg names the auth mode and whose "
-        "secrets file, when present, is sourced before the CLI runs (default $PGAI_AGENT_KANBAN_ROOT_PATH; "
-        "with neither set the canary does not run, exit 2).",
+        help="Kanban root whose logs/ receives the memo and whose secrets file a not-logged-in reason names "
+        "(default $PGAI_AGENT_KANBAN_ROOT_PATH; with neither set the canary does not run, exit 2). The script "
+        "loads that root's environment before it starts this module.",
     )
     parser.add_argument(
         "--timeout",
@@ -650,7 +573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"canary-subagent-prompt: could not run: {exc}; pass --kanban-root PATH", file=sys.stderr)
         return EXIT_NOT_RUN
 
-    result = run_canary(args.timeout, kanban_root / SECRETS_RELPATH, resolve_auth_mode(kanban_root))
+    result = run_canary(args.timeout, kanban_root / SECRETS_RELPATH)
     if result.verdict is None:
         print(f"canary-subagent-prompt: could not run: {result.not_run}", file=sys.stderr)
         return EXIT_NOT_RUN

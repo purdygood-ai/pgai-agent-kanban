@@ -121,7 +121,7 @@ def seed_cfg_keys(cfg_path: pathlib.Path, keys: Sequence[SeedKey], *, dry_run: b
     path = pathlib.Path(cfg_path)
     if not path.is_file():
         raise FileNotFoundError(str(path))
-    original = path.read_text(encoding="utf-8")
+    original = ini.read_text_as_written(path)
     text = original
     outcomes = []
     for seed in keys:

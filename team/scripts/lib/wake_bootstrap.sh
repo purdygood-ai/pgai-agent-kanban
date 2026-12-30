@@ -48,9 +48,9 @@
 #       moment this file is sourced, not on some later explicit call.
 #
 # Other functions defined in this file (_resolve_debug_gate,
-# _resolve_training_gate, require_file, log) are shared primitives used
-# throughout wake_common.sh and the wake provider scripts (claude.sh,
-# codex.sh) — not private helpers of wake_bootstrap_init alone. They are
+# _resolve_training_gate, _note_switch_read, require_file, log) are shared
+# primitives used throughout wake_common.sh and the wake provider scripts
+# (claude.sh, codex.sh) — not private helpers of wake_bootstrap_init alone. They are
 # defined as a side effect of wake_bootstrap_init running (see the function
 # body below) and are available globally from then on, exactly as they were
 # when this code lived inline in wake_common.sh.
@@ -234,12 +234,28 @@ source "${SCRIPT_DIR}/../lib/env_bootstrap.sh"
 # whatever else an operator has tuned here before the parser ever reaches
 # the bad line). Optional: most installs never create a claude-env, and an
 # absent file is a clean no-op -- no error, no warning, no output.
+# Some faults (an unclosed `(`) are reported with a line number while
+# `bash -n` still exits 0, so an error naming a line counts as a failure too;
+# a warning (the locale, an unclosed here-document) does not. Only the line
+# number is kept: bash -n also echoes the bad line itself.
 if [[ -f "$TEAM_ROOT/claude-env" ]]; then
-    if ! bash -n "$TEAM_ROOT/claude-env" 2>/dev/null; then
+    _wb_ce_rc=0 _wb_ce_line="" _wb_ce_at="" _wb_ce_edit="\${EDITOR:-vi}"
+    _wb_ce_check="$(bash -n "$TEAM_ROOT/claude-env" 2>&1 >/dev/null)" || _wb_ce_rc=$?
+    while IFS= read -r _wb_ce_out; do
+        [[ "${_wb_ce_out}" =~ :[[:space:]]*line[[:space:]]+([0-9]+):[[:space:]]*(.*)$ ]] || continue
+        [[ "${BASH_REMATCH[2]}" == warning:* ]] && continue
+        _wb_ce_line="${BASH_REMATCH[1]}"
+        break
+    done <<<"${_wb_ce_check}"
+    if (( _wb_ce_rc != 0 )) || [[ -n "${_wb_ce_line}" ]]; then
+        [[ -z "${_wb_ce_line}" ]] || { _wb_ce_at=" at line ${_wb_ce_line}"; _wb_ce_edit+=" +${_wb_ce_line}"; }
+        # The remedy opens the file at the line and re-checks it printing
+        # line numbers only, so following it shows no text of the file.
+        printf -v _wb_ce_file '%q' "${TEAM_ROOT}/claude-env"
         pgai_emit_error_contract \
             "wake_bootstrap.claude_env_syntax_error" \
-            "claude-env at ${TEAM_ROOT}/claude-env has a bash syntax error and was not sourced." \
-            "Run: bash -n ${TEAM_ROOT}/claude-env -- fix the reported syntax error, then re-run this script."
+            "claude-env at ${TEAM_ROOT}/claude-env has a bash syntax error${_wb_ce_at} and was not sourced." \
+            "${_wb_ce_edit} ${_wb_ce_file} && bash -n ${_wb_ce_file} 2>&1 | grep -o 'line [0-9][0-9]*' | uniq  # fix the line, then re-run this script; the check prints line numbers only, never the text of a line"
         # CENSUS-ANCHOR: wake-bootstrap-claude-env-01
         # Refusal class: BLOCK-WORTHY (docs/blocking-site-census.md) -- a
         # half-sourced claude-env is a state-corrupting failure a cron or
@@ -249,6 +265,7 @@ if [[ -f "$TEAM_ROOT/claude-env" ]]; then
         # anything claude-env sets, only its path.
         exit 1
     fi
+    unset _wb_ce_rc _wb_ce_line _wb_ce_at _wb_ce_check _wb_ce_out _wb_ce_edit
     # shellcheck source=/dev/null
     source "$TEAM_ROOT/claude-env"
 fi
@@ -285,10 +302,19 @@ fi
 # permission bit, the warning naming the file and the chmod that corrects
 # it is logged once log() exists (below) -- once per batch, since this
 # bootstrap runs once per batch process. The wake still runs. Only the
-# mode is read; the file's contents are never printed.
+# mode is read; the file's contents are never printed. A secrets file that
+# fails `bash -n` is not sourced and stops the wake here, before
+# load_config and before any project is entered (the refusal,
+# wake_secrets.syntax_error, is wake_secrets_source's own).
 # shellcheck source=scripts/lib/wake_secrets.sh
 source "${SCRIPT_DIR}/../lib/wake_secrets.sh"
-wake_secrets_source "$TEAM_ROOT"
+if ! wake_secrets_source "$TEAM_ROOT"; then
+    # Refusal class: BLOCK-WORTHY (docs/blocking-site-census.md) -- a wake
+    # running on a half-applied secrets file may bill a key the file meant
+    # to unset; no human is present at a cron firing to notice.
+    # CENSUS-ANCHOR: wake-bootstrap-secrets-syntax-01
+    exit 1
+fi
 _wake_secrets_mode_warning="${WAKE_SECRETS_MODE_WARNING}"
 unset WAKE_SECRETS_MODE_WARNING
 
@@ -342,6 +368,14 @@ set -euo pipefail
 # Deprecation warning state — one-shot per wake-batch firing.
 _VERBOSE_MODE_DEPRECATION_WARNED=false
 _REASONING_TRACE_DEPRECATION_WARNED=false
+
+# The projects whose [debug] verbose_mode and [training] reasoning_trace this
+# wake batch has read, space-delimited: a gate lets a refused value's error
+# through on a project's first read and discards it on every later one, so a
+# batch prints it once per project. The gates run in a subshell, so their
+# callers record the project with _note_switch_read.
+_DEBUG_SWITCH_READ=" "
+_TRAINING_SWITCH_READ=" "
 
 # --- Clean exit handling ---
 # cleanup_on_exit (reap any lingering child processes on exit) is the
@@ -436,7 +470,17 @@ unset _wake_log_project _wake_log_stamp
 # --- Lock paths ---
 LOCK_DIR="${TEAM_ROOT}/locks"
 
-mkdir -p "$LOG_DIR" "$LOCK_DIR"
+# The lock folder is needed: a wake that cannot make it ends here. The log
+# folder is only useful: when it cannot be made (`logs` is a file, or
+# another user's), one line names it and the batch log becomes /dev/null,
+# so log lines still reach stderr and a `2>>"$LOG_FILE"` never stops the
+# command it is attached to. No process starts when both folders exist.
+[[ -d "$LOCK_DIR" ]] || mkdir -p "$LOCK_DIR"
+if [[ ! -d "$LOG_DIR" ]] && ! mkdir -p "$LOG_DIR" 2>/dev/null; then
+  printf 'wake(%s): WARNING: the log folder %s cannot be made; this wake logs to stderr only.\n' \
+    "$AGENT" "$LOG_DIR" >&2 || true
+  LOG_FILE=/dev/null
+fi
 
 WAKE_START_EPOCH="$_wake_start_now"
 unset _wake_start_now
@@ -518,6 +562,43 @@ fi
 # BG-WAIT-CEILING-DERIVATION-END
 
 # ---------------------------------------------------------------------------
+# _note_switch_read <debug|training> <project>
+# Records in the calling shell that this batch has read <project>'s switch,
+# so the gate discards a repeat of its refusal. Call it right after the
+# gate's command substitution, never inside one; it starts no process.
+# ---------------------------------------------------------------------------
+_note_switch_read() {
+    local project="${2:-}"
+    [[ -n "$project" ]] || return 0
+    case "${1:-}" in
+        debug) [[ "$_DEBUG_SWITCH_READ" == *" ${project} "* ]] || _DEBUG_SWITCH_READ+="${project} " ;;
+        training) [[ "$_TRAINING_SWITCH_READ" == *" ${project} "* ]] || _TRAINING_SWITCH_READ+="${project} " ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _read_switch <reader> <project> <read-list>
+# Echoes what <reader> (pp_verbose_mode or pp_reasoning_trace) answers for
+# <project>: true or false. When <project> is not in <read-list> yet, a
+# refusal the reader prints goes to stderr and the batch log; otherwise it is
+# discarded. The answer is the reader's last line, after any refusal.
+# ---------------------------------------------------------------------------
+_read_switch() {
+    local reader="$1" project="$2" seen="$3" out
+    if [[ "$seen" == *" ${project} "* ]]; then
+        "$reader" "$project" 2>/dev/null || echo "false"
+        return 0
+    fi
+    out="$("$reader" "$project" 2>&1)" || out="false"
+    if [[ "$out" == *$'\n'* ]]; then
+        printf '%s\n' "${out%$'\n'*}" >&2
+        printf '%s\n' "${out%$'\n'*}" >> "${LOG_FILE:-/dev/null}" || true
+    fi
+    echo "${out##*$'\n'}"
+}
+
+# ---------------------------------------------------------------------------
 # _resolve_debug_gate <project> <agent>
 # Compute the single debug-enable boolean for a (project, agent) pair.
 # Echoes "true" or "false".
@@ -525,7 +606,9 @@ fi
 # Resolution:
 #   1. PGAI_VERBOSE_MODE=1 (legacy shim): true for all projects; emits a
 #      one-shot deprecation warning on the first call per wake-batch firing.
-#   2. pp_verbose_mode true AND agent in pp_verbose_agents: true.
+#   2. pp_verbose_mode true AND agent in pp_verbose_agents: true. A refused
+#      verbose_mode value reads false; its error reaches stderr and the batch
+#      log on the project's first read in the batch (_read_switch).
 #   3. Everything else: false.
 # ---------------------------------------------------------------------------
 _resolve_debug_gate() {
@@ -556,7 +639,7 @@ _resolve_debug_gate() {
     [[ -n "$project" ]] || { echo "false"; return 0; }
 
     local vm
-    vm="$(pp_verbose_mode "$project" 2>/dev/null || echo "false")"
+    vm="$(_read_switch pp_verbose_mode "$project" "$_DEBUG_SWITCH_READ")"
     [[ "$vm" == "true" ]] || { echo "false"; return 0; }
 
     local va
@@ -585,6 +668,8 @@ _resolve_debug_gate() {
 #   1. PGAI_REASONING_TRACE=1 (legacy shim): true for all projects/agents;
 #      emits a one-shot deprecation warning on the first call per wake-batch.
 #   2. pp_reasoning_trace true AND agent in pp_training_agents (non-empty list): true.
+#      A refused reasoning_trace value reads false; its error reaches stderr
+#      and the batch log on the project's first read in the batch.
 #   3. Everything else: false (includes empty pp_training_agents — narrow-start).
 # ---------------------------------------------------------------------------
 _resolve_training_gate() {
@@ -615,7 +700,7 @@ _resolve_training_gate() {
     [[ -n "$project" ]] || { echo "false"; return 0; }
 
     local rt
-    rt="$(pp_reasoning_trace "$project" 2>/dev/null || echo "false")"
+    rt="$(_read_switch pp_reasoning_trace "$project" "$_TRAINING_SWITCH_READ")"
     [[ "$rt" == "true" ]] || { echo "false"; return 0; }
 
     local ta

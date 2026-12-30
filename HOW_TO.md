@@ -106,7 +106,9 @@ somewhere else is also how you run a second install on one host. Its
 crontab lines sit beside the first install's: the crontab install rewrites
 only the kanban lines for its own root and keeps another install's block. The
 two installs may share the temp root (`/tmp/pgai_kanban_tmp`): an install's
-cleanup leaves another install's project temp subtrees alone
+cleanup leaves another install's project temp subtrees alone, and a project
+name both installs register gets its own folder in the second,
+`projects/<name>@<hash>`
 ([docs/disk-hygiene.md](docs/disk-hygiene.md), "Unregistered projects").
 Left at their defaults, though, both installs also share the container name
 (`pgai-kanban`), the dashboard session name (`pgai-kanban-dashboard`) and the
@@ -424,6 +426,9 @@ win; `apikey` mode exports the key. Never commit this file; 600 perms.
 Every agent inherits what this file exports, so put in it only what the
 agents should reach (Security).
 
+The token for a model server of your own goes here too; see
+[docs/private-models.md](docs/private-models.md).
+
 ### 1.6 claude-env — provider CLI tuning
 
 <!-- doc-lint: skip — requires a live $KANBAN_ROOT install and an interactive editor; cannot run verbatim in harness -->
@@ -461,12 +466,15 @@ later.
 error, no warning, no output, and no change to any script's exit status. A
 `claude-env` that does exist is syntax-checked with `bash -n` *before* it is
 sourced; one that fails the check is not sourced at all, and the entry point
-refuses with a stable machine key, a message naming the file's path, and the
-`bash -n` command to run. The check is deliberate — `source` executes a
-script's earlier statements as it parses along, so sourcing a broken file
-would half-configure the environment of a wake firing with no human present
-to notice. Check your edits yourself with
-`bash -n $KANBAN_ROOT/claude-env`.
+refuses with a stable machine key, a message naming the file's path and the
+bad line's number, and a remedy that opens the file at that line and
+re-checks it printing line numbers only. The check is deliberate — `source`
+executes a script's earlier statements as it parses along, so sourcing a
+broken file would half-configure the environment of a wake firing with no
+human present to notice. Check your edits yourself with
+`bash -n $KANBAN_ROOT/claude-env 2>&1 | grep -o 'line [0-9][0-9]*'`, which
+prints the number of a broken line and never its text; plain `bash -n` can
+print the line, value included.
 
 **Your tuning survives upgrades.** `claude-env` is in the upgrader's
 protected set: once the file exists, neither install nor upgrade overwrites
@@ -481,6 +489,9 @@ exist, on a later one — re-audit after a CLI upgrade.
 
 **Never put credentials here.** That is `secrets` (1.5), for the reasons in
 the four-concerns law (1.2).
+
+To point the Claude CLI at a model server of your own, its address goes here
+and its token in `secrets`; see [docs/private-models.md](docs/private-models.md).
 
 #### The background-wait ceiling
 
@@ -533,9 +544,9 @@ setting it `false` pauses the project without a HALT file: every agent's
 wakes, PM discovery and OVERWATCH sweeps skip it, each narrating one
 "disabled in projects.cfg (enabled=false) — skipped" line per firing, while
 `why` reports it IDLE and the dashboards and `GET /projects` still list it.
-Only `false` disables, in any case and with surrounding spaces ignored; any
-other value leaves the project enabled, and a value other than `true` or
-`false` (such as `no`) also prints a warning. `dashboard_color`
+Only `true` and `false`, exactly, are accepted, surrounding spaces ignored; any
+other value (`True`, `False`, `no`) is refused with an error naming the value
+and a `sed` fix, and the project is skipped as disabled. `dashboard_color`
 is the per-project colour (`#RRGGBB` only) used on every dashboard surface and
 defaults to a deterministic palette entry. `dashboard_max_rows` is the
 per-project queue-column row cap: valid range 5–100, values outside it clamped
@@ -562,6 +573,13 @@ open indefinitely. Each `wake-batch.sh` firing starts at most one batch per proj
 | `max_task_seconds` | `5400` (90 min) | A single agent run. `0` disables. |
 | `max_project_seconds` | `14400` | One project's task loop; each project gets its own clock. `0` disables. |
 | `max_runtime_seconds` | `14400` | One (project, agent) batch (the outermost bound). |
+
+**A TESTER task is one run of the project's whole certification command plus
+its checks.** When that takes over an hour, raise all three bounds and keep
+task below project and batch, for example `max_task_seconds = 14400`,
+`max_project_seconds = 27000` and `max_runtime_seconds = 28800`. At the
+defaults such a TESTER is stopped at 90 minutes on every release and ends
+BLOCKED with `exceeded max_task_seconds`.
 
 `max_task_seconds` is a hard wall-clock timeout on the provider invocation.
 When an agent exceeds it the wake sends SIGTERM, waits `kill_grace_seconds`
@@ -607,9 +625,9 @@ project's own history rather than from the configured ceiling:
      generate_measured_pace_docs.py' (from the repo root) and
      commit the result instead. -->
 
-**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 451 RC(s), 3905 task(s), window = every rollup available at render time (v1.27.1 .. v4.0.1). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
+**Per-task wall time (measured):** 5.4–272.3 min, median 18.0 min. Sample: 486 RC(s), 4368 task(s), window = every rollup available at render time (v1.27.1 .. v4.3.11). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
 
-**Composed RC cost (estimate, not measured):** ~162 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
+**Composed RC cost (estimate, not measured):** ~172 min = 1.0×pm bookend + 4.5×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
 
 <!-- MEASURED-PACE-GENERATED:END -->
 
@@ -637,8 +655,8 @@ Three things are true of the whole set and are therefore not repeated per row:
 | Key | Default | What it controls |
 |---|---|---|
 | `dev_tree_path` |  | Install-wide fallback dev tree. Per-project dev trees live in each `project.cfg`; empty is normal and is not an error. |
-| `tmp_root` | `/tmp` | Base directory for all framework temp space. Everything transient derives from it. |
-| `tmp_subdir` | `pgai_kanban_tmp` | The framework's subdirectory under `tmp_root`. Full temp path is the two joined. |
+| `tmp_root` | `/tmp` | Base directory for all framework temp space. Everything transient derives from it. `~` or `~/...` is your home directory; any other relative path is taken from the folder that holds `kanban.cfg`. |
+| `tmp_subdir` | `pgai_kanban_tmp` | The framework's subdirectory under `tmp_root`. Full temp path is the two joined. It is the temp root, private to the user the kanban runs as: created mode 0700; an existing one of that user that others can read is made 0700 on the next run of any kanban command; one owned by another user is refused with one line naming it, so a second user on the same host needs a `tmp_root` of their own. A temp root this user cannot write draws an install warning, and every wake refuses to dispatch (`wake.temp_root_unwritable`, one operator-inbox entry; `why.sh` reports HALTED) until it can. |
 | `worktree_base` |  | Absolute parent directory for task worktrees, one folder per project: a task's worktree is `<worktree_base>/<project>/<task id>`. Empty means `<tmp_root>/<tmp_subdir>/projects/<project>/worktrees/<task id>`; the `PGAI_WORKTREE_BASE` environment variable overrides both, with the same `<base>/<project>/<task id>` layout. A worktree at `<base>/<task id>`, without the project folder, is still found for teardown and by `reset.sh`. |
 | `cleanup_retention_days` | `30` | Deprecated spelling of `[cleanup] retention_days`, still found in older `kanban.cfg` files. `cleanup.sh` falls back to it only when `[cleanup] retention_days` is absent or blank, and whenever the line is present it prints one warning naming the edit that retires it. Move the value to `[cleanup] retention_days` and delete this line. |
 
@@ -650,8 +668,8 @@ Three things are true of the whole set and are therefore not repeated per row:
 | `available` | `claude codex` | The providers `install.sh` and `upgrade.sh` walk when deploying the agent definitions under `subagents/` and the shipped skills. Nothing is deployed for a provider unless its `--add-claude-agents` / `--add-codex-agents` (or `--add-<provider>-skills`) flag is passed, and a flag deploys its provider even when this list does not name it, with a notice. A provider whose CLI is not on PATH is skipped with a log line, never an error. |
 | `ai_auth_mode` | `oauth` | `oauth` uses Claude Code credentials; `apikey` expects a key in `secrets`. |
 | `llm_effort` |  | Global reasoning-effort level passed to the provider CLI. Absent means no effort flag is passed and the provider's own default applies. |
-| `prompt_files` | `true` | How the wake delivers each dispatch prompt. `true` writes it as files under the task's `logs/` folder, which the role agent reads itself; `false` restores delivery in argv. An empty value reads as `true`; any other value logs one WARNING per wake batch and reads as `true`. See `docs/OPERATIONS.md`, "How a dispatch delivers its prompt". |
-| `stack_in_system_prompt` | `false` | Whether the role agent gets its governance stack in its system prompt. `true` makes the Claude provider write it to `<task dir>/logs/governance-stack.md` and pass it with `--append-subagent-system-prompt-file`, so it reaches every subagent the call starts; the Codex provider ignores it. Run `scripts/canary-subagent-prompt.sh` before turning it on and after every `claude update`. An empty value reads as `false`; any other value logs one WARNING per wake batch and reads as `false`. See `docs/OPERATIONS.md`, "The governance stack in the system prompt". |
+| `prompt_files` | `true` | How the wake delivers each dispatch prompt. `true` writes it as files under the task's `logs/` folder, which the role agent reads itself; `false` restores delivery in argv. An empty value reads as `true`; any other value is refused at config load and the wake stops until it is fixed. See `docs/OPERATIONS.md`, "How a dispatch delivers its prompt". |
+| `stack_in_system_prompt` | `false` | Whether the role agent gets its governance stack in its system prompt. `true` makes the Claude provider write it to `<task dir>/logs/governance-stack.md` and pass it with `--append-subagent-system-prompt-file`, so it reaches every subagent the call starts; the Codex provider ignores it. Run `scripts/canary-subagent-prompt.sh` before turning it on and after every `claude update`. An empty value reads as `false`; any other value is refused at config load and the wake stops until it is fixed. See `docs/OPERATIONS.md`, "The governance stack in the system prompt". |
 
 An older `kanban.cfg` may still carry an `initial = claude` line in this
 section, written there by an earlier template. It is a retired key: nothing
@@ -679,9 +697,9 @@ carries.
 | `dashboard_status_glyph` | `■` | Marker character for status tags. Must be exactly one visible character; a multi-character value is rejected non-zero, naming the key. |
 | `session_name` | `pgai-kanban-dashboard` | tmux session name the dashboard is created under and killed by. |
 | `refresh_seconds` | `5` | Seconds between dashboard pane refreshes. |
-| `color_done` | `green` | tmux colour for DONE status text in the queue and progress panes. |
-| `color_working` | `yellow` | tmux colour for WORKING status text. |
-| `color_blocked` | `red` | tmux colour for BLOCKED status text. |
+| `color_done` | `green` | tmux colour for DONE status text in the queue and progress panes, and for done, wont-do and duplicate rows in the board columns and the legend. |
+| `color_working` | `yellow` | tmux colour for WORKING status text, and for running rows in the board columns and the legend. |
+| `color_blocked` | `red` | tmux colour for BLOCKED status text, and for blocked rows in the board columns and the legend. |
 | `color_waiting` | `yellow` | tmux colour for WAITING status text. |
 | `color_label` | `cyan` | tmux colour for pane labels and headings. |
 | `color_dim` | `white` | tmux colour for de-emphasised text. |
@@ -703,7 +721,7 @@ configured limits, not measurements.
 | `max_task_seconds` | `5400` | Hard wall-clock cap on one agent run. `0` disables. |
 | `kill_grace_seconds` | `30` | Seconds between SIGTERM and SIGKILL when the per-task cap fires. |
 | `pause_between_tasks` | `5` | Sleep between consecutive tasks in one firing, so a SIGTERM lands between tasks rather than mid-task. |
-| `stop_on_blocked` | `false` | `false`: a task that finishes `BLOCKED` parks only itself — its dependants wait and the batch continues with the next independent task. `true` restores the stop-the-batch behaviour: the project's batch ends at that task. |
+| `stop_on_blocked` | `false` | `false`: a task that finishes `BLOCKED` parks only itself — its dependants wait and the batch continues with the next independent task. `true` restores the stop-the-batch behaviour: the project's batch ends at that task. Any other value refuses at load time. |
 | `stop_file` | `<kanban root>/STOP` | Touch this path to stop every running wake batch (all agents, all projects) at its next task boundary; the in-flight task finishes. Persists until you remove it; no batch dispatches while it exists. With neither this key nor `STOP_FILE` set, the old place `${PGAI_AGENT_KANBAN_TEMP_DIR}/wakeup/stop` stops dispatch too; a value set here or in `STOP_FILE` is the only path read. |
 | `pm_max_tasks` | `15` | Ceiling on tasks PM generates from one requirements doc. |
 | `transient_retry_cap` | `3` | Ceiling on the durable transient-retry record before a task is blocked needing a human. |
@@ -800,6 +818,7 @@ lists before you set or keep one.
 | `tester` |  | Model for TESTER tasks. |
 | `cm` |  | Model for CM tasks. |
 | `po` |  | Model for PO tasks. |
+| `summary` |  | Model of each one-line summary `project-summary.sh --llm` makes. Not a role and no environment override; empty means `default` above, and with both empty no model option is passed and the CLI chooses. A small model is enough. |
 
 #### `[models.codex]`
 
@@ -812,6 +831,7 @@ lists before you set or keep one.
 | `tester` |  | Model for TESTER tasks. |
 | `cm` |  | Model for CM tasks. |
 | `po` |  | Model for PO tasks. |
+| `summary` |  | Model of each one-line summary `project-summary.sh --llm` makes, as in `[models.claude]`; empty means `default` above. |
 
 #### Keys in kanban.cfg read by their owning component
 
@@ -846,6 +866,22 @@ they are documented in full.
   (error key `safe_overwrite.invalid_crontab_backups_keep`) before any backup
   is written or deleted, and the crontab is left unchanged. Kanban-wide only.
   Owned by `kanban.cfg_example`'s `[install]` block.
+- `[install]` `pseudocron_backups_keep` — how many `pseudocron.cfg` backups
+  (`$HOME/.pseudocron.cfg.before-install-YYYYMMDD-HHMMSS.bak`)
+  `install-pseudocron.sh` keeps, counted apart from the crontab backups; older
+  ones are deleted, and copies you renamed by hand are never touched.
+  Accepted: a whole number of 1 or more. Default `10` when absent or blank.
+  Any other value is refused (error key
+  `install_pseudocron.invalid_pseudocron_backups_keep`) and `pseudocron.cfg`
+  is left unchanged. Kanban-wide only. Owned by `kanban.cfg_example`'s
+  `[install]` block.
+- `[install]` `upgrade_backups_keep` — how many pre-upgrade backup tarballs of
+  this root (`$HOME/pgai-kanban-backup-YYYYMMDD-HHMMSS.tar.gz`) `upgrade.sh`
+  keeps once it has stamped `VERSION`; older ones are deleted. Accepted: a
+  whole number of 1 or more. Default `3` when absent or blank. Any other value
+  is refused (error key `upgrade.invalid_upgrade_backups_keep`), no tarball is
+  deleted, and the upgrade still finishes. Kanban-wide only. Owned by
+  `kanban.cfg_example`'s `[install]` block.
 - `[codegraph]` `enabled`, `min_coverage_pct`, `dispatch_build_seconds`,
   `map_budget_lines`, `pack_budget_lines`, `doc_list_budget_lines`,
   `doc_links`, `doc_paths` and `doc_exclude` — the code graph, the index of
@@ -886,7 +922,7 @@ Identity and git lane, the project section:
 | Key | Default | What it sets |
 |---|---|---|
 | project_name | *(the project's name)* | The project's own name; matches its directory under `projects/`. |
-| workflow_type | release | Any registered ready workflow plugin type — `release`, `document` and `testing-only` ship (section 3). |
+| workflow_type | release | Any registered ready workflow plugin type — `release`, `document`, `testing-only` and `feature` ship (section 3). |
 | dev_tree_path | *(empty)* | Local git dev tree. May be empty for a document-workflow project with no repo. |
 | git_repo_url | *(empty)* | The remote the project's releases go to. |
 | git_remote_name | origin | The git remote this project's releases talk to: CM's open, ship, cancel and unwind steps, `init-project-git-repo.sh` and the push-lag checks all use it. Blank or absent means `origin`. Letters, digits, `.`, `_` and `-` only, starting with a letter or digit; anything else is refused, naming the key. The manual `cm/finalize-release.sh` reads it too, but lets the `GIT_REMOTE_NAME` environment variable override it for one run. |
@@ -988,7 +1024,10 @@ scripts/add-project.sh --project my-app
 ```
 
 Registers a `projects/<name>/` directory that already exists (e.g. restored
-from backup) into projects.cfg without recreating its contents.
+from backup) into projects.cfg without recreating its contents. For a
+project already registered, `--priority N` and `--color '#RRGGBB'` change
+its priority and color; with every given value already in place it prints
+`nothing to do`.
 
 Inside the project directory it writes at most three files, and never
 touches a `project.cfg` or `README.md` that exists. If the directory has no
@@ -1036,10 +1075,12 @@ everything: project.cfg (ceilings included), queues, intake files,
 release-state, logs. Import is the sanctioned restore path — an imported
 project resumes where it left off. `dev_tree_path` and `git_repo_url` are kept
 when the recorded dev tree is a git checkout on the importing host; otherwise
-both are blanked, and a `NOTICE:` says why. A project whose workflow needs a
-repository does not run while its `dev_tree_path` is blank: no wake runs its
-tasks, and `why.sh` reports it `HALTED` for the missing dev tree, until you set the
-key to its checkout. `--register` adds it to
+both are blanked, and a `NOTICE:` says why. They are also blanked when another
+project registered in the importing root, parked or not, names that checkout,
+unless the import restores a still-registered project under its own name. A
+project whose workflow needs a repository does not run while its
+`dev_tree_path` is blank: no wake runs its tasks, and `why.sh` reports it
+`HALTED` for the missing dev tree, until you set the key to its checkout. `--register` adds it to
 `projects.cfg` in the same step. Without the flag, import extracts the
 project and prints a `NOTICE:` naming `projects.cfg` and the entry to add
 by hand, built exactly as `--register` would append it: a
@@ -1138,6 +1179,20 @@ a report under `projects/<name>/artifacts/`; TESTER files any findings as
 bugs on the target project's own lane. The worked example is
 `demos/testing-only-demo/README.md`.
 
+### 3.4 feature — work on one shared branch, no release
+
+For work that collects on a branch of its own instead of shipping as a
+release. The requirement names that shared branch in its `## Source
+Branch`, and PM decomposes it into tickets for CODER, WRITER and TESTER;
+no CM task is created. The first ticket cuts the shared branch from its
+parent. Every work ticket then branches from the shared branch in its own
+read-write worktree and merges back into it, and a TESTER ticket verifies
+the branch when `## Test Required` is true. Versions are semver. Finalize
+is by report: no release candidate is opened, no tag is made,
+`release-state.md` is never written, and the requirement closes once every
+ticket citing it is finished. The capability flags are in
+[ARCHITECTURE.md, "Shipped plugins"](ARCHITECTURE.md#shipped-plugins).
+
 ---
 
 ## 4. The Agents
@@ -1172,9 +1227,10 @@ in strict order: **bugs first, then priorities, then requirements** — and
 does exactly one thing per iteration. An Active RC or a HALT blocks intake
 processing entirely (one RC at a time).
 
-All intake files: `chmod 644`, and discovery only handles files whose body
-contains `## Status: open` (bugs/priorities) or an unprocessed
-requirements doc with a target version above Last Released.
+All intake files: `chmod 644`. Discovery handles a bug or priority whose
+`## Status` is `open` — on the heading line or the line below it — or
+absent, and an unprocessed requirements doc with a target version above
+Last Released.
 
 **Dropping a file: one command.** `intake.sh` deposits a staged file into the
 right directory, routed by its name, with mode 644 set for you. It replaces the
@@ -1195,8 +1251,15 @@ or an archived bug, is deposited under the next free number, with its title and
 is refused, as is a name intake cannot route or that breaks the filename rules.
 A refusal copies nothing.
 
-`intake.sh` does **NOT** validate the file's contents: a malformed file still
-lands, and the discovery pipeline checks it afterwards. The full rules,
+`intake.sh` checks neither a file's headings nor the shape of its body: a file
+missing a section still lands, and the discovery pipeline checks it afterwards.
+It reads the contents for three refusals, each before anything is written: a
+`BUG-*` draft that reports the same defect as a live bug or copies a closed
+bug's file (exit 5, naming that bug); a requirements file whose
+`## Target Version` names a different version from its file name (exit 2); and,
+on a semver project, a requirements version that is released (at or below the
+last release, or the Active RC while one is open) or taken by another
+requirements file (exit 2). The full rules,
 refusals and exit codes are in the
 [intake section of docs/operator-commands.md](docs/operator-commands.md#intake--drop-an-intake-file-into-a-project-routed-by-filename).
 
@@ -1204,7 +1267,8 @@ refusals and exit codes are in the
 
 ```
 Location:  projects/<name>/bugs/
-Filename:  BUG-NNNN-short-slug.md        (regex: ^BUG-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$)
+Filename:  BUG-NNNN-short-slug.md        (regex: ^BUG-([0-9]{4}|[1-9][0-9]{4,5})(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$)
+Number:    zero-padded to four digits below 10000 (e.g. BUG-0042); five or six digits, no leading zero, up to BUG-999999
 ```
 
 Body: `## Status: open`, a summary, severity, the required fix, and —
@@ -1228,7 +1292,8 @@ patch version, except that with `deferred_bugs = true` the bugs at or below
 ```
 Location:  projects/<name>/priority/
 Filename:  PRIORITY-NNNN-short-slug.md  (date segment optional: PRIORITY-NNNN-YYYYMMDD-slug.md also accepted)
-           (regex: ^PRIORITY-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$ — date is optional, not required)
+           (regex: ^PRIORITY-([0-9]{4}|[1-9][0-9]{4,5})(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$ — date is optional, not required)
+Number:    the same rule as bugs, e.g. PRIORITY-0042 below 10000, PRIORITY-10000 up to PRIORITY-999999
 ```
 
 Operator-initiated improvements that aren't defects. Same body shape as
@@ -1361,13 +1426,14 @@ replacing the old `touch $KANBAN_ROOT/HALT` / `rm $KANBAN_ROOT/HALT` workflow. I
 you prefer, the underlying file mechanism still works
 (`touch $KANBAN_ROOT/HALT`), but the commands are the supported path.
 
-**`halt.sh` / `unhalt.sh` are unchanged** and remain per-project: both require
-`--project` and act only on `projects/<name>/HALT`. There is no `--global` mode
+**`halt.sh` / `unhalt.sh` are unchanged** and remain per-project: both take
+`--project`, falling back to `$PGAI_PROJECT_NAME`, and act only on
+`projects/<name>/HALT`. There is no `--global` mode
 on `halt.sh`; the global pair above is its own command for that reason.
 
 > **`halt-after.sh` has no global mode.** It arms one project's HALT-AFTER
-> (Section 8). A HALT-AFTER file written by hand at the kanban root is still
-> honoured; Section 8, "Scope", says how.
+> (Section 8). A HALT-AFTER file written by hand at the kanban root is
+> ignored; Section 8, "Scope", says how.
 
 ### 7.1 When OVERWATCH clears a halt for you
 
@@ -1424,14 +1490,13 @@ touch            .../HALT-AFTER                             # empty = rc
 
 Valid tokens: `rc`, `rc:vX.Y.Z`, `pm`, `coder`, `writer`, `tester`, `cm`.
 Scope: `projects/<name>/HALT-AFTER` drains on that project alone and
-promotes to that project's `HALT`. `$KANBAN_ROOT/HALT-AFTER`, which
-`halt-after.sh` never writes, is judged on every project `projects.cfg` leaves
-enabled, each on its own tasks and `release-state.md`: a role token drains
-when its condition holds in every project, and `rc` or `rc:vX.Y.Z` when no
-project has an RC open (no version is compared, and a bare `rc` is never
-rewritten). It then promotes to `$KANBAN_ROOT/HALT`, stopping every
-project. Invalid tokens are warned about and ignored — the system never
-silently halts on a typo.
+promotes to that project's `HALT`. HALT-AFTER is for one project: a
+`$KANBAN_ROOT/HALT-AFTER`, which `halt-after.sh` never writes, is ignored.
+It stops nothing and the kanban never removes it; the wake log warns once a
+batch and the attention pane shows the same warning, naming
+`halt-after.sh --project NAME` and `halt-global.sh`. Remove it yourself.
+Invalid tokens are warned about and ignored — the system never silently
+halts on a typo.
 
 Semantics:
 
@@ -1460,9 +1525,10 @@ fixed and encoded verbatim in the dispatcher's own header
 - **Assume intent.** The scripts exist so the operator does not have to
   open many files and flip checkboxes, statuses, and blockers by hand.
 - **Refuse only filesystem races.** A task an agent currently holds
-  (WORKING state) and an ambiguous key (zero matches or multiple matches
-  in the project tree) are the only two refusals. Everything else that
-  might be unwise gets a one-line warning and proceeds.
+  (WORKING state), a stale worktree left by a prior run (without
+  `--force`), and a key with zero matches or multiple matches in the
+  project tree are the only refusals. Everything else that might be
+  unwise gets a one-line warning and proceeds.
 - **No confirmation prompts.** The command is the confirmation.
 - **No cascades.** Each reset touches its own artifact only. Resetting a
   task does not reset sibling tasks, dependent tasks, or any other kanban
@@ -1542,10 +1608,10 @@ Refusal mode: a WORKING task refuses with exit code 2 (an agent holds it —
 wait or investigate). A stale worktree (registration or on-disk path left
 by a prior run) also refuses with exit code 2, printing the three-command
 manual removal recipe to stderr. Re-run with `--force` to clear the
-corpse automatically in one call. An ambiguous key (zero or multiple
-matches) refuses with exit code 1, listing the directory searched or the
-candidate matches. Warning-and-proceed: a feature branch already merged
-into the active RC warns loudly (re-running produces a second merge
+corpse automatically in one call. A key with multiple matches refuses
+with exit code 2, listing the candidate matches; a key with no match exits
+3, naming the directory searched. Warning-and-proceed: a feature branch
+already merged into the active RC warns loudly (re-running produces a second merge
 commit) and proceeds. If `--force` cannot remove the stale path because
 it is an active mount target, it aborts with exit code 4 (the mount is
 named in stderr; no partial cleanup occurs).
@@ -1575,15 +1641,19 @@ scripts/reset.sh --project my-app --key PRIORITY-0123   # example key
 scripts/reset.sh --project my-app --key v0.1.2
 ```
 
-A bug or priority key performs exactly two writes: the item's
-`## Status` back to `open`, and its backlog-cache marker back to `[ ]` in
-`bug_backlog.md` / `priority_backlog.md`. Nothing else in the project tree
-is modified — discovery will bundle the item again on the next idle tick.
+A bug or priority key sets the item's `## Status` back to `open` and its
+backlog-cache marker back to `[ ]` in `bug_backlog.md` /
+`priority_backlog.md`. A `## Fixed In` that holds a version, as on a bug at
+`done`, is emptied in the same write (the heading stays), so the release that
+fixes it again records its own. An item that was at `needs-operator` also has
+its open operator-inbox entries closed. Discovery bundles the item again on
+the next idle tick.
 
-A requirement key (a version or other string) performs three writes:
-`## Status` back to `ready`,
-the PM task's marker flipped to `[ ]` in `pm_backlog.md`, **and the PM
-materializer's idempotence hash-marker cleared.** The third step is the
+A requirement key (a version or other string) sets `## Status` to `open`
+and `## PM Task` to `none` in one write, **and clears the PM materializer's
+idempotence hash-marker** from the artifacts of the PM task the file named.
+`pm_backlog.md` is not touched: the next discovery pass makes a new PM ticket
+for the requirement. Clearing the marker is the
 headline behavior — the PM materializer keys idempotence on a sentinel
 file under the PM task's `artifacts/`, not on the requirements file's
 status, so without clearing the marker PM skips a "reset" requirement
@@ -1650,27 +1720,80 @@ is breakage (syntax/compile) or a test failure — never a lint.
 ```bash
 KANBAN_ROOT="$HOME/pgai_agent_kanban"         # the default install root
 DEV_TREE="$HOME/develop/pgai-agent-kanban"    # the checkout from 1.1
-"$KANBAN_ROOT/scripts/halt-global.sh"         # or HALT-AFTER and wait
+"$KANBAN_ROOT/scripts/halt-global.sh"         # or halt-after.sh per project and wait
 "$KANBAN_ROOT/scripts/dashboard/kill.sh"
 git -C "$DEV_TREE" pull
-"$KANBAN_ROOT/scripts/upgrade.sh" --dev-tree "$DEV_TREE"  # refuses an older checkout, backs up, installs it
+"$KANBAN_ROOT/scripts/upgrade.sh" --dev-tree "$DEV_TREE" --force  # refuses an older checkout, backs up, installs it
 "$KANBAN_ROOT/scripts/unhalt-global.sh"
 "$KANBAN_ROOT/scripts/dashboard/create.sh"
 ```
 
 Every command uses the installed copy, so the recipe runs from any directory.
+If a wake is still running when the deposit starts, `upgrade.sh` names its
+project, task and pid in a warning on stderr and goes on without waiting.
 `--dev-tree` names the checkout because a default install leaves
 `[paths] dev_tree_path` empty; set that key, or `PGAI_DEV_TREE_PATH`, and
 the flag can be dropped.
+
+`--force` overwrites every shipped file whose installed copy differs, a role
+file you edited included (the pre-upgrade tarball keeps the old copies; the
+summary's `Overwritten:` line names the list of them), and moves files the
+release does not ship out of the directories it deposits into, to
+`retired/<UTC timestamp>/`. Without `--force` the upgrade asks per item in a
+terminal and, with no terminal, stops with `upgrade.partial-deposit` before
+changing `VERSION`.
+
+<a id="settings-are-read-more-strictly"></a>
+**Settings are read more strictly.** After v4.0.1 the settings below came
+to accept exactly `true` or `false`. A spelling that worked before —
+`True`, `yes`, `on`, `no`, `False` — is now reported in the logs and gets
+the reading in the table. An empty value or an absent key still reads as
+the default. The upgrade corrects no value in your files, so check them when
+you upgrade from v4.0.1 or an older version:
+
+| Setting | What a word other than `true` or `false` does now |
+|---|---|
+| `projects.cfg`: `enabled` | The project is off. `True` ran it before. |
+| `project.cfg [project] push_to_remote` | Nothing is pushed. `True`, `on` and `yes` pushed before. |
+| `project.cfg [hooks] cm_release_<phase>_hook_required` | Counts as `true`, also for `no` and `False`: a release with no such hook halts. |
+| `project.cfg [hooks] allow_in_repo_hooks` | Counts as `false`: hooks in the project's repository do not run. `True` ran them before. |
+| `kanban.cfg [api] localhost_only` | Counts as `true`: with `no`, `off` or `0` the API answered other machines before, and now it does not. |
+| `kanban.cfg [providers] llm_thinking_enabled`, `prompt_files`, `stack_in_system_prompt`; `[dashboard] redraw_on_change` | Every wake stops until it is corrected. Before, a warning came and the default was used. |
+| `kanban.cfg [wake] stop_on_blocked` | Every wake stops until it is corrected. Before, it read as `false`. |
+| `kanban.cfg` or `project.cfg [codegraph] doc_links` | A warning, and the default `true`. `False` turned the doc links off before. |
+| `project.cfg [project] verify_project` | Counts as `true`, as before, now with an error: OVERWATCH keeps checking the project README. |
+| `project.cfg [debug] verbose_mode` | Counts as `false`, as before, now with an error: debug output stays off. |
+| `project.cfg [training] reasoning_trace` | Counts as `false`, as before, now with an error: no task notes are written. |
+| `kanban.cfg [release] scripted_cm` | Counts as `false`, as before, now with an error: every CM task goes to the agent. |
+
+This command finds such words. It only reads: it prints each line that holds
+another word, with its file and line number, prints nothing when all is well,
+and exits 0. Write `true` or `false` on each line it prints.
+
+<!-- doc-lint: skip — reads the settings files of a live install at its kanban root; proven against a scratch root -->
+```bash
+cd "${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+KEYS='push_to_remote|verify_project|allow_in_repo_hooks|cm_release_[a-z_]*_hook_required|localhost_only|scripted_cm|llm_thinking_enabled|prompt_files|stack_in_system_prompt|redraw_on_change|doc_links|stop_on_blocked|verbose_mode|reasoning_trace'
+{ grep -HnE '^[[:space:]]*enabled[[:space:]]*[=:]' projects.cfg
+  grep -sHnE "^[[:space:]]*($KEYS)[[:space:]]*[=:]" kanban.cfg projects/*/project.cfg projects/*/PROJECT.cfg
+} | grep -vE '^[^:]*:[0-9]+:[^=:]*[=:][[:space:]]*(true|false)?([[:space:]]+[#;].*)?[[:space:]]*$' || true
+```
 
 **The pre-upgrade backup.** Before it deposits anything, `upgrade.sh` writes
 a tarball of the whole kanban root to
 `$HOME/pgai-kanban-backup-YYYYMMDD-HHMMSS.tar.gz`. It leaves out `logs/`,
 `locks/`, `__pycache__` and `*.lock` files, includes `secrets`, and is
-created mode 600. A failed upgrade prints its path and the restore command,
-`tar -xzf <tarball> -C "$(dirname "$KANBAN_ROOT")"`. Pass `--no-backup` to
+created mode 600. An upgrade that fails once the deposit has started keeps
+it and prints its path and the restore command,
+`tar -xzf <tarball> -C "$(dirname "$KANBAN_ROOT")"`. A run that ends before
+the deposit (the installed version, an older one, a tag that does not exist)
+has changed nothing: it removes the tarball it made and says so in one line.
+Pass `--no-backup` to
 skip it (not recommended): the upgrade then warns that no recovery tarball
-will be available.
+will be available. Once an upgrade has stamped `VERSION` it keeps only the
+newest `[install] upgrade_backups_keep` (default `3`) of this root's tarballs
+and deletes the older ones; a failed upgrade prunes none, and another root's
+tarballs and copies you renamed by hand are never touched.
 
 **Targeting a specific version (forward-only).** Like `install.sh`,
 `upgrade.sh` takes an optional positional version argument to upgrade *to* a
@@ -1735,7 +1858,8 @@ release tag `git describe` reaches.
   release you already run works as before.
 - **Either version unknown or not `vX.Y.Z`-shaped** (no installed `VERSION`,
   or a dev tree with no `VERSION` file and no reachable release tag) — the
-  upgrade proceeds with a warning.
+  upgrade proceeds with a warning. A branch prefix (`ai_v2.2.0`) on either
+  version is read off first, so it is compared as `v2.2.0`.
 
 Both phases run the check, so it holds even when the dev tree's own
 `upgrade.sh` is an older release that lacks it.
@@ -1767,8 +1891,8 @@ The handoff protocol is versioned (`--phase2-protocol 1`) and
 fail-loud: a broken new script (syntax error), a dev-tree script
 that lacks `--phase2` support (an older script, or a downgrade), or a
 phase-2 side that rejects the protocol number all cause phase 1 to
-exit non-zero **before anything is deposited**. Your pre-upgrade
-backup is untouched in every failure path.
+exit non-zero **before anything is deposited**. Nothing has changed,
+so the run removes the pre-upgrade backup it made and says so.
 
 **Retirement step (graveyard).** After the deposit, `upgrade.sh` runs a
 **retirement** step that moves obsolete managed files out of the live tree
@@ -1804,14 +1928,21 @@ older release, or an older checkout deployed by mistake, left behind.
   `$KANBAN_ROOT/retired/<UTC-ts>/<relative-path>`, the same graveyard the
   retirement step uses. Restore it by moving it back.
 
-The summary's `Orphans:` line gives the count. An orphan never fails the
+The summary's `Orphans:` line gives the count, and how many of the moved
+files a scheduler entry still runs. An orphan never fails the
 upgrade. Never scanned or moved: anything outside the deposited directories,
 protected files and `projects/`, Python bytecode caches,
 `scripts/cron-suggested.txt` (generated by `install.sh`), and your own plugin
 directories under `workflows/<name>/` or `templates/project/<name>/` when the
 deposited tree ships no `<name>` there. Any other file you added inside a
 deposited directory, such as a custom script in `scripts/`, is an orphan, and
-`--force` moves it to the graveyard.
+`--force` moves it to the graveyard. Keep scripts of your own in a folder
+outside the deposited directories (`scripts/`, `roles/`, `pm-agent/`,
+`workflows/`, `pgai_agent_kanban/`, `halt_after/`, `templates/`, `demos/`,
+`config/`, `read-order/` and `docs/`) and schedule them from there: a script
+left inside one that `pseudocron.cfg` or your crontab still runs is reported
+as `Scheduled orphan`, naming the entry's file and line, and moved by
+`--force`.
 
 **Project README template notice.** When a release changes
 `templates/project/README-TEMPLATE.md`, upgrade prints one `Seeded templates:`
@@ -1831,7 +1962,7 @@ check it again (`docs/OPERATIONS.md`, "The project README").
 The phase-1 bootstrap refuses to hand off when the dev-tree
 `upgrade.sh` fails one of its probes. You will see one of these error
 lines on stderr and a non-zero exit, and **no deposit will have
-happened** (your pre-upgrade backup is intact):
+happened** (the run removes the pre-upgrade backup it made and says so):
 
 ```
 [upgrade] Dev-tree upgrade.sh not found: <dev_tree>/team/scripts/upgrade.sh
@@ -1841,13 +1972,13 @@ happened** (your pre-upgrade backup is intact):
 ```
 [upgrade] Dev-tree upgrade.sh failed bash -n syntax check:
 <syntax error output>
-[upgrade] Nothing has been deposited.  Your pre-upgrade backup is still intact.
+[upgrade] Nothing has been deposited.
 [upgrade] Manual bootstrap: cp <dev_tree>/team/scripts/upgrade.sh scripts/ then retry
 ```
 
 ```
 [upgrade] Dev-tree upgrade.sh does not appear to support --phase2 (it may be an older script or a downgrade).
-[upgrade] Nothing has been deposited.  Your pre-upgrade backup is still intact.
+[upgrade] Nothing has been deposited.
 [upgrade] Manual bootstrap: cp <dev_tree>/team/scripts/upgrade.sh scripts/ then retry
 ```
 

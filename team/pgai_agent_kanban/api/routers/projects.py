@@ -11,7 +11,7 @@ per-agent queue counts.
 Response shape (HTTP 200):
   {
     "name":           str,           # project name
-    "workflow_type":  str,           # release | document | testing-only: a workflows/ plugin (from project.cfg)
+    "workflow_type":  str,           # workflows/ plugin from project.cfg: release | document | testing-only | feature
     "branch_prefix":  str,           # e.g. "ai_" or "" (from project.cfg)
     "dev_tree_path":  str,           # absolute path to the git checkout (from project.cfg)
     "git_repo":       str,           # remote URL (from project.cfg; never redacted)
@@ -33,7 +33,7 @@ Response shape (HTTP 200):
   }
 
 HTTP 404 when the project name is not registered:
-  {"error": "project not found", "name": "<requested name>"}
+  {"error": "project not found", "name": "<requested name>", "warnings": [...]}
 
 Constraints:
   - Read-only; no mutations.
@@ -49,11 +49,11 @@ Constraints:
     project, from
     pgai_agent_kanban.dashboard.halt_state.effective_halt_flag_and_text:
     halt is true for a project HALT or the kanban-wide HALT, which halts
-    every project; under the kanban-wide HALT a draining project's
-    halt_text is "HALT, HALT-AFTER <event>". With no kanban-wide HALT, a
-    project HALT-AFTER -- or, with no project sentinel, a kanban-wide
-    HALT-AFTER -- sets halt_text to "HALT-AFTER <event>" and leaves halt
-    false (the chain keeps running while it drains).
+    every project; under either HALT a pending project HALT-AFTER is named
+    too: halt_text is "HALT, HALT-AFTER <event>". With no HALT, a project
+    HALT-AFTER sets halt_text to "HALT-AFTER <event>" and leaves halt false
+    (the chain keeps running while it drains). A HALT-AFTER at the kanban
+    root is ignored: HALT-AFTER is for one project.
   - color is pgai_agent_kanban.ops.projects.project_color, the rule
     projects_cfg_color applies and GET /board shares: the explicit
     dashboard_color, else the default-palette entry at the project's
@@ -118,35 +118,35 @@ _AGENT_ROLES = ["pm", "coder", "writer", "tester", "cm"]
 # ---------------------------------------------------------------------------
 
 
-def _read_project_cfg(project_dir: pathlib.Path) -> ini.IniParser | None:
-    """Return the parsed project.cfg in *project_dir*.
+def _read_project_cfg(project_dir: pathlib.Path) -> tuple[pathlib.Path | None, str | None]:
+    """Return the project.cfg of *project_dir* and a warning naming its fault.
 
-    Returns None when project.cfg is absent or unreadable.
-    Accepts both project.cfg (INI-format) and PROJECT.cfg (legacy fallback).
+    The path is None when there is no config file; the fields read from it
+    (workflow_type, dev_tree_path, git_repo) then read as their defaults.
+    Every key is read line by line (:func:`_cfg_get`), as the bash scripts
+    read it, so a line that is not a setting, a key written twice or a byte
+    that is not UTF-8 costs no other setting; the warning names the file and
+    that fault (:func:`ini.fault_notice`), and is None for a file without
+    one. Accepts both project.cfg (INI-format) and PROJECT.cfg (legacy
+    fallback).
     """
     for cfg_name in ("project.cfg", "PROJECT.cfg"):
         cfg_path = project_dir / cfg_name
         if cfg_path.is_file():
-            try:
-                return ini.load(cfg_path)
-            except ini.IniError:
-                return None
-    return None
+            return cfg_path, ini.fault_notice(cfg_path)
+    return None, None
 
 
 def _cfg_get(
-    parser: ini.IniParser | None,
+    cfg_path: pathlib.Path | None,
     section: str,
     key: str,
     fallback: str = "",
 ) -> str:
-    """Read a key from the parsed config, returning fallback on any failure."""
-    if parser is None:
+    """Read ``[section] key`` from *cfg_path*, *fallback* when there is no file or no value."""
+    if cfg_path is None:
         return fallback
-    try:
-        return parser.get(section, key).strip()
-    except (ini.NoSectionError, ini.NoOptionError):
-        return fallback
+    return ini.get_value(cfg_path, section, key, default=fallback)
 
 
 def _resolve_ceilings(project_dir: pathlib.Path) -> tuple[dict[str, int | None], list[str]]:
@@ -235,7 +235,7 @@ def get_project_metadata(
 
     - ``name``          — project name.
     - ``workflow_type`` — the workflow plugin name under workflows/: release |
-                          document | testing-only (from project.cfg).
+                          document | testing-only | feature (from project.cfg).
     - ``branch_prefix`` — git branch prefix (e.g. "ai_") or "" when empty.
     - ``dev_tree_path`` — absolute path to the git checkout (from project.cfg).
     - ``git_repo``      — remote repository URL (from project.cfg; never redacted).
@@ -255,11 +255,12 @@ def get_project_metadata(
     - ``active_rc``     — vX.Y.Z string from release-state.md ## Active RC;
                           null when absent or sentinel "none".
     - ``halt``          — the dashboard's HALT flag: true for a project HALT,
-                          or for the kanban-wide HALT when the project has no
-                          HALT / HALT-AFTER of its own.
-    - ``halt_text``     — the dashboard's HALT_TEXT: ``""``, ``"HALT"`` or
-                          ``"HALT-AFTER <event>"`` (a draining project, halt
-                          false).
+                          or for the kanban-wide HALT.
+    - ``halt_text``     — the dashboard's HALT_TEXT, naming every stop in
+                          force: ``""``, ``"HALT"``, ``"HALT-AFTER <event>"``
+                          (a draining project, halt false) or
+                          ``"HALT, HALT-AFTER <event>"`` (a project
+                          HALT-AFTER pending under a HALT, halt true).
     - ``queue_counts``  — object keyed by agent role (pm, coder, writer, tester,
                           cm); each value is ``{open, working, done}`` integer counts.
 
@@ -268,13 +269,17 @@ def get_project_metadata(
     - 200 when the project exists.
     - 404 when the project name is not registered, with ``name`` echoed in the body.
     """
+    # The 404 body carries warnings like every other object body.  A
+    # project.cfg with a line that is not a setting, a key written twice or a
+    # byte that is not UTF-8 is still read line by line, and adds one warnings
+    # entry naming the file and the fault (_read_project_cfg).
     kanban_root: pathlib.Path = request.app.state.api_cfg.kanban_root
 
     # Verify the project is registered in projects.cfg.
     registry = _read_projects_registry(kanban_root)
     if name not in registry:
         return JSONResponse(
-            content={"error": "project not found", "name": name},
+            content={"error": "project not found", "name": name, "warnings": warnings},
             status_code=404,
         )
 
@@ -282,11 +287,11 @@ def get_project_metadata(
     project_dir = kanban_root / "projects" / name
 
     # Read project.cfg (optional — some projects have no project.cfg).
-    project_cfg = _read_project_cfg(project_dir)
+    project_cfg, cfg_warning = _read_project_cfg(project_dir)
 
     # --- Core identity fields from project.cfg ---
     workflow_type = _cfg_get(project_cfg, "project", "workflow_type", fallback="release")
-    # The same file _read_project_cfg parsed (project.cfg, else PROJECT.cfg),
+    # The same file _read_project_cfg found (project.cfg, else PROJECT.cfg),
     # read as pp_branch_prefix reads it; a value it refuses reports as "",
     # as an unreadable project.cfg does.
     try:
@@ -340,7 +345,7 @@ def get_project_metadata(
             "halt": halt_flag == "yes",
             "halt_text": halt_text,
             "queue_counts": queue_counts,
-            "warnings": [*warnings, *ceiling_warnings],
+            "warnings": [*warnings, *([cfg_warning] if cfg_warning else []), *ceiling_warnings],
         },
         status_code=200,
     )

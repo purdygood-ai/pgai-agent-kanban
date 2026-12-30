@@ -13,9 +13,13 @@ The canon (exactly one shape per prefix, matching discovery's historical
 
     <PREFIX>-NNNN[-YYYYMMDD]-<slug>.md
 
-  - ``NNNN``     — exactly 4 digits, zero-padded.  Not lexically compared;
-                   every consumer of the numeric field must parse it with
-                   ``int()``.
+  - ``NNNN``     — the number written as ``f"{n:04d}"``: exactly 4 digits,
+                   zero-padded, below 10000; 5 or 6 digits with no leading
+                   zero from 10000 to 999999 (:data:`NUMBER_FIELD`,
+                   :data:`NUMBER_MAX`).  Not lexically compared; every
+                   consumer of the numeric field must parse it with
+                   ``int()``, and ordering is by that number
+                   (:func:`ledger_sort_key`).
   - ``YYYYMMDD`` — optional 8-digit date segment, permitted ONLY immediately
                    after the number (historical compatibility with the
                    dated long form some ledger entries used).
@@ -32,12 +36,14 @@ weak models actually produce:
                          arithmetically poisonous: a lexical comparison of
                          "036" against "0036" sorts backwards.
 
-A third class, **over-padded** (5+ digit numeric field), is diagnosed for
-completeness but has not been observed in production.
+A third class, **over-padded** (5+ digit numeric field that is not the
+number written as ``f"{n:04d}"`` — a leading zero, e.g. ``BUG-00012``, or
+more than six digits), is diagnosed for completeness but has not been
+observed in production.
 
 Which numbers are *taken* is a separate, looser rule than the contract: any
-entry whose name starts with the prefix, a hyphen and exactly four digits
-followed by a non-digit holds that number, whether or not the rest of the
+entry whose name starts with the prefix, a hyphen and a number field
+(:data:`NUMBER_FIELD`) followed by a non-digit holds that number, whether or not the rest of the
 name passes the contract (see :func:`ledger_taken_re`).  A BUG number is
 also taken when an archived bug holds it: the directories whose entries
 count are :func:`ledger_taken_dirs` — the live directory, plus the
@@ -48,6 +54,8 @@ the claim never disagree about the next free number.
 
 Public API
 ----------
+    NUMBER_FIELD                                 the number-field regex (no group)
+    NUMBER_MAX                                   the highest number the field holds
     ledger_filename_re(prefix, ignore_case=True) -> re.Pattern[str]
     ledger_taken_re(prefix)                     -> re.Pattern[str]
     ledger_taken_dirs(dir_path, prefix)          -> list[Path]
@@ -55,6 +63,7 @@ Public API
     next_free_number(dir_path, prefix)           -> int
     build_remedy(name, prefix, dir_path)         -> str
     suggest_valid_name(name, prefix, dir_path)   -> str
+    ledger_sort_key(name)                        -> tuple
 
 Structural guarantee: the filename pattern literal and the "taken" pattern
 for BUG-/PRIORITY- ledger entries each appear in exactly one place — this
@@ -72,7 +81,14 @@ from pathlib import Path
 # Canonical shape components
 # ---------------------------------------------------------------------------
 
-_NUMBER_FIELD = r"[0-9]{4}"
+#: The ledger number field: the number written as ``f"{n:04d}"`` -- four
+#: zero-padded digits below 10000, five or six digits with no leading zero
+#: from 10000 to 999999.  A non-capturing group; every reader of a BUG or
+#: PRIORITY number embeds this one literal rather than restating it.
+NUMBER_FIELD = r"(?:[0-9]{4}|[1-9][0-9]{4,5})"
+#: The highest number :data:`NUMBER_FIELD` holds.
+NUMBER_MAX = 999999
+_NUMBER_FIELD = NUMBER_FIELD
 _DATE_FIELD = r"[0-9]{8}"
 _SLUG_FIELD = r"[a-z0-9][a-z0-9-]*"
 
@@ -122,21 +138,23 @@ def ledger_taken_re(prefix: str) -> re.Pattern[str]:
     """Return the compiled "number taken" regex for a ledger prefix.
 
     A name takes a ledger number when it starts with the prefix, a hyphen,
-    exactly four digits and then a non-digit (or the end of the name).  The
-    rest of the name does not matter: ``BUG-0002-v1.2.3-notes-count.md`` (e.g.)
-    fails :func:`ledger_filename_re` yet still holds 0002, so no numbering
-    helper may hand that number out again.  Exactly four digits
-    keeps malformed shapes from poisoning the high-water mark: a date-first
-    name (``BUG-20260803-001-slug.md``, e.g.) has a fifth digit after the
-    first four, and an under-padded name (``BUG-37-slug.md``, e.g.) has
-    fewer than four, so neither takes a number.
+    a number field (:data:`NUMBER_FIELD`) and then a non-digit (or the end
+    of the name).  The rest of the name does not matter:
+    ``BUG-0002-v1.2.3-notes-count.md`` (e.g.) fails :func:`ledger_filename_re`
+    yet still holds 0002, so no numbering helper may hand that number out
+    again.  The number field keeps malformed shapes from poisoning the
+    high-water mark: a date-first name (``BUG-20260803-001-slug.md``, e.g.)
+    has eight digits, more than the field's six, an over-padded name
+    (``BUG-00012-slug.md``, e.g.) has five digits with a leading zero, and
+    an under-padded name (``BUG-37-slug.md``, e.g.) has fewer than four, so
+    none of them takes a number.
 
     Args:
         prefix: "BUG", "BUG-", "PRIORITY", or "PRIORITY-" (case-insensitive).
 
     Returns:
         A compiled, case-insensitive regex for use with ``.match()``.  Group 1
-        is the four-digit number; parse it with ``int()``.
+        is the number field; parse it with ``int()``.
     """
     prefix_u = re.escape(_normalize_prefix(prefix))
     return re.compile(
@@ -212,7 +230,8 @@ def classify_defect(name: str, prefix: str) -> str | None:
     if re.match(rf"^{prefix_u}-[0-9]{{1,3}}-.+\.md$", name, re.IGNORECASE):
         return DEFECT_UNDER_PADDED
 
-    # over-padded: 5+ digit numeric field.
+    # over-padded: 5+ digit numeric field that the number field refuses (a
+    # leading zero, or more than six digits).
     if re.match(rf"^{prefix_u}-[0-9]{{5,}}(?:-{_DATE_FIELD})?-.+\.md$", name, re.IGNORECASE):
         return DEFECT_OVER_PADDED
 
@@ -224,17 +243,17 @@ def next_free_number(dir_path: str | Path, prefix: str) -> int:
     return the next free sequence number.
 
     A number is taken by the :func:`ledger_taken_re` rule: any entry whose
-    name starts with the prefix, a hyphen, exactly four digits and then a
+    name starts with the prefix, a hyphen, a number field and then a
     non-digit holds that number, whether or not the rest of the name passes
     :func:`ledger_filename_re`.  ``BUG-0002-v1.2.3-notes-count.md`` (e.g.)
     therefore holds 0002, so the remedy never suggests a number a file in
     the directory already carries.  Every directory :func:`ledger_taken_dirs`
     names is scanned, so for a live BUG ledger a number held only by an
     archived bug is taken too.  Date-first, under-padded and
-    over-padded names have no exactly-four-digit field and contribute no
+    over-padded names have no valid number field and contribute no
     number, so they cannot poison the high-water mark.  The atomic BUG-ID
     claim in team/pm-agent/lib/bug_scanner.py applies the same rules, so both
-    return the same next number for the same directory.  The 4-digit field
+    return the same next number for the same directory.  The number field
     is always parsed with ``int()`` (never compared as a string), so "0009"
     and "0036" in the same directory correctly yield 37, not a lexical
     artifact.
@@ -311,8 +330,9 @@ def build_remedy(name: str, prefix: str, dir_path: str | Path) -> str:
 
     if defect == DEFECT_OVER_PADDED:
         return (
-            f"numeric field is not exactly 4 digits (expected "
-            f"{prefix_u}-NNNN-<slug>); next free number is {next_id}."
+            f"numeric field is not four zero-padded digits, or five or six digits "
+            f"with no leading zero (expected {prefix_u}-NNNN-<slug>); next free "
+            f"number is {next_id}."
         )
 
     # DEFECT_MALFORMED or anything unclassified.
@@ -326,7 +346,7 @@ def build_remedy(name: str, prefix: str, dir_path: str | Path) -> str:
 def suggest_valid_name(name: str, prefix: str, dir_path: str | Path) -> str:
     """Return a contract-valid ``<PREFIX>-NNNN-<slug>.md`` name near *name*.
 
-    Keeps the name's own four-digit number when it has one, otherwise uses
+    Keeps the name's own number field (:data:`NUMBER_FIELD`) when it has one, otherwise uses
     :func:`next_free_number` for *dir_path*; the slug is the rest of the name
     (any leading numeric fields dropped) lower-cased, with every run of
     characters outside ``[a-z0-9]`` turned into one hyphen, or ``example``
@@ -348,10 +368,35 @@ def suggest_valid_name(name: str, prefix: str, dir_path: str | Path) -> str:
     stem = name[:-3] if name.lower().endswith(".md") else name
     if stem.upper().startswith(prefix_u + "-"):
         stem = stem[len(prefix_u) + 1 :]
-    m = re.match(r"([0-9]{4})(?:-|$)", stem)
+    m = re.match(rf"({NUMBER_FIELD})(?:-|$)", stem)
     number = int(m.group(1)) if m else 0
     if number == 0:
         number = next_free_number(dir_path, prefix_u)
     words = re.sub(r"^(?:[0-9]+(?:-|$))+", "", stem)
     slug = re.sub(r"[^a-z0-9]+", "-", words.lower()).strip("-") or "example"
     return f"{prefix_u}-{number:04d}-{slug}.md"
+
+
+# A leading "<WORD>-<digits>" identifier, read for ordering only.
+_LEADING_NUMBER_RE = re.compile(r"^([A-Za-z]+)-([0-9]+)(?![0-9])")
+
+
+def ledger_sort_key(name: str) -> tuple:
+    """Return a key that orders ledger file names by their parsed number.
+
+    A name that starts ``<WORD>-<digits>`` (``BUG-10000-x.md``, e.g.) sorts
+    by the word, upper-cased, then by the digits read with ``int()``, then
+    by the whole name, so (e.g.) ``BUG-9999-a.md`` comes before ``BUG-10000-b.md``.
+    Every other name sorts after those, by name.  Four-digit names keep the
+    order their names already had.
+
+    Args:
+        name: Bare filename (a ``Path.name``), valid or not.
+
+    Returns:
+        A tuple safe to compare with any other tuple this function returns.
+    """
+    m = _LEADING_NUMBER_RE.match(name)
+    if m:
+        return (0, m.group(1).upper(), int(m.group(2)), name)
+    return (1, "", 0, name)

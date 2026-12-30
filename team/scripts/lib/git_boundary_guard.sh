@@ -10,11 +10,11 @@
 #
 # What it is: a guard against MISTAKES -- an agent reaching for a remote
 # verb out of habit, by alias, or through a command that contacts a
-# remote internally -- not a security boundary. It fails open when its
-# context is missing (see the decision table below), and a process that
-# calls the real git binary by path, or edits PATH, is not seen at all.
+# remote internally -- not a security boundary. A process that calls the
+# real git binary by path, or edits PATH, is not seen at all; a CM dispatch
+# and an operator's own shell never have the shim on PATH.
 #
-# Remote verbs (the commands refused for a non-CM role):
+# Remote verbs (the commands refused through the shim):
 #   fetch, pull, push, ls-remote, send-pack, fetch-pack,
 #   remote update, remote prune, submodule update,
 #   remote show (without -n), remote add -f / --fetch,
@@ -49,12 +49,14 @@
 #       passed -- global options and all. git accepts a run of global
 #       options before the subcommand (-C <path>, -c <name>=<value>,
 #       --git-dir=<path>, --work-tree=<path>, --namespace=<ns>,
-#       --super-prefix=<path>, --no-pager, --exec-path[=<path>], ...), so
+#       --super-prefix=<path>, --config-env <name>=<envvar>,
+#       --attr-source <tree-ish>, --no-pager, --exec-path[=<path>], ...), so
 #       this function walks leading option-shaped tokens to find the
 #       actual subcommand (fetch, pull, push, status, ...) rather than
 #       assuming it is always [args...]'s first token. Options that take
 #       a separate value token (-C, -c, --exec-path when given as two
-#       words, --git-dir, --work-tree, --namespace, --super-prefix)
+#       words, --git-dir, --work-tree, --namespace, --super-prefix,
+#       --config-env, --attr-source)
 #       consume two tokens each unless their value is attached with "="
 #       (--git-dir=<path> consumes one); every other leading option-shaped
 #       token, recognized boolean or not, consumes exactly one -- an
@@ -69,9 +71,6 @@
 #       - Any other verb (including "no subcommand found" when the scan
 #         runs out of tokens) returns 0 immediately (nothing to enforce)
 #         and records nothing.
-#       - fetch/pull/push under role "cm" (case-insensitive, read from
-#         PGAI_AGENT_ROLE) returns 0 and records nothing -- CM is exactly
-#         the role this boundary exists to let through.
 #       - fetch/pull/push whose destination resolves to a filesystem path
 #         under a fixture-local root -- $PGAI_AGENT_KANBAN_TEMP_DIR
 #         (defaulted by team/scripts/lib/temp.sh's pgai_temp_dir --
@@ -80,9 +79,8 @@
 #         that override says, or $PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT
 #         (see _git_boundary_guard_path_under_temp_root; "that root" below
 #         means any of the three) -- returns 0 and records nothing, for
-#         every role including a
-#         non-CM one. This is the DESTINATION half of the decision, read
-#         before the role check below: a test that creates its own bare
+#         every role and for no role at all. This is the DESTINATION half
+#         of the decision, read before the role: a test that creates its own bare
 #         repository under its own tmp_path and pushes into it is not the
 #         hazard this boundary exists to stop -- see
 #         _git_boundary_guard_is_fixture_local's own header for exactly
@@ -111,38 +109,36 @@
 #         reason (no real git binary available to probe with, permission
 #         denied, not a git repository, ...) stays the original
 #         conservative default regardless of where the repository lives.
-#       - fetch/pull/push under any other determinable role, past the
-#         destination check above, emits the
-#         dual-channel refusal on stderr, appends one evidence record, and
-#         terminates the calling process with exit 1. It never returns in
-#         this case, by design: the caller is a one-shot shim process
-#         invoked once per git command, not the agent's own session, so
-#         exiting here refuses the one command without touching anything
-#         else the agent is doing.
-#       - When the role cannot be determined (PGAI_AGENT_ROLE unset or
-#         empty) or no evidence sink is configured
-#         (PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE unset or empty), the guard
-#         fails OPEN: it returns 0 and lets the caller proceed exactly as
-#         if this file were not on PATH. A guard that hard-refuses on
-#         missing context would wedge unrelated work over a plumbing gap
-#         rather than a real boundary violation. When the role is unknown
-#         but an evidence file IS configured, the attempt is still
-#         recorded (role "unknown") before failing open, because that is
-#         the one fail-open case this file can leave a trace for; when no
-#         evidence file is configured there is nowhere to record without
-#         inventing a path outside the one this guard was given, so
-#         nothing is written.
+#       - fetch/pull/push past the destination check above is refused
+#         whatever PGAI_AGENT_ROLE says: a non-CM role, the role "cm" in
+#         any letter case, and an unset or empty role alike. The wake
+#         (team/scripts/lib/wake_guard_wiring.sh) puts the shim on PATH
+#         only for a dispatch whose role is not cm, so a "cm" that reaches
+#         it was set inside another role's session, and a missing role is a
+#         command line that dropped it (env -i, for one). The refusal
+#         appends one evidence record -- role lowercased, or "unknown" when
+#         unset or empty -- to PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE; with
+#         that variable unset or empty nothing is written anywhere and one
+#         stderr line says no record was written. It then emits the
+#         dual-channel refusal on stderr and terminates the calling process
+#         with exit 1. It never returns in this case, by design: the caller
+#         is a one-shot shim process invoked once per git command, not the
+#         agent's own session, so exiting here refuses the one command
+#         without touching anything else the agent is doing.
 #
 # Configuration (read from the environment; none has a config-file
 # form because each is set per-invocation by the wake layer or the test
 # conftest, not tuned by an operator):
-#   PGAI_AGENT_ROLE                        The invoking role (e.g. "cm",
-#                                           "coder"). Compared
-#                                           case-insensitively against
-#                                           "cm".
+#   PGAI_AGENT_ROLE                        The invoking role (e.g.
+#                                           "coder"), lowercased into the
+#                                           record and the message; "unknown"
+#                                           when unset or empty. It never
+#                                           lets a remote verb through.
 #   PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE  Absolute path to the evidence
 #                                           file this guard may append to.
-#                                           Never written to when unset.
+#                                           When unset, a refusal writes no
+#                                           record and says so on stderr;
+#                                           it is refused all the same.
 #   PGAI_TASK_ID                           Already exported by the wake
 #                                           driver (team/scripts/lib/
 #                                           wake_driver_invoke.sh) for the
@@ -192,8 +188,8 @@
 #   {"timestamp":"2026-09-20T00:12:03Z","role":"coder","task":"CODER-...","argv":["git","fetch","--all"]}
 # Recording is best-effort: a missing parent directory is created, and any
 # other failure (unwritable path, out of space, ...) is swallowed silently
-# -- the refusal or pass-through this file exists to enforce must never
-# depend on the evidence sink being writable.
+# -- the refusal this file exists to enforce must never depend on the
+# evidence sink being writable.
 #
 # Sourcing
 # --------
@@ -226,7 +222,7 @@ _git_boundary_guard_json_escape() {
 # Internal: appends one JSON-Lines evidence record to <evidence_file>.
 # Best-effort -- creates the parent directory if missing, and swallows any
 # failure (unwritable path, missing evidence_file value, ...) rather than
-# letting a recording problem affect the caller's own refusal/pass-through
+# letting a recording problem affect the caller's own refusal
 # decision. Never called with an empty <evidence_file>; callers check that
 # before recording.
 # ---------------------------------------------------------------------------
@@ -286,14 +282,12 @@ _git_boundary_guard_find_repo_path() {
                 repo_path="${1:-}"
                 shift
                 ;;
-            --git-dir=*|--work-tree=*|--namespace=*|--super-prefix=*|--exec-path=*)
-                shift
-                ;;
-            --git-dir|--work-tree|--namespace|--super-prefix|--exec-path|-c)
-                shift 2 2>/dev/null || shift
-                ;;
             -*)
-                shift
+                if _git_boundary_guard_global_takes_value "$tok"; then
+                    shift 2 2>/dev/null || shift
+                else
+                    shift
+                fi
                 ;;
             *)
                 break
@@ -357,14 +351,12 @@ _git_boundary_guard_find_destination() {
         tok="$1"
         if [[ $seen_subcommand -eq 0 ]]; then
             case "$tok" in
-                --git-dir=*|--work-tree=*|--namespace=*|--super-prefix=*|--exec-path=*)
-                    shift
-                    ;;
-                --git-dir|--work-tree|--namespace|--super-prefix|--exec-path|-C|-c)
-                    shift 2 2>/dev/null || shift
-                    ;;
                 -*)
-                    shift
+                    if _git_boundary_guard_global_takes_value "$tok"; then
+                        shift 2 2>/dev/null || shift
+                    else
+                        shift
+                    fi
                     ;;
                 remote)
                     # The action word ("update", "prune") comes first; the
@@ -448,7 +440,7 @@ _git_boundary_guard_resolve_real_git() {
 }
 
 # ---------------------------------------------------------------------------
-# _git_boundary_guard_is_fixture_local <repo_path> <destination>
+# _git_boundary_guard_is_fixture_local <repo_path> <destination> [verb]
 # Internal: true when <destination> -- the token
 # _git_boundary_guard_find_destination found, or the empty string -- names
 # a location this guard treats as a throwaway fixture rather than a real
@@ -464,7 +456,9 @@ _git_boundary_guard_resolve_real_git() {
 #      cwd when <repo_path> is empty) if it is not already absolute.
 #   4. Otherwise <destination> is a configured remote's short name (e.g.
 #      "origin"): resolved to its URL via
-#      "<real-git> -C <repo_path> remote get-url <destination>", using
+#      "<real-git> -C <repo_path> remote get-url <destination>" -- for
+#      the verb "push", "remote get-url --push --all <destination>", the
+#      addresses a push goes to -- using
 #      _git_boundary_guard_resolve_real_git so this probe can never
 #      recurse back through the shim that is calling this guard.
 #      Resolution failure is conservatively NOT exempted -- UNLESS BOTH
@@ -493,7 +487,8 @@ _git_boundary_guard_resolve_real_git() {
 # path does not exist yet, which is normal for a push destination) and
 # compared against each fixture-local root
 # (_git_boundary_guard_path_under_temp_root). A resolved path AT or BELOW
-# any of them is fixture-local.
+# any of them is fixture-local; when the probe printed several addresses,
+# every one of them must be.
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # _git_boundary_guard_is_unreachable_destination <probe_output>
@@ -629,7 +624,7 @@ _git_boundary_guard_path_under_temp_root() {
 }
 
 _git_boundary_guard_is_fixture_local() {
-    local repo_path="$1" destination="$2"
+    local repo_path="$1" destination="$2" verb="${3:-}"
 
     [[ -z "$destination" ]] && return 1
     _git_boundary_guard_looks_like_real_remote "$destination" && return 1
@@ -643,8 +638,12 @@ _git_boundary_guard_is_fixture_local() {
             local real_git
             real_git="$(_git_boundary_guard_resolve_real_git)"
             [[ -z "$real_git" ]] && return 1
+            # A push goes to the push addresses (git prints the fetch address
+            # when the remote has none); every other verb uses the fetch one.
             local probe_output
-            if ! probe_output="$(LC_ALL=C "$real_git" -C "${repo_path:-.}" remote get-url "$destination" 2>&1)"; then
+            local -a get_url=(remote get-url)
+            [[ "$verb" == push ]] && get_url+=(--push --all)
+            if ! probe_output="$(LC_ALL=C "$real_git" -C "${repo_path:-.}" "${get_url[@]}" "$destination" 2>&1)"; then
                 # A failed probe is not by itself "unresolved, refuse
                 # conservatively" -- when the failure proves nothing could
                 # ever be reached, the real git invocation this shim hands
@@ -673,15 +672,39 @@ _git_boundary_guard_is_fixture_local() {
             fi
             resolved="$probe_output"
             [[ -z "$resolved" ]] && return 1
-            _git_boundary_guard_looks_like_real_remote "$resolved" && return 1
             ;;
     esac
 
-    if [[ "$resolved" != /* && -n "$repo_path" ]]; then
-        resolved="${repo_path%/}/${resolved}"
-    fi
+    # One address per line (several for a push to a remote with more than
+    # one push address): fixture-local only when every one of them is.
+    local url
+    while IFS= read -r url; do
+        [[ -z "$url" ]] && continue
+        _git_boundary_guard_looks_like_real_remote "$url" && return 1
+        if [[ "$url" != /* && -n "$repo_path" ]]; then
+            url="${repo_path%/}/${url}"
+        fi
+        _git_boundary_guard_path_under_temp_root "$url" || return 1
+    done <<<"$resolved"
+    return 0
+}
 
-    _git_boundary_guard_path_under_temp_root "$resolved"
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_global_takes_value <option>
+# Internal: true when <option>, a global option written before the
+# subcommand with no attached "=value", takes the next word as its value.
+# The one list the three scans (_git_boundary_guard_subcommand_index,
+# _git_boundary_guard_find_repo_path, _git_boundary_guard_find_destination)
+# share, so they always agree on where the subcommand is. An option not
+# named here takes one word, so an unknown option never hides a verb.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_global_takes_value() {
+    case "$1" in
+        -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--exec-path|--config-env|--attr-source)
+            return 0
+            ;;
+    esac
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -693,10 +716,11 @@ _git_boundary_guard_is_fixture_local() {
 # option-shaped (no subcommand present). A global rather than printed
 # output, so the call costs no subshell.
 #
-# -C, -c, --git-dir, --work-tree, --namespace, --super-prefix and
-# --exec-path (when given as two separate words, i.e. with no attached
-# "=value") consume the token that follows them as their value, so both
-# are skipped. A long option written attached ("--git-dir=<path>") is
+# The options _git_boundary_guard_global_takes_value names (-C, -c,
+# --git-dir, --work-tree, --namespace, --super-prefix, --config-env,
+# --attr-source and --exec-path), when given as two separate words (no
+# attached "=value"), consume the token that follows them as their value,
+# so both are skipped. A long option written attached ("--git-dir=<path>") is
 # already self-contained and consumes only itself. Every other
 # option-shaped token -- a recognized boolean (--no-pager, --paginate,
 # -p, --bare, --literal-pathspecs, --no-replace-objects, -P,
@@ -712,14 +736,12 @@ _git_boundary_guard_subcommand_index() {
     _GBG_SUBCOMMAND_INDEX=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --git-dir=*|--work-tree=*|--namespace=*|--super-prefix=*|--exec-path=*)
-                shift; idx=$((idx + 1))
-                ;;
-            --git-dir|--work-tree|--namespace|--super-prefix|--exec-path|-C|-c)
-                if [[ $# -ge 2 ]]; then shift 2; idx=$((idx + 2)); else shift; idx=$((idx + 1)); fi
-                ;;
             -*)
-                shift; idx=$((idx + 1))
+                if [[ $# -ge 2 ]] && _git_boundary_guard_global_takes_value "$1"; then
+                    shift 2; idx=$((idx + 2))
+                else
+                    shift; idx=$((idx + 1))
+                fi
                 ;;
             *)
                 _GBG_SUBCOMMAND_INDEX="$idx"
@@ -1042,35 +1064,41 @@ git_boundary_guard_enforce() {
     if [[ -z "$_GBG_SHELL_ALIAS" && "$verb" != submodule\ * ]]; then
         [[ -z "$destination" ]] && destination="$(_git_boundary_guard_find_destination "${_GBG_EXPANDED[@]}")"
         if _git_boundary_guard_is_fixture_local \
-            "$(_git_boundary_guard_find_repo_path "${_GBG_EXPANDED[@]}")" "$destination"; then
+            "$(_git_boundary_guard_find_repo_path "${_GBG_EXPANDED[@]}")" "$destination" "$verb"; then
             return 0
         fi
     fi
 
-    local evidence_file="${PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE:-}"
-    if [[ -z "$evidence_file" ]]; then
-        return 0
-    fi
-
-    local role="${PGAI_AGENT_ROLE:-}"
+    # Past the destination check every call is refused, whatever the role: the
+    # wake puts the shim on PATH only for a dispatch whose role is not cm, so a
+    # missing role (a command line that dropped it) and the role cm (set inside
+    # another role's session) are refused like any other. The role only labels
+    # the record and the message.
+    local role="${PGAI_AGENT_ROLE:-}" role_lc who why=""
     if [[ -z "$role" ]]; then
-        _git_boundary_guard_record "$evidence_file" "unknown" "git" "$@"
-        return 0
+        role_lc="unknown"
+        who="a call with no PGAI_AGENT_ROLE"
+        why="; a call that names no role is refused like every role but CM"
+    else
+        role_lc="$(printf '%s' "$role" | tr '[:upper:]' '[:lower:]')"
+        who="role '${role_lc}'"
+        if [[ "$role_lc" == "cm" ]]; then
+            why="; a CM dispatch never has this guard on PATH, so the role 'cm' was set inside another role's session"
+        fi
     fi
 
-    local role_lc
-    role_lc="$(printf '%s' "$role" | tr '[:upper:]' '[:lower:]')"
-
-    if [[ "$role_lc" == "cm" ]]; then
-        return 0
+    local evidence_file="${PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE:-}"
+    if [[ -n "$evidence_file" ]]; then
+        _git_boundary_guard_record "$evidence_file" "$role_lc" "git" "$@"
+    else
+        printf '%s\n' "git-boundary-guard: no record written for 'git ${verb}': PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE is not set" >&2
     fi
 
     local via=""
     [[ -n "$_GBG_ALIAS" ]] && via=" (through the alias '${_GBG_ALIAS}')"
-    _git_boundary_guard_record "$evidence_file" "$role_lc" "git" "$@"
     # BLOCK-WORTHY: SOP-core.md ("Git Repositories: Roles and Boundaries")
     # reserves every remote verb for CM -- an approval/invariant-by-design boundary.
-    pgai_emit_error_contract "git-boundary-guard.non-cm-remote-verb" "role '${role_lc}' invoked 'git ${verb}'${via}, a remote operation only CM may run" "ask CM to run 'git ${verb}' -- CM is the only role permitted to fetch, pull, push or otherwise contact a remote"
+    pgai_emit_error_contract "git-boundary-guard.non-cm-remote-verb" "${who} invoked 'git ${verb}'${via}, a remote operation only a CM dispatch may run${why}" "ask CM to run 'git ${verb}' -- only a CM dispatch, which runs without this guard on PATH, may fetch, pull, push or otherwise contact a remote"
     # CENSUS-ANCHOR: git-boundary-guard-01
     exit 1
 }

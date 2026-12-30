@@ -87,6 +87,17 @@ _project="$(pp_resolve_project_name "${_project_raw}")" || exit 1
 # --- Resolve project root path ---
 _project_root="$(pp_project_root "${_project}")" || exit 1
 
+# --- The python3 check, on its own ahead of the halt: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never this script's own failure line below. ---
+if ! pp_python_check pgai_agent_kanban.ops; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the halt runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and no HALT was written.
+    # CENSUS-ANCHOR: halt-python-too-old-01
+    exit 1
+fi
+
 # --- Execute the operation via Python library ---
 # halt() is idempotent and decides the outcome itself: it creates a HALT,
 # marks a HALT the chain wrote as the operator's (so OVERWATCH never

@@ -59,6 +59,7 @@ class TempRootCase:
     note: str = ""
     cwd_cfg: CfgSpec = None
     test_temp_parent: str | None = None
+    older_root_variable: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -69,9 +70,9 @@ class CaseSetup:
         board:       ``<sandbox>/board`` (always exists).
         install:     ``<sandbox>/install`` (exists; holds kanban.cfg when the
                      case has one) -- the driver copies its resolver here.
-        env:         The case's variables: PGAI_AGENT_KANBAN_TEMP_DIR and
-                     PGAI_AGENT_KANBAN_ROOT_PATH, each present only when the
-                     case sets it, and PGAI_TEST_TEMP_PARENT, always present
+        env:         The case's variables: PGAI_AGENT_KANBAN_TEMP_DIR,
+                     PGAI_AGENT_KANBAN_ROOT_PATH and KANBAN_ROOT, each present
+                     only when the case sets it, and PGAI_TEST_TEMP_PARENT, always present
                      and blank (read as unset) when the case leaves it unset,
                      so the scratch root a test run exports never reaches a
                      resolver driven through this env. Every other kanban
@@ -120,12 +121,13 @@ def _write_cfg(directory: pathlib.Path, spec: CfgSpec, sandbox: pathlib.Path) ->
 
 
 def set_up_case(case: TempRootCase, sandbox: pathlib.Path) -> CaseSetup:
-    """Create ``<sandbox>/board`` and ``<sandbox>/install`` with the case's kanban.cfg files
-    (and ``<sandbox>/kanban.cfg`` when the case sets ``cwd_cfg``)."""
+    """Create ``<sandbox>/board``, ``<sandbox>/install`` and ``<sandbox>/home``, with the case's kanban.cfg
+    files (and ``<sandbox>/kanban.cfg`` when the case sets ``cwd_cfg``)."""
     board = sandbox / "board"
     install = sandbox / "install"
     board.mkdir(parents=True)
     install.mkdir(parents=True)
+    (sandbox / "home").mkdir(exist_ok=True)
     _write_cfg(board, case.board_cfg, sandbox)
     _write_cfg(install, case.install_cfg, sandbox)
     # The drivers run each resolver with the sandbox as its working
@@ -137,6 +139,8 @@ def set_up_case(case: TempRootCase, sandbox: pathlib.Path) -> CaseSetup:
         env["PGAI_AGENT_KANBAN_TEMP_DIR"] = _substitute(case.override, sandbox)
     if case.root_path is not None:
         env["PGAI_AGENT_KANBAN_ROOT_PATH"] = _substitute(case.root_path, sandbox)
+    if case.older_root_variable is not None:
+        env["KANBAN_ROOT"] = _substitute(case.older_root_variable, sandbox)
     env[TEST_TEMP_PARENT_VAR] = "" if case.test_temp_parent is None else _substitute(case.test_temp_parent, sandbox)
 
     expected = _substitute(case.expected, sandbox)

@@ -73,6 +73,17 @@ if [[ ! -f "${_halt_path}" ]]; then
     exit 0
 fi
 
+# --- The python3 check, on its own ahead of the unhalt: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never this script's own failure line below. ---
+if ! pp_python_check pgai_agent_kanban.ops; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the unhalt runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and the HALT was left in place.
+    # CENSUS-ANCHOR: unhalt-python-too-old-01
+    exit 1
+fi
+
 # --- Execute the operation via Python library ---
 if pp_run_ops pgai_agent_kanban.ops unhalt "${_project_root}"; then
     printf 'unhalt: HALT signal cleared for project %s (%s/HALT removed)\n' \

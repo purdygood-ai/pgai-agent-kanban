@@ -12,10 +12,12 @@
 #   was committed), then pgai_agent_kanban.cm.release_resolve squash-conflict
 #   asks the resolution matrix whether the RC may be cancelled and rebundled
 #   -- the resolution stage's CANCEL-AND-REBUNDLE drill -- and writes one
-#   operator inbox entry naming every conflicting path. Cancelled: no HALT,
-#   the release exits 5. Not cancelled (an approval gate, the retry ceiling,
-#   a failed cancel, a module that would not run): the trigger 5 HALT, whose
-#   remedy is the cancel. A squash that failed with no unmerged path is not
+#   operator inbox entry naming every conflicting path. Commits only the
+#   remote's RC branch has are taken into the dev tree's first, so the entry's
+#   RC tip holds them. Cancelled: no HALT, the release exits 5. Not cancelled
+#   (an approval gate, the retry ceiling, remote commits that cannot be taken
+#   in as a fast-forward, a failed cancel, a module that would not run): the
+#   trigger 5 HALT, whose remedy is the cancel. A squash that failed with no unmerged path is not
 #   a conflict this stage can name; it HALTs on trigger 5 as before.
 #
 # Push failure (trigger 6) -- cm_release_record_push_lag
@@ -31,11 +33,21 @@
 #   notice says so and names scripts/cm/push-watchdog.sh, the command the
 #   operator runs (cm_release_push_lag_retry). An RC branch left on the
 #   remote is named in the event ("<branch> (still on <remote>; deletion
-#   failed)"), and push-watchdog.sh deletes it from there once the remote
-#   accepts and main is on it. The event is appended once per version: a
+#   failed)") with the commit the release squashed on an "RC Tip: <commit>"
+#   line, and push-watchdog.sh deletes it from there once the remote accepts
+#   and main is on it -- only while its tip is that commit or an ancestor of
+#   it. The event is appended once per version: a
 #   re-run that finds a Push Lag Event already naming ACTIVE_RC still
 #   narrates the notice but appends nothing (cm_release_record_missing,
 #   release_record_once.sh).
+#
+# Push skipped on a refused push_to_remote -- cm_release_record_refused_push
+#   Called by Step 14 instead when it pushed nothing because push_to_remote
+#   is neither true nor false. One operator inbox entry, source
+#   rc:<version>, names the value and the file, says that main and the tag
+#   were not pushed, gives push_to_remote = true and push_to_remote = false
+#   without choosing, and says that the push-lag check pushes them once the
+#   value is true. Written once per release (operator_inbox_notice --once).
 #
 # Tag already on the remote (trigger 7) -- cm_release_resolve_tag_on_remote
 #   Step 13 found the release tag on the remote before cutting it. One
@@ -46,13 +58,16 @@
 #
 # Globals read: PROJECT_NAME, ACTIVE_RC, KANBAN_ROOT, REPO_ROOT,
 # MAIN_BRANCH, RC_BRANCH, MAIN_SHA, RC_SHA, RELEASE_TAG, RELEASE_STATE,
-# PP_PUSH_CFG_FILE (the config the release's push decision read),
-# _CM_RC_ORIGIN_DELETE_OUTCOME, _CM_PUSH_MAIN_OUTCOME, _CM_PUSH_TAGS_OUTCOME.
+# PP_PUSH_CFG_FILE (the config the release's push decision read), PP_PUSH_REFUSAL
+# and PP_PUSH_REFUSED_VALUE (pp_push_policy, for a refused push_to_remote),
+# _CM_RC_ORIGIN_DELETE_OUTCOME, _CM_PUSH_MAIN_OUTCOME, _CM_PUSH_TAGS_OUTCOME,
+# _CM_RC_SQUASHED_COMMIT (the Push Lag Event's RC Tip: line).
 # Written: MAIN_SHA is cleared after a cancelled RC (main is where the cancel
 # left it; the EXIT trap has nothing to roll back).
 # Dependencies (sourced before these run): cm_halt (release_preflight.sh),
 # pp_run_ops (pp_run_ops.sh), pgai_emit_error_contract (error_contract.sh).
-# Sourced here: cm_release_record_missing (release_record_once.sh).
+# Sourced here: cm_release_record_missing (release_record_once.sh), operator_inbox_notice
+# (operator_inbox_notice.sh).
 # No inline Python: every Python call is a module.
 
 # Guard against double-sourcing.
@@ -62,6 +77,8 @@ fi
 
 # shellcheck source=release_record_once.sh
 source "$(dirname "${BASH_SOURCE[0]}")/release_record_once.sh"
+# shellcheck source=../operator_inbox_notice.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../operator_inbox_notice.sh"
 
 # Helper: the value of one key=value line in a module's output.
 # Usage: _cm_release_resolve_field <key> <output>
@@ -81,7 +98,7 @@ _cm_release_resolve_field() {
 cm_release_resolve_squash_conflict() {
   local squash_rc="$1"
   local -a paths=()
-  mapfile -t paths < <(git -C "$REPO_ROOT" diff --name-only --diff-filter=U 2>/dev/null)
+  mapfile -d '' -t paths < <(git -C "$REPO_ROOT" diff -z --name-only --diff-filter=U 2>/dev/null)
   if [[ ${#paths[@]} -eq 0 ]]; then
     cm_halt \
       "cm-release.trigger-5.squash-conflict" \
@@ -135,7 +152,7 @@ cm_release_resolve_squash_conflict() {
   [[ $rc -eq 0 && "$entry_id" == INBOX-* ]] && inbox_flag="--no-inbox"
   cm_halt \
     "cm-release.trigger-5.squash-conflict" \
-    "Trigger 5: git merge --squash ${RC_BRANCH} into ${MAIN_BRANCH} conflicted on ${#paths[@]} path(s) (${paths[*]}); the squash was backed out (${MAIN_BRANCH} is at its pre-release commit) and the RC was not cancelled automatically: ${reason:-no reason reported}. Operator inbox entry: ${entry_id:-none}." \
+    "Trigger 5: git merge --squash ${RC_BRANCH} into ${MAIN_BRANCH} conflicted on ${#paths[@]} path(s) (${paths[*]}); the squash was backed out (${MAIN_BRANCH} is at its pre-release commit) and the RC was not cancelled automatically: ${reason:-no reason reported}. Operator inbox entry: ${entry_id:-none}. cancel-rc.sh alone does not return the work: it leaves the release's tasks open and its requirements file running, never planned again; the inbox entry holds the full commands that return it." \
     "$(printf '%q' "${KANBAN_ROOT}/scripts/cm/cancel-rc.sh") --project $(printf '%q' "$PROJECT_NAME") --key $(printf '%q' "$ACTIVE_RC") --yes" \
     "$inbox_flag"
 }
@@ -208,11 +225,41 @@ cm_release_record_push_lag() {
       printf 'Timestamp: %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
       printf 'Version: %s\n' "$ACTIVE_RC"
       printf 'Remote: %s\n' "$remote"
+      # The commit the release squashed: the watchdog deletes the RC branch only at it or an ancestor.
+      [[ "${_CM_RC_ORIGIN_DELETE_OUTCOME:-}" == "FAILED" && -n "${_CM_RC_SQUASHED_COMMIT:-}" ]] \
+        && printf 'RC Tip: %s\n' "$_CM_RC_SQUASHED_COMMIT"
       printf 'Not On Remote:\n'
       printf '  - %s\n' "${lagging[@]}"
       printf 'Retry: %s\n' "$watchdog"
     } >> "$RELEASE_STATE"
     echo "[cm-release] Push Lag Event appended to release-state.md."
+  fi
+  return 0
+}
+
+# cm_release_record_refused_push <remote>
+# Called by Step 14 when it skipped the push because push_to_remote held a
+# value that is neither true nor false (PP_PUSH_REFUSAL, PP_PUSH_REFUSED_VALUE
+# and PP_PUSH_CFG_FILE, set by pp_push_policy). The refusal on stderr reaches
+# only the run's log, so one operator inbox entry (write_entry --once: a
+# re-run of the same close leaves one) names the value and the file and
+# offers both accepted values without choosing; one line names the entry,
+# or why none was written. Returns 0 always.
+cm_release_record_refused_push() {
+  local remote="$1" cfg="${PP_PUSH_CFG_FILE:-project.cfg}" entry question meanwhile how_to_answer
+  local value="'${PP_PUSH_REFUSED_VALUE:-}'"
+  [[ -n "${PP_PUSH_REFUSED_VALUE:-}" ]] || value="refused (${PP_PUSH_REFUSAL:-})"
+  local set_true set_false sed_key="s/^[[:space:]]*push_to_remote[[:space:]]*=.*/push_to_remote ="
+  set_true="sed -i '${sed_key} true/' $(printf '%q' "$cfg")"
+  set_false="sed -i '${sed_key} false/' $(printf '%q' "$cfg")"
+  question="push_to_remote in ${cfg} is ${value}, which is neither true nor false, so ${ACTIVE_RC} was tagged ${RELEASE_TAG} locally and neither ${MAIN_BRANCH} nor the tag was pushed to ${remote}. Should this project push its releases to ${remote}?"
+  meanwhile="${ACTIVE_RC} shipped as a local release: it is tagged and closed in ${REPO_ROOT}, and nothing was pushed. Until the value changes, every release reads it as false and pushes nothing."
+  how_to_answer="Write one of the two accepted values in ${cfg}: push_to_remote = true to push releases to ${remote} (${set_true}), or push_to_remote = false to keep them local (${set_false}). Once the value is true, the scheduled push-lag check pushes ${MAIN_BRANCH} and the tag ${RELEASE_TAG} to ${remote}. Then close this entry with $(printf '%q' "${KANBAN_ROOT:-}/scripts/inbox.sh")'s close command."
+  if entry="$(operator_inbox_notice "${KANBAN_ROOT:-}" "${PROJECT_NAME:-}" "rc:${ACTIVE_RC}" \
+      "$question" "$meanwhile" "$how_to_answer")"; then
+    echo "[Step 14] Operator inbox ${entry} names the refused push_to_remote value and the two it accepts."
+  else
+    echo "[Step 14] WARNING: the operator inbox entry naming the refused push_to_remote value was not written: ${entry}" >&2
   fi
   return 0
 }

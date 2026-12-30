@@ -10,16 +10,20 @@
 # so PreToolUse hook interception cannot block git push to main/origin.
 #
 # Usage:
-#   cm/push-watchdog.sh [--dry-run] [--project <name>]
+#   cm/push-watchdog.sh [--dry-run] [--project <name>] [--kanban-root DIR]
 #
 # Options:
 #   --dry-run          Show what would be pushed or deleted without doing it.
-#   --project <name>   Operate on a single named project instead of all.
+#   --project <name>   Operate on a single project instead of all: a
+#                      registered name or an unambiguous prefix
+#                      (pp_resolve_project_name); any other name exits 1.
+#   --kanban-root DIR  Kanban root to act on (consumed by env_bootstrap.sh).
 #   --help, -h         Show this help and exit.
 #
-# Environment:
-#   KANBAN_ROOT        Path to the live kanban install; when unset,
-#                      PGAI_AGENT_KANBAN_ROOT_PATH, else read from this install's shell-env.
+# Environment (the shared root order, lib/env_bootstrap.sh):
+#   --kanban-root DIR anywhere on the command line, then
+#   PGAI_AGENT_KANBAN_ROOT_PATH, then KANBAN_ROOT, then this install's
+#   shell-env. The start-up exports the winner as both variables.
 #
 # Behaviour per project:
 #   1. Skip projects with a per-project HALT file (KANBAN_ROOT/projects/<name>/HALT).
@@ -42,7 +46,9 @@
 #      release tag is <branch_prefix>vX.Y.Z -- the name pp_prefix_tag gives
 #      the tag the release cuts (ai_v1.2.3 with branch_prefix=ai_, v1.2.3
 #      with none). Any other local tag, including another lane's bare vX.Y.Z
-#      in a shared repository, is never considered.
+#      in a shared repository, is never considered. When the remote cannot
+#      be listed (git ls-remote fails), one warning is logged and no tag
+#      counts as missing; the tags are checked again on the next tick.
 #   6. Read the RC branches a recorded Push Lag Event names as still on the
 #      remote (the "<branch> (still on <remote>; deletion failed)" items under
 #      its "Not On Remote:" list, through pgai_agent_kanban.cm.push_lag_events)
@@ -50,12 +56,18 @@
 #      that is exactly <branch_prefix>rc/<Version> for the event's vX.Y.Z
 #      Version, recorded against this remote, is ever deleted; every other
 #      such item is logged as skipped. No other remote branch is considered.
+#      When the event names the commit the release squashed ("RC Tip:
+#      <commit>"), the branch is deleted only while its remote tip is that
+#      commit or an ancestor of it; a tip that gained a commit the release
+#      does not hold is logged as kept and never deleted. An event without
+#      the line is retried as before.
 #   7. Push the missing commits and/or tags. Each missing tag is pushed by
 #      its explicit ref (refs/tags/<tag>); the watchdog never pushes every
 #      local tag at once. Then delete each RC branch from step 6 with
-#      git push <remote> --delete <branch> -- only once main is on the
-#      remote (up to date, or pushed this run); otherwise the delete waits
-#      for the next tick.
+#      git push <remote> --delete <branch> (leased on the tip it read,
+#      --force-with-lease=refs/heads/<branch>:<tip>, when its event names an
+#      RC Tip) -- only once main is on the remote (up to date, or pushed this
+#      run); otherwise the delete waits for the next tick.
 #   8. Log every action to KANBAN_ROOT/projects/<name>/logs/cm-push-watchdog.log.
 #
 # Idempotent and safe: when there is nothing to push or delete the script
@@ -65,18 +77,18 @@
 # treated as non-fatal (script exits 0 to avoid noisy cron mail on transient
 # errors; individual project failures are recorded in the per-project log).
 #
-# Exit code: always 0 (idempotent safety net design — cron should not
-# produce mail just because a network push failed on one project; the log
-# captures the failure for operator review).
+# Exit code: 0 for every run that reaches a project, whatever its pushes do
+# (idempotent safety net design — cron should not produce mail just because a
+# network push failed on one project; the log captures the failure for
+# operator review). 1 when --project names no registered project (the
+# shared resolver's project_resolve.not_found or project_resolve.ambiguous
+# block, or a name that breaks the project-name rule), or when --project is
+# given no value or an empty one, before any git command runs; 1 also for an
+# unknown argument or an incomplete install.
 
 set -euo pipefail
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
-
-# ---------------------------------------------------------------------------
-# Resolve KANBAN_ROOT
-# ---------------------------------------------------------------------------
-KANBAN_ROOT="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -87,10 +99,21 @@ SINGLE_PROJECT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)   DRY_RUN=true; shift ;;
-    --project)   SINGLE_PROJECT="${2:-}"; shift 2 ;;
+    --project)
+      SINGLE_PROJECT="${2:-}"
+      if [[ -z "$SINGLE_PROJECT" || "$SINGLE_PROJECT" == --* ]]; then
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would push for every project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "cm-push-watchdog.project-needs-value" \
+          "push-watchdog.sh: --project needs a value (see push-watchdog.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: push-watchdog-project-needs-value-01
+        exit 1
+      fi
+      shift 2 ;;
     --help|-h)
       cat <<'EOF'
-Usage: scripts/cm/push-watchdog.sh [--dry-run] [--project <name>]
+Usage: scripts/cm/push-watchdog.sh [--dry-run] [--project <name>] [--kanban-root DIR]
 
 Pushes unpushed main commits and release tags to each registered project's
 git remote (project.cfg [project] git_remote_name, origin when absent or
@@ -101,7 +124,10 @@ Event lists "<branch> (still on <remote>; deletion failed)" and the remote
 still holds that branch, it runs git push <remote> --delete <branch> once
 main is on the remote. Only <branch_prefix>rc/<Version> for the event's own
 vX.Y.Z Version and this remote is deleted; any other listed branch is
-logged as skipped, and no other remote branch is ever deleted.
+logged as skipped, and no other remote branch is ever deleted. When the
+event names the commit the release squashed ("RC Tip: <commit>"), the
+delete is leased on the remote tip and runs only while that tip is the
+commit or an ancestor of it; a branch that gained a commit is kept.
 
 A release tag is the project's <branch_prefix>vX.Y.Z (e.g. ai_v1.2.3 with
 branch_prefix = ai_, v1.2.3 with none). Only a release tag missing from the
@@ -116,13 +142,28 @@ absent there. Otherwise it is skipped before any git command runs: one
 
 Options:
   --dry-run          Report what would be pushed or deleted without doing it.
-  --project <name>   Operate on a single named project.
+  --project <name>   Operate on a single project: a registered name or an
+                     unambiguous prefix.
+EOF
+      env_bootstrap_kanban_root_help || true
+      cat <<'EOF'
   --help, -h         Show this help.
 
+Exit codes:
+  0  Every run that reaches a project, including one whose push or network
+     call failed (the failure is in the project's log).
+  1  --project names no registered project, or more than one (the
+     project_resolve.not_found / project_resolve.ambiguous block on stderr),
+     or a name that breaks the project-name rule, or --project is given no
+     value or an empty one; no git command runs. Also an unknown argument or
+     an incomplete install.
+
 Environment:
-  KANBAN_ROOT (or PGAI_AGENT_KANBAN_ROOT_PATH)
-    Path to the live kanban install root. KANBAN_ROOT wins; when neither is
-    set, the root is read from this install's shell-env (no fallback path).
+  PGAI_AGENT_KANBAN_ROOT_PATH, then KANBAN_ROOT
+    Path to the live kanban install root. --kanban-root DIR on the command
+    line wins over both, PGAI_AGENT_KANBAN_ROOT_PATH wins over KANBAN_ROOT,
+    and when neither is set the root is read from this install's shell-env
+    (no fallback path).
 EOF
       exit 0
       ;;
@@ -132,6 +173,13 @@ EOF
       ;;
   esac
 done
+
+# ---------------------------------------------------------------------------
+# The kanban root, as the start-up resolved and exported it
+# ---------------------------------------------------------------------------
+# Read only after --help has exited: the start-up leaves the root unset when
+# the arguments ask for help, and every other run has it set or was refused.
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
 # ---------------------------------------------------------------------------
 # Source projects.sh library (handles both INI and colon-legacy projects.cfg)
@@ -379,7 +427,7 @@ _process_project() {
   # --- Check: this project's release tags absent from the remote ---
   # Only <tag_prefix>vX.Y.Z counts; compare each to the tags on the remote.
   local missing_tags=()
-  local tag release_tags=""
+  local tag release_tags="" tags_out tags_listed=true
   if [[ "$tag_prefix_ok" == "true" ]]; then
     release_tags="$(release_refs_local_release_tags "$dev_tree" "$tag_prefix")"
   else
@@ -388,8 +436,14 @@ _process_project() {
   if [[ -n "$release_tags" ]]; then
     while IFS= read -r tag; do
       [[ -z "$tag" ]] && continue
-      # A tag is "on the remote" when the remote advertises refs/tags/<tag>
-      if ! git -C "$dev_tree" ls-remote --tags "$remote" "refs/tags/${tag}" 2>/dev/null | grep -q .; then
+      # A tag is "on the remote" when the remote advertises refs/tags/<tag>;
+      # a remote that cannot be asked leaves every tag for the next tick.
+      if ! tags_out="$(git -C "$dev_tree" ls-remote --tags "$remote" "refs/tags/${tag}" 2>&1)"; then
+        _log "WARNING: could not list release tags on ${remote} — they are checked on the next tick: ${tags_out}"
+        tags_listed=false
+        missing_tags=()
+        break
+      elif [[ -z "$tags_out" ]]; then
         missing_tags+=("$tag")
       fi
     done <<< "$release_tags"
@@ -397,7 +451,7 @@ _process_project() {
 
   if [[ ${#missing_tags[@]} -gt 0 ]]; then
     _log "Tags missing from ${remote}: ${missing_tags[*]}"
-  else
+  elif [[ "$tags_listed" == "true" ]]; then
     _log "All local release tags are present on ${remote}"
   fi
 
@@ -412,9 +466,9 @@ _process_project() {
   # the event's version and this remote ("delete") and which do not
   # ("skip", never deleted). A branch the remote no longer holds needs
   # nothing; one the remote cannot be asked about waits for the next tick.
-  local rc_deletes=()
+  local rc_deletes=() rc_leases=()
   if [[ "$tag_prefix_ok" == "true" ]]; then
-    local release_state lag_out lag_rc=0 action lag_branch lag_reason heads_out
+    local release_state lag_out lag_rc=0 action lag_branch lag_reason heads_out remote_tip
     release_state="$(pp_release_state "$project_name" 2>/dev/null)" || release_state=""
     if [[ -n "$release_state" && -f "$release_state" ]]; then
       lag_out="$(pp_run_ops pgai_agent_kanban.cm.push_lag_events rc-branch-deletes "$release_state" \
@@ -427,11 +481,23 @@ _process_project() {
             delete)
               if ! heads_out="$(git -C "$dev_tree" ls-remote --heads "$remote" "refs/heads/${lag_branch}" 2>&1)"; then
                 _log "WARNING: could not list ${lag_branch} on ${remote} — its delete waits for the next tick: ${heads_out}"
-              elif [[ -n "$heads_out" ]]; then
+              elif [[ -z "$heads_out" ]]; then
+                _log "${lag_branch} named by a Push Lag Event is already gone from ${remote}"
+              elif [[ -z "$lag_reason" ]]; then
+                # The event names no RC Tip: retried by name.
                 _log "${lag_branch} is still on ${remote} (a Push Lag Event recorded its deletion as refused) — delete needed"
                 rc_deletes+=("$lag_branch")
               else
-                _log "${lag_branch} named by a Push Lag Event is already gone from ${remote}"
+                # On a delete the third field is the event's RC Tip, the commit the release squashed.
+                remote_tip="${heads_out%%[[:space:]]*}"
+                if [[ "$remote_tip" == "$lag_reason" ]] \
+                    || git -C "$dev_tree" merge-base --is-ancestor "$remote_tip" "$lag_reason" 2>/dev/null; then
+                  _log "${lag_branch} is still on ${remote} at ${remote_tip}, which the release holds (RC Tip ${lag_reason}) — delete needed"
+                  rc_deletes+=("$lag_branch")
+                  rc_leases+=("--force-with-lease=refs/heads/${lag_branch}:${remote_tip}")
+                else
+                  _log "${lag_branch} is kept on ${remote}: its tip ${remote_tip} is a commit the release did not hold (RC Tip ${lag_reason}); it is not deleted"
+                fi
               fi
               ;;
             skip)
@@ -458,7 +524,7 @@ _process_project() {
       _log "[dry-run] would: git -C '$dev_tree' push ${remote} ${tag_refs[*]}"
     fi
     if [[ ${#rc_deletes[@]} -gt 0 ]]; then
-      _log "[dry-run] would: git -C '$dev_tree' push ${remote} --delete ${rc_deletes[*]}"
+      _log "[dry-run] would: git -C '$dev_tree' push ${rc_leases[*]+${rc_leases[*]} }${remote} --delete ${rc_deletes[*]}"
     fi
     return 0
   fi
@@ -498,7 +564,7 @@ _process_project() {
       _log "Not deleting ${rc_deletes[*]} from ${remote} while $MAIN_BRANCH is not on it — will retry on next tick"
     else
       _log "Deleting from ${remote}: ${rc_deletes[*]}"
-      if git -C "$dev_tree" push "$remote" --delete "${rc_deletes[@]}" 2>&1 | \
+      if git -C "$dev_tree" push ${rc_leases[@]+"${rc_leases[@]}"} "$remote" --delete "${rc_deletes[@]}" 2>&1 | \
          while IFS= read -r line; do _log "  git: $line"; done; then
         _log "RC branch(es) deleted from ${remote}: ${rc_deletes[*]}"
       else
@@ -531,12 +597,31 @@ PROJECT_LOG="$GLOBAL_LOG"
 
 if [[ -n "$SINGLE_PROJECT" ]]; then
   _log_global "Single-project mode: $SINGLE_PROJECT"
-  if _validate_project_name "$SINGLE_PROJECT"; then
-    _process_project "$SINGLE_PROJECT"
-  else
-    _log_global "Invalid or unknown project: $SINGLE_PROJECT"
-    exit 0
+  # --project resolves through the shared resolver every project-scoped verb
+  # uses: an exact registered name or an unambiguous prefix. Its own
+  # dual-channel refusal (project_resolve.not_found / .ambiguous) is on
+  # stderr when it fails.
+  if ! _resolved_project="$(pp_resolve_project_name "$SINGLE_PROJECT")"; then
+    _log_global "Unresolved project: $SINGLE_PROJECT (no git command run)"
+    # BLOCK-WORTHY (docs/blocking-site-census.md): a name that is not a
+    # registered project has nothing to push; exiting 0 would report a typo
+    # as a successful push run.
+    # CENSUS-ANCHOR: push-watchdog-project-unresolved-01
+    exit 1
   fi
+  if ! _validate_project_name "$_resolved_project"; then
+    _log_global "Invalid or unknown project: $_resolved_project (no git command run)"
+    # BLOCK-WORTHY (docs/blocking-site-census.md): with no projects.cfg the
+    # resolver passes the name through; a name that breaks the project-name
+    # rule or has no projects/<name>/ directory is refused the same way.
+    pgai_emit_error_contract \
+      "project_resolve.not_found" \
+      "push-watchdog.sh: '${_resolved_project}' is not a project of ${KANBAN_ROOT}: it breaks the project-name rule or has no projects/ directory, so nothing was pushed." \
+      "ls -1 $(_pp_shell_quote "${KANBAN_ROOT}/projects")"
+    # CENSUS-ANCHOR: push-watchdog-project-not-found-01
+    exit 1
+  fi
+  _process_project "$_resolved_project"
 else
   while IFS= read -r project; do
     [[ -z "$project" ]] && continue

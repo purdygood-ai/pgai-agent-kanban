@@ -12,7 +12,7 @@ An autonomous, single-operator task-decomposition framework. You drop a requirem
 
 Two properties make it distinctive:
 
-1. **Self-building as a usage pattern.** The framework ships its own releases through its own pipeline — but only because an operator registered the framework's repo as an ordinary project. The framework itself does not know which project is its own source; self-build is a way you can use the kanban, not a feature inside it.
+1. **Self-building as a usage pattern.** The framework ships its own releases through its own pipeline — but only because an operator registered the framework's repo as an ordinary project. The pipeline does not know which project is its own source; self-build is a way you can use the kanban, not a feature inside it. The one exception is the OVERWATCH sweep, which recognizes the kanban's source tree to run two kanban-only checks (see [Self-Build Property](#self-build-property)).
 2. **Provider-abstracted.** Which LLM executes a task is a runtime selection, not a property of the work. The active provider is a config value; Claude is the production provider today, and the Codex lane ships experimental (see [docs/codex-known-issues.md](docs/codex-known-issues.md)).
 
 The economics: one host you already run, plus LLM API tokens as the only variable cost. Nothing in this system needs a cluster.
@@ -143,7 +143,7 @@ TESTER verifies the RC against requirements, files a structured report
         ▼ (always continues — TESTER does not block on findings)
 CM reads report, applies policy:
    - TESTER state BLOCKED (pre-flight failure) → CM refuses; human attention
-   - otherwise → CM runs project hooks, squashes to develop and main,
+   - otherwise → CM runs project hooks, squashes the RC into main,
      tags, pushes, deletes the RC
         │
         ▼
@@ -168,12 +168,12 @@ Projects supply finalization scripts the framework discovers and runs:
 
 ```
 projects/<name>/hooks/
-├── cm-release-pre-squash.sh   # before squash to develop
+├── cm-release-pre-squash.sh   # before the squash to main
 ├── cm-release-pre-tag.sh      # before tag
 └── cm-release-post-tag.sh     # after tag, before the tag is pushed
 ```
 
-A pre-squash hook that fails HALTs the release. A pre-tag hook that fails stops the release before the tag with an operator inbox entry and no HALT; the squash to main stands. A hook that exists but is not executable HALTs in either phase. A post-tag hook failure is a logged warning only and does not block: the tag already exists locally by then. Projects without a `hooks/` directory behave as the framework default.
+A pre-squash hook that fails HALTs the release. A pre-tag hook that fails stops the release before the tag with one operator inbox entry and no HALT, and local main returns to its pre-release commit. A hook that exists but is not executable HALTs in either phase. A post-tag hook failure is a logged warning only and does not block: the tag already exists locally by then. Projects without a `hooks/` directory behave as the framework default.
 
 ---
 
@@ -220,7 +220,7 @@ One Python function resolves the temp directory for all transient output: `resol
 temp.sh keeps the rule in bash rather than starting an interpreter on every call, so a rule change is made in both files. `team/tests/unit/test_temp_root_parity.py` runs both against one case table, `team/tests/fixtures/temp_root_cases.json`, and fails on any difference. Resolution order, highest precedence first:
 
 1. `PGAI_AGENT_KANBAN_TEMP_DIR` — when set and not blank, used with surrounding whitespace dropped.
-2. `${tmp_root}/${tmp_subdir}` from `kanban.cfg [paths]`, each key taking its own default when absent or blank (`tmp_root` `/tmp`, `tmp_subdir` `pgai_kanban_tmp`), so a lone `tmp_root` gives `<tmp_root>/pgai_kanban_tmp`. The `kanban.cfg` read is the one under the kanban root the caller passes; without one, the one under `PGAI_AGENT_KANBAN_ROOT_PATH`, then the one in the install the resolver itself sits in.
+2. `${tmp_root}/${tmp_subdir}` from `kanban.cfg [paths]`, each key taking its own default when absent or blank (`tmp_root` `/tmp`, `tmp_subdir` `pgai_kanban_tmp`), so a lone `tmp_root` gives `<tmp_root>/pgai_kanban_tmp`; a `tmp_root` of `~` or `~/...` starts at the home directory, and any other relative one at the folder holding that `kanban.cfg`, so the result is an absolute path whatever the working directory. The `kanban.cfg` read is the one under the kanban root the caller passes; without one, the one under `PGAI_AGENT_KANBAN_ROOT_PATH` (else `KANBAN_ROOT`; a leading `~` is the home directory), then the one in the install the resolver itself sits in.
 3. `FALLBACK_TEMP_ROOT` (`/tmp/pgai_kanban_tmp`, the two defaults joined), when no `kanban.cfg` is readable.
 
 The resolver never returns empty or `/`: a value that canonicalises to the filesystem root is replaced by the fallback on every tier, the override included. When `pp_load_config` has run for a project, `PP_TEMP_DIR` holds that project's own temp path and the project-aware helpers place files there. The result: the framework's temp footprint is configurable and relocatable, and transient files stay out of shared `/tmp`.
@@ -284,8 +284,8 @@ Each project owns its own dev-tree checkout, declared in `project.cfg` as `dev_t
 
 Each project sets `branch_prefix` in `project.cfg`. The prefix is applied to the branch's leading segment and to tag names — never to the version inside an RC branch path:
 
-- **Empty** → the standard convention: `main`, `develop`, `rc/vX.Y.Z`, `feature/<task-id>`, tags `vX.Y.Z`.
-- **`ai_`** → an isolated lane: `ai_main`, `ai_develop`, `ai_rc/vX.Y.Z`, `ai_feature/<task-id>`, tags `ai_vX.Y.Z`. Lets the kanban manage a project whose human `main` branch must stay untouched.
+- **Empty** → the standard convention: `main`, `rc/vX.Y.Z`, `feature/<task-id>`, tags `vX.Y.Z`.
+- **`ai_`** → an isolated lane: `ai_main`, `ai_rc/vX.Y.Z`, `ai_feature/<task-id>`, tags `ai_vX.Y.Z`. Lets the kanban manage a project whose human `main` branch must stay untouched.
 
 CM is the sole origin-toucher and only via managed scripts (open-rc, release); it refuses to push base branches as a safety invariant. The operator sets up base branches via `init-project-git-repo.sh` — not CM.
 
@@ -327,7 +327,7 @@ The manifest (`workflow.cfg`) declares:
 
 The hook set (`workflow.sh`) defines eight `wf_*` functions: `wf_git_mode`, `wf_resolve_target_version`, `wf_pre_task`, `wf_post_task`, `wf_finalize`, `wf_agents`, `wf_bundle_source_branch`, `wf_dashboard_render`. Each hook does one thing. Policy lives inside the hook; the engine never dispatches on a type-name switch.
 
-The `pipeline.yaml` format — what inputs a pipeline needs, which agents participate, what steps run in order — is specified field by field in `team/workflows/SCHEMA.md`. Of the three shipped plugins, `release` and `document` carry one; `testing-only` does not.
+The `pipeline.yaml` format — what inputs a pipeline needs, which agents participate, what steps run in order — is specified field by field in `team/workflows/SCHEMA.md`. Of the four shipped plugins, `release` and `document` carry one; `testing-only` and `feature` do not.
 
 ### Discovery
 
@@ -347,7 +347,7 @@ No misconfiguration silently falls back to `release`: a broken or unknown type s
 
 The framework's `upgrade.sh --force` refreshes shipped plugins in place and leaves operator-authored plugins untouched. The mechanism is an overlay copy (`cp -r "$src/." "$dst/"`) that copies files present in the new install onto the live tree; directories absent from the source tree are not affected. An operator-authored `$KANBAN_ROOT/workflows/acme-deploy/` survives every upgrade byte-identical.
 
-The one hazard: a custom plugin whose name collides with a shipped plugin (`release`, `document`, `testing-only`) is silently overwritten on upgrade. The generator refuses those names, `validate-workflow.sh` documents the rule, and [docs/public-contract.md](docs/public-contract.md) states the recommendation to use org-prefixed names.
+The one hazard: a custom plugin whose name collides with a shipped plugin (`release`, `document`, `testing-only`, `feature`) is silently overwritten on upgrade. The generator refuses those names, `validate-workflow.sh` documents the rule, and [docs/public-contract.md](docs/public-contract.md) states the recommendation to use org-prefixed names.
 
 The upgrade-survival guarantee is a stable contract — see [docs/public-contract.md](docs/public-contract.md).
 
@@ -358,9 +358,10 @@ The upgrade-survival guarantee is a stable contract — see [docs/public-contrac
 | `release` | `version_semantics=semver`, `git_mode=rw`, `finalize=tag`, `agents=pm,coder,writer,tester,cm` | Software release with the git RC branch lifecycle. The default; where most daily activity happens. |
 | `document` | `version_semantics=semver`, `git_mode=none`, `finalize=publish`, `agents=pm,writer,tester,cm` | Prose/document deliverables. Drives off the requirement's semver `## Target Version`; publishes to `projects/<name>/artifacts/v<semver>-<artifact-name>.<ext>` (versioned library, every version kept). |
 | `testing-only` | `version_semantics=label`, `git_mode=ro`, `finalize=report`, `agents=pm,tester` | Runs a project's test suites at a named ref. Label semantics: the version is a name for the report artifact only — never enters release-state, never triggers ceiling checks, and the dashboard renders label items by open/running/done. No CM step. |
+| `feature` | `version_semantics=semver`, `git_mode=rw`, `finalize=report`, `agents=pm,coder,writer,tester` | Shared-branch work: a first ticket creates the requirement's `## Source Branch` from its parent, the work tickets merge into it, and TESTER verifies it when tests are required. No CM step: no release candidate, no tag, release-state untouched; the requirement closes when every ticket is finished. |
 | (operator-authored) | declared by the plugin | Any org-authored plugin under `$KANBAN_ROOT/workflows/<name>/` — see [docs/creating-a-workflow.md](docs/creating-a-workflow.md). |
 
-All three shipped plugins carry `status = ready`. The agent roles work across every workflow type; their specialization adapts to the workflow context by reading capability flags (TESTER runs unit tests for `release`, verifies completeness against an outline for `document`, runs the project's test suite for `testing-only`).
+All four shipped plugins carry `status = ready`. The agent roles work across every workflow type; their specialization adapts to the workflow context by reading capability flags (TESTER runs unit tests for `release`, verifies completeness against an outline for `document`, runs the project's test suite for `testing-only`, verifies the shared branch's tickets for `feature`).
 
 For the full authoring walkthrough — live-operator (no git) and contributor (dev tree) paths — see [docs/creating-a-workflow.md](docs/creating-a-workflow.md).
 
@@ -373,11 +374,10 @@ Branch names below are shown without a prefix. A project with a non-empty `branc
 | Branch | Purpose | Creator | Deleter |
 |---|---|---|---|
 | `main` | Tagged releases only | exists | never |
-| `develop` | Integration buffer | exists | never |
 | `rc/vX.Y.Z` | Active release candidate | CM (open-rc) | CM (release) |
 | `feature/<task-id>` | Single task, in a worktree | CODER/WRITER | self, after merge |
 
-**Git contract per agent:** PO, PM, TESTER are read-only on git. CODER and WRITER do local-only operations in per-task worktrees (branch, commit, merge `--no-ff`; never fetch or push). CM is the sole origin-toucher — pulls on RC open, squash-merges RC → develop → main on release, pushes tags, deletes the RC.
+**Git contract per agent:** PO, PM, TESTER are read-only on git. CODER and WRITER do local-only operations in per-task worktrees (branch, commit, merge `--no-ff`; never fetch or push). CM is the sole origin-toucher — pulls on RC open, squash-merges the RC straight into main on release, pushes tags, deletes the RC.
 
 **Version semantics:** X = breaking, Y = new non-breaking feature, Z = bug/patch. Discovery's bug and priority bundling produces Z bumps. Minor (Y) bumps come only from a hand-authored `vX.Y.0` requirements doc; major (X) bumps are operator-driven.
 
@@ -504,9 +504,9 @@ Role files are written without provider-specific language. The same `CODER.md` a
 
 The kanban builds itself. Every release of the kanban codebase is shipped by the kanban — autonomous decomposition, implementation, verification, and git tag. This is the highest-fidelity validation possible: structural refactors of the framework's own infrastructure (temp root, worktree isolation, config single-source-of-truth, pseudocron) go through the same pipeline as any feature. If the chain can ship structural refactors of its own infrastructure, it can ship anything decomposable.
 
-**Self-build is a usage pattern, not a framework feature.** The mechanism is one `create-project.sh` invocation: an operator registers the framework's own repository as a regular release-workflow project, and from that moment the pipeline treats it identically to any other project. Nothing in the code knows or cares that the managed repository happens to be its own source.
+**Self-build is a usage pattern, not a framework feature.** The mechanism is one `create-project.sh` invocation: an operator registers the framework's own repository as a regular release-workflow project, and from that moment the pipeline treats it identically to any other project.
 
-> Any release software project is treated the same; the agents must not care what the project is and must not be able to tell from anything in the code that a project is the framework itself.
+One place in the code tells the kanban's own project apart: the OVERWATCH sweep's kanban-source check (`_sweep_kanban_source_check` in `team/scripts/overwatch-sweep.sh`) treats a project as the kanban's source when its dev tree holds both `install.sh` and `team/pgai_agent_kanban/__init__.py`. Only for that project does the sweep run the two checks in `team/scripts/lib/overwatch-checks/` that declare `# OVERWATCH-CHECK-SCOPE: kanban-only` — the changelog-drift check and the version-divergence check; for every other project it narrates that the dev tree is not the kanban source and skips them. Nothing else in the code treats that project differently: the agents, the wake and the release scripts handle it like any other release project.
 
 Per-project priority ordering (`projects.cfg priority=`) is the scheduling lever the operator uses to ensure the framework's own release work runs ahead of, or behind, other registered projects. That is a scheduling feature, available to every project — not self-build awareness.
 

@@ -36,6 +36,13 @@ What should have happened.
 What actually happened.
 
 ## Reproduction
+<!-- A step ends only the processes it started, by their pids, never by name or by a search of the
+     process list (`pkill`, `killall`), and writes only under a scratch directory it makes: the TESTER
+     replays these steps inside its own session.
+     A step that needs a scratch install runs through sandbox-run.sh, never a hand-built environment:
+     S="$(scripts/sandbox-run.sh --new)", then scripts/sandbox-run.sh --root "$S" -- COMMAND. A step whose path
+     needs a remote verb to answer uses the network stub, never a dropped or overridden role
+     (docs/test-authoring-guidelines.md, "Live-install safety"). -->
 Steps to reproduce:
 
 1.

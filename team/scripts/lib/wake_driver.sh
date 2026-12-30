@@ -224,6 +224,7 @@ process_one_task() {
 
   local _debug_gate
   _debug_gate="$(_resolve_debug_gate "${_CURRENT_PROJECT:-}" "${AGENT}")"
+  _note_switch_read debug "${_CURRENT_PROJECT:-}"  # a refused value's error once per batch
 
   # Return-code contract:
   #   0  — task found and processed
@@ -314,6 +315,9 @@ process_one_task() {
     # return-code contract comment above).
     return 1
   fi
+  # 3: the task left BACKLOG while it was prepared and was not started (wd_invoke_task); a delete then may
+  # have left the prompt files in a folder of its own, which go into the archived folder.
+  if [[ $_invoke_exit -eq 3 ]]; then wd_finalize_deleted_task || true; return 0; fi
 
   # --- Mutating phase boundary: merge ---
   # Re-verify lock ownership again now that the dispatched agent has
@@ -339,6 +343,8 @@ process_one_task() {
   fi
 
   # --- Stage 4: pollution sweep, final-state resolution, teardown ---
+  # A task deleted during its session is off the board: what was written since goes into its archived folder.
+  wd_finalize_deleted_task && return 0
   wd_finalize_task
 
   return 0
@@ -357,7 +363,7 @@ process_one_task() {
 # and never for another holder), before the chain does any work.
 # wake_common.sh's wake_common_run reads exactly this signal to decide which
 # projects get the end-of-iteration retry pass; every other early-return
-# path in this function (missing log dir, a refused repo-lock take, missing
+# path in this function (a refused repo-lock take, missing
 # backlog file, halted project, failed model preflight, absent dev tree)
 # stays 0 because none of those are lock contention and none are retried.
 # ---------------------------------------------------------------------------
@@ -368,12 +374,13 @@ run_project_chain() {
   TASKS_ROOT="$(pp_tasks_dir "$project_name")"
   QUEUE_DIR="${TASKS_ROOT}/queues"
   BACKLOG="$(pp_queue_path "$project_name" "$AGENT")"
-  # Per-firing batch logs at kanban-root scope.
+  # Per-firing batch logs at kanban-root scope. A folder that cannot be made
+  # is named once (the bootstrap names it when it failed there) and the chain
+  # goes on, logging to stderr only.
   LOG_DIR="${KANBAN_ROOT}/logs/agents"
-  if ! mkdir -p "$LOG_DIR"; then
-    log "FATAL: cannot create wake batch log directory at ${LOG_DIR}"
-    log "       Check filesystem permissions, disk space, and read-only mounts."
-    return 0
+  if [[ ! -d "$LOG_DIR" ]] && ! mkdir -p "$LOG_DIR" 2>/dev/null; then
+    [[ "${LOG_FILE:-}" == /dev/null ]] || log "WARNING: the log folder ${LOG_DIR} cannot be made; this wake logs to stderr only."
+    LOG_FILE=/dev/null
   fi
 
   # --- OVERWATCH block triage (overwatch only), after the HALT test ---

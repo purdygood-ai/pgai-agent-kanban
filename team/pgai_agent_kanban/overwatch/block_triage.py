@@ -42,7 +42,12 @@ Outcomes
     false and the decision is an action; or the decision is an action this
     executor does not perform yet on a task whose ``Needs Human`` is
     ``no`` — that block is left to the handler that recorded it (the wake's
-    transient-error auto-retry), never escalated over its head.
+    transient-error auto-retry), never escalated over its head. Also the
+    outcome when the task stops reading BLOCKED while its action's handler
+    runs (an operator closed, retired or reset it): the state is read once
+    more after the handler returns or refuses, and nothing more is written
+    -- no Triage Note, no attempt, no requeue, no Needs Human -- while the
+    evidence written before the handler stays.
 ``record``
     A first sighting of a row that waits one cool-down window before its
     first action: ``cooldown_until`` is recorded in the Block Record.
@@ -61,7 +66,8 @@ Outcomes
     runs its own preparatory step and names the state mutation; a
     ``## Triage Note`` line is appended to the task README (the next
     dispatch reads it); the Block Record's ``attempts`` goes up by one and
-    ``cooldown_until`` (and ``resume``, when the row names one) is set, and
+    ``cooldown_until`` (and ``resume``, when the row names one or the
+    handler finds a feature branch to keep) is set, and
     an action that returns the task to its owner (mutation ``promote``) is
     recorded as a requeue (``requeues`` plus one, its reason_code appended
     to ``requeue_reasons``); a
@@ -81,7 +87,12 @@ Requeue classes
 ---------------
 ``requeue_owner`` is performed for five reason codes and the pipeline
 ladder (handlers are looked up as ``<action>:<reason_code>`` first, then
-``<action>``):
+``<action>``). On a row that names no ``resume``, a requeue keeps a feature
+branch holding commits of its own: when the branch the wake re-creates for
+the task (``<branch_prefix>feature/<task id>``) holds commits no other local
+branch, tag or remote-tracking ref reaches, or their count cannot be
+computed, the Block Record gets ``resume: branch`` and the
+Triage Note names the branch; otherwise ``resume`` keeps its value.
 
 ``per_task_timeout``
     The commits the feature branch holds ahead of the source branch are
@@ -97,7 +108,9 @@ ladder (handlers are looked up as ``<action>:<reason_code>`` first, then
     fleet-level cause (the provider's authentication, the configured model
     or a usage limit).
 ``zero_progress``
-    The owner is requeued with a note. Once.
+    The ``## Zero Progress`` count is reset to 0 and the owner is requeued
+    with a note, so the requeued attempt gets the full zero-progress cap
+    before it can block again. Once.
 ``agent_unclassified`` and ``agent_transient_provider_error``
     An agent's own block — without a reason code, or on a transient
     provider error. After the row's first cool-down the owner is requeued
@@ -208,13 +221,21 @@ re-block keeps it. When a task the executor requeued blocks again (its
   otherwise the block escalates, naming the failed verification;
 * unverified (no verification for the row) — the row decides as usual.
 
+A new block whose reason_code is a different failure from the one the
+requeue addressed (:func:`same_failure`) is settled ``passed`` whatever the
+verifier found, so it starts a new epoch: a row's ``max_attempts`` counts
+the requeues made for that row's reason. The exception is two codes the
+verification counts as one failure: any completion-gate refusal after
+another (``gate_passes``), and ``source_branch_missing`` after
+``worktree_create_failed`` or the reverse (``next_create_succeeds``).
+
 A task still BLOCKED on the very block occurrence an action was taken on
 (the requeue never landed) escalates: the same block is never acted on
 twice, and an escalated epoch is never acted on again.
 
 Requeue budget
 --------------
-A verifier passes on any block other than the one its action addressed, so
+A block for a different reason starts a new epoch, so
 blocks that alternate between reasons (``per_task_timeout`` then
 ``gate_dirty_worktree``, or ``zero_progress`` then ``per_task_timeout``)
 would each restart the epoch and be requeued forever. The Block Record's
@@ -253,7 +274,9 @@ Each triage outcome is recorded on the project's block ledger
   with, so it reads class human from then on; no earlier line changes, and
   a block that already reads human gets nothing.
 
-``skip`` and ``defer`` write no evidence and stamp nothing. Every stamp is
+``skip`` and ``defer`` write no evidence and stamp nothing, except a
+``skip`` found after an action's handler ran, which keeps what was written
+before it. Every stamp is
 best-effort -- CENSUS CLASS CONVERT (docs/blocking-site-census.md): a
 ledger failure prints at most one stderr warning and never changes the
 outcome, an evidence write or the mutation the check performs.
@@ -380,6 +403,7 @@ from pgai_agent_kanban.overwatch.block_record import (  # noqa: E402
     update_block_record,
 )
 from pgai_agent_kanban.overwatch.block_requeue import (  # noqa: E402
+    GATE_REFUSAL_CODES,
     REQUEUE_BUDGET_KEY,
     REQUEUE_BUDGET_SECTION,
     STATUS_FAILED,
@@ -393,10 +417,12 @@ from pgai_agent_kanban.overwatch.block_requeue import (  # noqa: E402
     read_ledger,
     resolve_requeue_budget,
     settle_entry,
+    commits_of_its_own,
     snapshot_commits_ahead,
     timeout_seconds,
     transient_retry_state,
     verify,
+    WORKTREE_CREATE_CODES,
     zero_progress_count,
     zero_progress_reset_text,
 )
@@ -547,6 +573,10 @@ _LADDER_GUIDANCE: dict[str, tuple[str, str]] = {
 #: The reason code whose requeue belongs to the transient-error handlers.
 TRANSIENT_CODE = "transient_api_error"
 
+#: The Block Record resume mode that keeps the task's feature branch on the
+#: next dispatch.
+RESUME_BRANCH = "branch"
+
 #: The reason code whose exhausted diagnosis names a fleet-level cause.
 PROVIDER_REFUSAL = "provider_refusal"
 
@@ -673,12 +703,17 @@ class HandlerResult:
         verdict   the action's verification when the action itself proves
                   it (a recomputed gate that passes); the ledger entry is
                   then written already settled instead of pending.
+        resume    the Block Record ``resume`` the handler found the task
+                  needs when the row names none (``branch`` for a feature
+                  branch holding commits of its own); None keeps the
+                  record's value. A row's own ``resume`` wins.
     """
 
     mutation: str = MUTATION_PROMOTE
     note: str | None = None
     evidence: tuple[str, ...] = ()
     verdict: Verdict | None = None
+    resume: str | None = None
 
 
 ActionHandler = Callable[[TriageContext], HandlerResult]
@@ -686,8 +721,15 @@ ActionHandler = Callable[[TriageContext], HandlerResult]
 
 def _requeue_owner(ctx: TriageContext) -> HandlerResult:
     """``requeue_owner`` for the requeue classes: take the row's snapshots,
-    reset the Zero Progress count when the row says so, then ask for the
-    promotion back to BACKLOG.
+    reset the Zero Progress count when the row says so, keep a feature
+    branch holding commits of its own when the row names no ``resume``,
+    then ask for the promotion back to BACKLOG.
+
+    A row without ``resume`` records ``resume: branch`` when the branch the
+    wake re-creates for the task holds commits no other ref reaches, or
+    their count cannot be computed (:func:`commits_of_its_own`); with no
+    such branch or no such commit the record's ``resume`` is left as it is.
+    The next dispatch then attaches the branch instead of deleting it.
 
     Refuses (the task escalates instead) when a snapshot the row names
     cannot be taken: a requeue onto a branch whose commits were not recorded
@@ -718,11 +760,22 @@ def _requeue_owner(ctx: TriageContext) -> HandlerResult:
     if params.get("reset_zero_progress"):
         text = ctx.status_file.read_text(encoding="utf-8")
         before = zero_progress_count(text)
-        reset = zero_progress_reset_text(text, "reset by OVERWATCH block triage before a provider-refusal requeue")
+        row = ctx.record.reason_code
+        reset = zero_progress_reset_text(text, f"reset by OVERWATCH block triage before a {row} requeue")
         if reset != text:
             _write_keeping_mode(ctx.status_file, reset)
             note += f". Zero Progress count reset from {before} to 0"
-    return HandlerResult(mutation=MUTATION_PROMOTE, note=note, evidence=tuple(evidence))
+    resume = None
+    if "resume" not in params:
+        own = commits_of_its_own(ctx.task_dir)
+        if own is not None:
+            resume = RESUME_BRANCH
+            held = "an unknown number of commits" if own.count < 0 else f"{own.count} commit(s)"
+            note += (
+                f". Branch {own.branch} holds {held} no other ref reaches (tip {own.tip}); "
+                "they are kept for the resume"
+            )
+    return HandlerResult(mutation=MUTATION_PROMOTE, note=note, evidence=tuple(evidence), resume=resume)
 
 
 def _snapshot_dirty(ctx: TriageContext, evidence: list) -> str:
@@ -735,7 +788,7 @@ def _snapshot_dirty(ctx: TriageContext, evidence: list) -> str:
         raise HandlerRefused(f"the uncommitted changes could not be saved before the requeue: {exc}") from exc
     paths = [_relative_to_task(p, ctx.task_dir) for p in (snap.patch, snap.untracked, snap.checksum)]
     evidence.extend(paths)
-    skipped = f", {snap.untracked_skipped} too large to save (listed only)" if snap.untracked_skipped else ""
+    skipped = f", {snap.untracked_skipped} not saved (listed only)" if snap.untracked_skipped else ""
     return (
         f". Patch {paths[0]} (sha256 {snap.sha256}) holds the tracked changes"
         f"{'' if snap.tracked_changes else ' (none)'} and {snap.untracked_saved} untracked file(s){skipped}; "
@@ -896,7 +949,8 @@ class Plan:
     ``verdict`` is the verification of the previous requeue in this epoch
     (when the task blocked again since), ``pending_index`` that ledger
     entry's index, and ``restart_epoch`` true when the verification passed
-    and the new block starts a new epoch (``record`` and ``epoch`` are then
+    (or the new block is a different failure, :func:`same_failure`) and the
+    new block starts a new epoch (``record`` and ``epoch`` are then
     the restarted ones). ``option`` is the first option an escalation's
     diagnosis names when the plan has a more specific one than the reason
     code's own.
@@ -1002,6 +1056,33 @@ def _verification_cause(pending: PendingCheck, verdict: Verdict, record: BlockRe
     return cause
 
 
+#: Reason codes a requeue's verification counts as one failure: any
+#: completion-gate refusal after another (``gate_passes``), and either
+#: worktree-create code after the other (``next_create_succeeds``).
+_SAME_FAILURE_GROUPS: tuple[frozenset[str], ...] = (frozenset(GATE_REFUSAL_CODES), frozenset(WORKTREE_CREATE_CODES))
+
+
+def same_failure(acted_code: str, new_code: str) -> bool:
+    """True when a block for *new_code* after a requeue for *acted_code* is
+    the failure the requeue addressed: the same reason_code, or two codes
+    the requeue's verification counts as one (``_SAME_FAILURE_GROUPS``)."""
+    if acted_code == new_code:
+        return True
+    return any(acted_code in group and new_code in group for group in _SAME_FAILURE_GROUPS)
+
+
+def _different_failure_verdict(pending: PendingCheck, verdict: Verdict, code: str) -> Verdict:
+    """The verdict for a block whose reason is not the failure the requeue
+    addressed: ``passed``, so the new block starts a new epoch, its detail
+    keeping what the verification itself found."""
+    return Verdict(
+        verdict.name,
+        STATUS_PASSED,
+        f"{verdict.detail}; the task blocked as {code}, a different failure from the {pending.reason_code} "
+        "the requeue addressed, so the new block starts a new epoch",
+    )
+
+
 def _retry_allowed(pending: PendingCheck, record: BlockRecord) -> bool:
     """True when a failed verification may still be retried: the same
     failure (reason_code) came back and its row allows another attempt."""
@@ -1093,8 +1174,8 @@ def _budget_cause(record: BlockRecord, budget: int, code: str) -> str:
     )
     if len(distinct) > 1:
         cause += (
-            f". Its blocks alternate between {', '.join(distinct)}: each new block passes the previous "
-            "requeue's verification and restarts the block epoch, so another requeue would repeat the cycle"
+            f". Its blocks alternate between {', '.join(distinct)}: each block for a different reason "
+            "restarts the block epoch, so another requeue would repeat the cycle"
         )
     return cause
 
@@ -1215,6 +1296,8 @@ def plan_task(
                 common["verdict"] = Verdict(pending.verification, STATUS_FAILED, "the requeue did not land")
                 return Plan(task_id, path, OUTCOME_ESCALATE, code, ESCALATE, cause, cause=cause, **common)
             verdict = verify(pending, text, record)
+            if not verdict.passed and not same_failure(pending.reason_code, code):
+                verdict = _different_failure_verdict(pending, verdict, code)
             common["verdict"] = verdict
             if verdict.passed:
                 record = dataclasses.replace(
@@ -1827,11 +1910,27 @@ def _act(
         now=moment,
         worktree_base=worktree_base,
     )
+    refusal: HandlerRefused | None = None
     try:
         result = handler(context)
     except HandlerRefused as exc:
+        refusal = exc
+    # The handler can be slow (a dirty worktree is saved file by file), and an
+    # operator's close, retirement or reset may land meanwhile: read the state
+    # once more and leave a task that is no longer blocked as the operator left it.
+    state = section_value(status_file.read_text(encoding="utf-8"), "State").strip().upper()
+    if state != "BLOCKED":
+        return ApplyResult(
+            OUTCOME_SKIP,
+            plan.reason_code,
+            decision.action,
+            MUTATION_NONE,
+            f"{plan.task_id} reads ## State {state or 'nothing'} after {decision.action}, no longer BLOCKED; "
+            "nothing written",
+        )
+    if refusal is not None:
         refused = dataclasses.replace(
-            plan, outcome=OUTCOME_ESCALATE, cause=f"{decision.action} refused at execution time: {exc}"
+            plan, outcome=OUTCOME_ESCALATE, cause=f"{decision.action} refused at execution time: {refusal}"
         )
         return _escalate(
             refused,
@@ -1860,7 +1959,7 @@ def _act(
         status_file,
         bump_attempts=True,
         cooldown_until=decision.cooldown_until or NONE_VALUE,
-        resume=decision.params.get("resume"),
+        resume=decision.params.get("resume") or result.resume,
         # A return to the owner spends the requeue budget; a transition (the
         # recomputed gate's DONE) does not.
         record_requeue=plan.reason_code if mutation == MUTATION_PROMOTE else None,

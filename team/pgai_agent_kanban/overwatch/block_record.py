@@ -194,6 +194,7 @@ if not __package__:
 from pgai_agent_kanban.lib import ini  # noqa: E402
 from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
+from pgai_agent_kanban.lib.ledger_filename_contract import NUMBER_FIELD as _BUG_NUMBER_FIELD  # noqa: E402
 from pgai_agent_kanban.lib.timeutil import format_iso, try_parse_iso  # noqa: E402
 from pgai_agent_kanban.task_status import (  # noqa: E402
     TaskStatusError,
@@ -233,7 +234,7 @@ FIELD_ORDER: tuple[str, ...] = (
 OPTIONAL_FIELDS: tuple[str, ...] = ("requeues", "requeue_reasons")
 
 #: The roles a blocked task can belong to.
-OWNER_ROLES: tuple[str, ...] = ("CODER", "WRITER", "TESTER", "CM", "PM")
+OWNER_ROLES: tuple[str, ...] = ("CODER", "WRITER", "TESTER", "CM", "PM", "PO")
 
 #: Reason codes an agent records when it blocks its own task. The closed
 #: ``agent_<...>`` list; ``agent_unclassified`` is the catch-all.
@@ -584,7 +585,9 @@ ACTION_VERBS: dict[str, tuple[ActionArgSpec, ...]] = {
         ActionArgSpec("project", ini.is_project_name, "a project name, e.g. pgai-agent-kanban"),
         ActionArgSpec("version", re.compile(r"^v\d+\.\d+\.\d+$").match, "a release version, vX.Y.Z"),
         ActionArgSpec(
-            "bugs", re.compile(r"^BUG-\d{4}(?:,BUG-\d{4})*$").match, "comma-separated bug IDs, BUG-NNNN[,BUG-NNNN]"
+            "bugs",
+            re.compile(rf"^BUG-{_BUG_NUMBER_FIELD}(?:,BUG-{_BUG_NUMBER_FIELD})*$").match,
+            "comma-separated bug IDs, BUG-NNNN[,BUG-NNNN]",
         ),
     ),
 }

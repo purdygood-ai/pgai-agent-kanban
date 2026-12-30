@@ -86,6 +86,17 @@ if [[ -f "${_halt_path}" ]]; then
     exit 0
 fi
 
+# --- The python3 check, on its own ahead of the write: a python3 older than
+# 3.12 gets the guard's python_version_guard.too_old refusal as the only
+# error, never the sentinel write-failure error below. ---
+if ! pp_python_check pgai_agent_kanban.ops; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the sentinel write runs
+    # in package Python this python3 cannot run; the guard printed its
+    # dual-channel refusal and no HALT was written.
+    # CENSUS-ANCHOR: halt-global-python-too-old-01
+    exit 1
+fi
+
 # --- Create the HALT sentinel via Python library ---
 if pp_run_ops pgai_agent_kanban.ops halt_global "${KANBAN_ROOT}"; then
     printf 'global HALT set: %s — all projects will stop at next wake\n' "${_halt_path}"

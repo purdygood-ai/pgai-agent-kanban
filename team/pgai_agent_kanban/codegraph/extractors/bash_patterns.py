@@ -149,8 +149,10 @@ _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_:.-]*")
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 _PYTHON_RE = re.compile(r"python[\d.]*")
 
-# Characters that never end a word and need no special reading.
-_PLAIN_RUN_RE = re.compile(r"[^\s'\"\\$`;&|()<>]+")
+# Characters that never end a word and need no special reading. Only the blanks ``_Lexer.tokens_of``
+# skips end a word: any other space (a non-breaking space, a form feed, a vertical tab) is part of it,
+# as it is in bash, so a word always holds at least one character.
+_PLAIN_RUN_RE = re.compile(r"[^ \t\r\n'\"\\$`;&|()<>]+")
 # Longest first, so ``;;`` is never read as two ``;``.
 _OPERATORS = (
     ";;&", "&>>", "<<<", "<<-",

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # team/scripts/cleanup/test-cleanup.sh
 #
-# Garbage-collect the kanban's own leaked test folders.
+# Garbage-collect the kanban's own leaked test folders and end the private
+# tmux servers a killed test run left running.
 #
 # A test run that exited abnormally before its EXIT trap fired (e.g., the
 # process was SIGKILLed) may leave its scratch folders behind. This script
@@ -38,23 +39,42 @@
 #
 # Several installs may share one temp root. A folder inside a project temp
 # subtree whose owner marker (.kanban-root, written by pgai_project_temp_dir)
-# names another kanban root -- or names none -- is that install's: it is
-# never listed for removal, and one line names it and the root its marker
-# names.
+# names another install -- or names none -- is that install's: it is
+# never listed for removal, and one line names it and the root (and install
+# id) its marker names.
+#
+# Leftover private tmux servers. A test's private tmux server runs on a
+# socket named pgai-test-<pid>-<hex>, <pid> being the test process that
+# started it; a run killed before its teardown leaves the server running.
+# Before the folder scan, the script looks in the user's tmux directory
+# ($TMUX_TMPDIR/tmux-<uid>, /tmp when TMUX_TMPDIR is unset) and in each
+# per-test tmux directory (tmx-*/tmux-<uid> under /tmp/pgai_kanban_tmp, or
+# under PGAI_TEST_TMUX_ROOT when that is set) for a server on such a socket
+# whose <pid> is no live process. The dry run prints one "Would end
+# leftover tmux server <socket> ..." line for each; --delete ends each
+# (tmux kill-server), removes its socket and prints one "Ended leftover
+# tmux server <socket> ..." line; with none, one line says so. A server
+# whose <pid> is a live process is never ended, and no server on a socket
+# under any other name is ever ended. This step runs also when no stale
+# folder is found and also while a wake lock is held -- a running wake's
+# test servers carry live pids, and the wake-lock rule governs folders
+# only. It never changes the exit code. The rules live in
+# pgai_agent_kanban.testing.tmux_sockets (end-leftovers).
 #
 # Usage:
-#   bash team/scripts/cleanup/test-cleanup.sh          # dry-run: list what would be removed
-#   bash team/scripts/cleanup/test-cleanup.sh --delete  # actually remove them
+#   bash team/scripts/cleanup/test-cleanup.sh          # dry-run: list what would be removed or ended
+#   bash team/scripts/cleanup/test-cleanup.sh --delete  # actually remove the folders and end the servers
 #
 # Options:
-#   --delete    Remove the listed folders (default: dry run, list only).
-#   --help, -h  Print this usage and exit 0 without scanning or removing anything.
+#   --delete    Remove the listed folders and end the leftover tmux servers
+#               (default: dry run, list only).
+#   --help, -h  Print this usage and exit 0 without scanning, removing or ending anything.
 #
 # Exit codes:
 #   0 — scan finished (informational output only, folders left while a
 #       wake runs included), or --help
 #   1 — unknown argument, or no kanban root could be found; nothing is
-#       scanned or removed
+#       scanned, removed or ended
 
 set -euo pipefail
 
@@ -97,22 +117,34 @@ done
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 # shellcheck source=../lib/lock_provenance.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/lock_provenance.sh"
+# shellcheck source=../lib/pp_run_ops.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
+
+# _end_leftover_tmux_servers: name (dry run) or end (--delete) every leftover
+# pgai-test-* tmux server, one line each (see the header). Runs before the
+# folder scan and its early exit, whatever wake lock is held; a failure
+# prints one "skipped" line and never changes the exit code.
+_end_leftover_tmux_servers() {
+    local -a mode=()
+    $DRY_RUN && mode=(--dry-run)
+    pp_run_ops pgai_agent_kanban.testing.tmux_sockets end-leftovers ${mode[@]+"${mode[@]}"} 2>&1 \
+        || echo "Leftover tmux servers: skipped (the server step exited non-zero; nothing was ended by it)."
+}
+_end_leftover_tmux_servers
 
 SYSTEM_TMP="${TMPDIR:-/tmp}"
 KANBAN_TMP="$(pgai_temp_dir)"
 
 # _held_wake_locks: print one line, "<lock file name> (<provenance>)", for
 # each wake lock of the install whose recorded holder is still running. A
-# lock left by a process that has ended is not held. Reads only.
+# lock left by a process that has ended, or one whose file cannot be read,
+# is not counted. Reads only (pgai_lock_held_wake_locks).
 _held_wake_locks() {
-    local locks_dir="${PGAI_AGENT_KANBAN_ROOT_PATH}/locks" lock record
-    [[ -d "$locks_dir" ]] || return 0
-    for lock in "$locks_dir"/repo-wake-*.lock "$locks_dir"/wake-batch-*.lock; do
-        [[ -f "$lock" ]] || continue
-        record="$(pgai_lock_read_provenance "$lock")"
-        [[ "$(pgai_lock_pid_liveness_verdict "$record")" == "held" ]] || continue
-        printf '%s (%s)\n' "${lock##*/}" "$(pgai_lock_describe_provenance "$record")"
-    done
+    local state name _pid _op _task description
+    while IFS=$'\t' read -r state name _pid _op _task description; do
+        [[ "$state" == "held" ]] || continue
+        printf '%s (%s)\n' "$name" "$description"
+    done < <(pgai_lock_held_wake_locks "$PGAI_AGENT_KANBAN_ROOT_PATH")
 }
 
 # _stale_test_dirs <dir> <name-glob>...: print, NUL-terminated, each folder

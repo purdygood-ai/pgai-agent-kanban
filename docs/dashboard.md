@@ -91,7 +91,7 @@ What each window is for, in creation order. Everything here is orientation: the 
 
 The window opens with your cursor in the command-line pane. To move into the workbench, press `Ctrl-b` then the Right arrow: tmux's default pane-select key, and the workbench is the pane to the right of the command line. `Ctrl-b ;` takes you back to the pane you came from.
 
-Every command the dashboard itself types into either shell ends with the comment `# pgai-agent-kanban-dashboard`, so your shell history tells its lines from yours: `history | grep -v ' # pgai-agent-kanban-dashboard$'` shows only what you typed.
+Both shells, and the shell of window 12 (`terminal`), use your normal shell history: the up arrow recalls your own earlier commands, and what you type there is saved to your history file as in any other terminal. The commands the dashboard itself types into a pane never reach your history file; each still ends with the comment `# pgai-agent-kanban-dashboard`, so you can tell it apart wherever it shows.
 
 Three optional `[dashboard]` keys in `kanban.cfg` shape window 1, and leave window 2 untouched:
 
@@ -107,7 +107,7 @@ If a resize leaves the window too narrow, the workbench pane moves to a window o
 
 **Window 2: `visibility`** — the eight-column board, BUGS, PRIORITIES and REQUIREMENTS then the PM, CODER, WRITER, TESTER and CM queues, read-only, with a colour legend along the bottom. No shell, nothing to type into. This is the display-on-a-second-monitor window: white items are pending, amber are active, red are blocked, magenta are waiting on an operator answer (needs-operator), green are settled (done, WONT-DO or duplicate), and a `↻` after an ID marks a carried item (see "Board status and WONT-DO" below). Each project keeps the colour it was given in the project registry.
 
-**Window 3: `attention`** — a single pane listing the items that want a human, across every project. Under a `[PM:<mode>] [HALT:<state>]` line it prints, in order: tasks sitting in BLOCKED, with the reason each one recorded; tasks blocked by a transient provider error and queued for an automatic retry; WORKING tasks whose status has not changed for longer than `max_task_seconds`; quarantined intake files and files approaching quarantine; the active halt scopes; requirements files whose target version is already live, which will never be picked up; bugs and priorities waiting at needs-operator; the OPERATOR INBOX block, each project's open inbox questions, newest first, with the command that lists them; pending approvals; and OVERWATCH's recent sweep results. The halt, needs-operator and inbox blocks, and the list of quarantined files, print only when they have something to show. Headings with nothing under them are the healthy state, and this is the fastest question the board answers — "is anything waiting on me?" The blocks are shown one by one in `DASHBOARD-PANES.md`, window 3.
+**Window 3: `attention`** — a single pane listing the items that want a human, across every project. Under a `[PM:<mode>] [HALT:<state>]` line it prints, in order: tasks sitting in BLOCKED, with the reason each one recorded; tasks blocked by a transient provider error and queued for an automatic retry; WORKING tasks whose status has not changed for longer than `max_task_seconds`; quarantined intake files and files approaching quarantine; the active halt scopes, a project with a HALT and a HALT-AFTER listed under both, after one warning while a HALT-AFTER sits at the kanban root (it is ignored); requirements files whose target version is already live, which will never be picked up; bugs and priorities waiting at needs-operator; the OPERATOR INBOX block, each project's open inbox questions, newest first, with the command that lists them; pending approvals, the same gates the human-review window, the status line's `APPROVAL(N)` and `GET /approvals` show (a gate a canceled release retired is not pending); and OVERWATCH's recent sweep results: its TRANSIENT and needs-human entries, newest first and at most fifty per project, each kept until it is more than seven days older than the newest record in that project's `actions.log`. The halt, needs-operator and inbox blocks, and the list of quarantined files, print only when they have something to show. Headings with nothing under them are the healthy state, and this is the fastest question the board answers — "is anything waiting on me?" The blocks are shown one by one in `DASHBOARD-PANES.md`, window 3.
 
 **Window 4: `schedule`** — the agents' heartbeat, in two full-width bands, each answering one question. The **list band** on top answers "what did each lane last do, and when does it fire next": one row per agent, in fixed roster order, showing when it last fired, the verdict that firing reached — `completed <N>`, `idle (no BACKLOG)`, `idle (unchanged)` (every project skipped because nothing changed since its last idle pass), `HALT skip`, `contended`, or the reason it stopped, such as `provider paused` or `stop file`; a batch that entered no project reads its own reason (`stop file`, `HALT skip`, `project disabled` or `no project run`), never the previous batch's; the cleanup row shows the result line its last completed run wrote, such as `nothing to do` or `cleaned 12` — and when it fires next. The list keeps every roster row through a live terminal resize, a first view from a client attached at another size, an explicit `resize-window` and a switch to the window. Its height is re-applied after every size or layout change to the window, except while a schedule pane is zoomed. A band border dragged by hand therefore snaps back, and a short window takes its rows from the event band instead. The **event band** below answers "what has actually happened today", merging every agent's wake log into one chronologic, agent-tagged stream of signal lines only: dispatches, task completions with their state, HALTs, queue promotions, reaped worktrees, error blocks and sweep-census skips. A signal class that declares a collapse identity — the sweep-census skip is the one that does today — is folded across the whole day into a single row per distinct identity, tagged with its occurrence count and first-seen time; a class that declares none renders every occurrence. Idle-cycle boilerplate is filtered out of that stream and repetition is folded within it; neither is discarded — the unfiltered per-agent logs stay readable in window 9 (`logs`) and one agent at a time via `cron-tail.sh <agent>`. Go here when work is not moving and you need to know whether the wake fired at all, and what happened when it did.
 
@@ -198,7 +198,7 @@ Which sets each pane watches, and every member of each set, are declared once in
 - **Activation and resize**: every pane renders at once when its window becomes visible (the activation hook above) and when the pane is resized.
 - **After a failure**: a pane whose render failed renders again on the next tick.
 
-**The failure footer.** A render fails when its renderer exits non-zero or prints nothing. The pane then keeps its last good frame, with that frame's last line replaced by one footer line cut to the pane width, for example `render failed (exit 1) at 14:02:07; log: <path>`. The log is the pane's debug log (see "Where pane narration goes" below). The pane retries on the next tick, and the next successful render removes the footer.
+**The failure footer.** A render fails when its renderer exits non-zero or prints nothing. The pane then keeps its last good frame, with that frame's last line replaced by one footer line cut to the pane width, for example `render failed (exit 1) at 14:02:07; log: <path>`; when the frame fills the pane, the footer takes the pane's last row. The log is the pane's debug log (see "Where pane narration goes" below). The pane retries on the next tick, and the next successful render removes the footer.
 
 **Settings.** All three keys sit under `[dashboard]` in `kanban.cfg`. An environment variable, when set, wins over the key. A loop reads them when it starts, so restart the dashboard after changing one.
 
@@ -251,7 +251,7 @@ The loop handles the renderer's output and errors like this:
 
 - the install version
 - the PM mode
-- every active HALT and HALT-AFTER, global first and then projects alphabetically
+- the kanban-wide HALT first, then each project's HALT and HALT-AFTER, projects alphabetically; a project with both shows both, and one whose stops cannot be read shows `HALT <project>: unknown`. A HALT-AFTER at the kanban root is ignored and shows nowhere
 - pending approvals
 - the deferral segments
 - the clock: the tmux server's local time when tmux draws it, otherwise the time of the last render
@@ -487,7 +487,7 @@ Useful flags at a glance:
 
 | Flag | Default | Effect |
 |------|---------|--------|
-| `--project <name>` | all registered projects (iterate-all) | Project whose metrics directory to read; omit to cover every registered project. |
+| `--project <name>` | all registered projects (iterate-all) | Project whose metrics directory to read: a registered name or an unambiguous prefix of one. The default view covers every registered project when it is omitted; `--per-agent` and `--history-csv` need a project (`--project` or `PGAI_PROJECT_NAME`). |
 | `--last <N>` | `10` | Show the last N rows of `history.csv`. Ignored when `--per-agent` is set. |
 | `--per-agent` | off | Switch to the per-agent token breakdown for the most recent RC. |
 | `--history-csv <path>` | derived from project | Override the CSV path (primarily for testing). |
@@ -495,7 +495,7 @@ Useful flags at a glance:
 | `--no-color` | off | Disable ANSI color output. Also disabled when `NO_COLOR` is set or `TERM=dumb`. |
 | `-h`, `--help` | — | Print the inline help banner and exit. |
 
-The script exits non-zero with a message on stderr when the requested CSV (default view) or RC JSON file (per-agent view) is missing. This is the expected behavior for a brand-new project that has not yet shipped an RC.
+A project with no shipped RC prints "(no releases yet)" in both views and exits 0. The script exits 1 with a message on stderr when `--history-csv` names a file that does not exist, a file it reads cannot be parsed, `--project` names no registered project (`project_resolve.not_found`), or `--per-agent` or `--history-csv` has no project (`show_metrics.project_required`).
 
 ## Where to go next
 

@@ -110,9 +110,9 @@ PATH=__PYTHON_PATH__:__CLAUDE_PATH__:/usr/local/bin:/usr/bin:/bin
 # sweep interval, change the second field from * to */2 (every-2-hours), etc.
 30 * * * * "__KANBAN_ROOT__/scripts/overwatch-sweep.sh" >> "__KANBAN_ROOT__/logs/cron-overwatch-sweep.log" 2>&1
 
-# --- Log Cleanup (daily at 04:30) ---
+# --- Log Cleanup (daily at 04:15) ---
 # Prunes small stale agent logs, then runs the temp purge (cleanup.sh
 # --temp-only), so a sweep the weekly run skipped for a held lock is retried
 # the next day; seven skipped install-wide sweeps in a row write one
 # operator inbox entry.
-30 4 * * * "__KANBAN_ROOT__/scripts/cleanup/cleanup_logs.sh" >> "__KANBAN_ROOT__/logs/cron-cleanup-logs.log" 2>&1
+15 4 * * * "__KANBAN_ROOT__/scripts/cleanup/cleanup_logs.sh" >> "__KANBAN_ROOT__/logs/cron-cleanup-logs.log" 2>&1

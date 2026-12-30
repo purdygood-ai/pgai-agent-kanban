@@ -46,9 +46,10 @@ def get_status_fields(status_file):
     """Parse a status.md file into a dict of heading -> body.
 
     Each body is read by task_status.read_section, the one status.md
-    section reader.
+    section reader.  The file is decoded as UTF-8 with undecodable bytes
+    shown as U+FFFD, so one stray byte never stops the read.
     """
-    text = status_file.read_text()
+    text = status_file.read_text(encoding="utf-8", errors="replace")
     headings = [h.strip() for h in re.findall(r"^## (.+)$", text, re.M)]
     return {heading: read_section(text, heading) or "" for heading in headings}
 
@@ -62,7 +63,8 @@ def is_queue_entry(line):
 def scan_queue_files(tasks_dir):
     """Scan per-agent queue backlog files under tasks/queues/.
 
-    Reads flat layout tasks/queues/<agent>_backlog.md files.
+    Reads flat layout tasks/queues/<agent>_backlog.md files, decoded as
+    UTF-8 with undecodable bytes shown as U+FFFD.
 
     Returns a list of dicts with keys: queue, task_line.
     """
@@ -74,7 +76,7 @@ def scan_queue_files(tasks_dir):
         for backlog_file in sorted(queues_dir.glob("*_backlog.md")):
             queue_name = backlog_file.stem  # e.g. "coder_backlog"
             try:
-                text = backlog_file.read_text()
+                text = backlog_file.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             for line in text.splitlines():
@@ -135,7 +137,7 @@ def check_desync(tasks_dir, team_root):
 
     for queue_file, queue_name in queue_files:
         try:
-            text = queue_file.read_text()
+            text = queue_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
 
@@ -212,7 +214,7 @@ def print_queue_dashboard(tasks_dir, team_root):
                 queue_name = backlog_file.stem
                 seen_queue_names.add(queue_name)
                 try:
-                    text = backlog_file.read_text()
+                    text = backlog_file.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     print(f"  [{queue_name}] (unreadable)")
                     continue

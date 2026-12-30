@@ -8,6 +8,14 @@ metrics roll-up's per-agent token table. ``scripts/dashboard/show-metrics.sh``
 reaches it through ``pp_run_ops pgai_agent_kanban.lib.metrics show_metrics``
 and ``GET /metrics`` calls it in process; both print what it returns.
 
+A named project resolves against ``projects.cfg`` (exact name, then
+unambiguous prefix); one that does not resolve prints the
+``project_resolve.not_found`` (or ``.ambiguous``) block, exit 1. A project
+with no release prints ``(no releases yet)`` in both views, exit 0.
+``per_agent`` and ``history_csv`` need a project (``project``, else
+``env_project``); without one they print ``show_metrics.project_required``,
+exit 1.
+
 ``history_csv()`` and ``rc_rollups_jsonl()`` are ``metrics-report.sh``'s
 ``--csv`` and ``--format jsonl`` views of the same files.
 
@@ -66,6 +74,7 @@ import re
 from collections.abc import Iterable, Sequence
 
 from ..agent_metrics import normalise_rollup_agents
+from ..error_contract import format_error_contract, shell_quote
 from ..number_format import format_int
 from .common import Colors, TextOutput, TextResult, colors_for, load_json_object, registered_projects
 
@@ -308,6 +317,45 @@ def render_per_agent(data: dict, project: str, colors: Colors) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _project_required(root: pathlib.Path | None, history_csv: str) -> str:
+    """The ``show_metrics.project_required`` block: ``--per-agent``, or ``--history-csv`` when given."""
+    mode_args = f"--history-csv {shell_quote(history_csv)}" if history_csv else "--per-agent"
+    mode = "--history-csv" if history_csv else "--per-agent"
+    names = registered_projects(root) if root is not None else []
+    script = shell_quote(str(root / "scripts" / "dashboard" / "show-metrics.sh")) if root else "show-metrics.sh"
+    if names:
+        remedy = f"{script} --project {shell_quote(names[0])} {mode_args}"
+    elif root is not None:
+        remedy = f"{shell_quote(str(root / 'scripts' / 'create-project.sh'))} --project my-project"
+    else:
+        remedy = f"{script} --project my-project {mode_args}"
+    return format_error_contract(
+        "show_metrics.project_required",
+        f"show-metrics.sh: {mode} needs a project; pass --project <name> or set PGAI_PROJECT_NAME.",
+        remedy,
+    )
+
+
+def _resolve_project(root: pathlib.Path, name: str) -> tuple[str, str]:
+    """*name* resolved against projects.cfg: ``(canonical name, "")``, or ``("", refusal block)``.
+
+    Exact name, then unambiguous hyphen-boundary prefix, as every project-
+    scoped script resolves ``--project`` (``ops.resolve.resolve_project_name``);
+    a root with no ``projects.cfg``, or one that cannot be parsed, passes
+    *name* through unchanged.
+    """
+    from ...ops.context import OpsContext
+    from ...ops.errors import Ambiguous, NotFound, OpsError
+    from ...ops.resolve import resolve_project_name
+
+    try:
+        return resolve_project_name(OpsContext(kanban_root=root), name), ""
+    except (NotFound, Ambiguous) as exc:
+        return "", str(exc)
+    except OpsError:
+        return name, ""
+
+
 def _render_history_file(csv_path: pathlib.Path, project: str, last: str, colors: Colors, out: TextOutput) -> bool:
     """Render one project's history.csv into *out*; False when the run must stop (exit 1)."""
     try:
@@ -339,7 +387,8 @@ def show_metrics(
     Args:
         kanban_root: The kanban root; projects are read from
             ``<kanban_root>/projects/<name>/``.
-        project:     One project to render. Empty renders every project
+        project:     One project to render: a registered name or an
+            unambiguous prefix of one. Empty renders every project
             registered in ``projects.cfg``, in priority order.
         last:        How many of the newest history rows to show, as given
             on the command line (default ``"10"``).
@@ -352,27 +401,50 @@ def show_metrics(
             that need a project.
 
     Returns:
-        The exit code, stdout and stderr of the run: 0 on success, 1 when
-        a mode lacks its project, its input file is missing or unreadable,
-        or *last* is not an integer.
+        The exit code, stdout and stderr of the run: 0 on success, including
+        a project with no release yet, which prints the ``(no releases yet)``
+        block in either view; 1 when a mode lacks its project
+        (``show_metrics.project_required``), a named project is not
+        registered (``project_resolve.not_found`` / ``.ambiguous``), the
+        ``history_csv`` file is missing, a file read cannot be parsed, or
+        *last* is not an integer.
     """
     root = pathlib.Path(kanban_root) if str(kanban_root) else None
     colors = colors_for(use_color)
     out = TextOutput()
 
+    named = project or (env_project if per_agent or history_csv else "")
+    if named and root is not None:
+        resolved, refusal = _resolve_project(root, named)
+        if refusal:
+            # BLOCK-WORTHY (docs/blocking-site-census.md): a name projects.cfg
+            # does not register would render as a project with no releases;
+            # the resolver's block makes GET /metrics answer 404.
+            # CENSUS-ANCHOR: show-metrics-project-not-found-01
+            out.err.append(refusal)
+            return out.result(1)
+        if project:
+            project = resolved
+        else:
+            env_project = resolved
+
     if per_agent or history_csv:
         name = project or env_project
         if not name:
-            out.err.append("ERROR: no project specified; pass --project <name> or set PGAI_PROJECT_NAME")
+            # BLOCK-WORTHY (docs/blocking-site-census.md): both views read
+            # one project's files, so with none named nothing can be read.
+            # The "required" segment makes GET /metrics answer 422.
+            # CENSUS-ANCHOR: show-metrics-project-required-01
+            out.err.append(_project_required(root, "" if per_agent else history_csv))
             return out.result(1)
         if per_agent:
             if root is None:
                 return out.result(1)
             rc_dir = root / "projects" / name / "metrics" / "rc"
             latest = latest_rc_rollup(rc_dir)
-            if latest is None or not latest.is_file():
-                out.err.append(f"No RC metrics files found in {rc_dir}")
-                return out.result(1)
+            if latest is None:
+                out.out.extend(_no_releases(name, colors))
+                return out.result(0)
             try:
                 data = json.loads(latest.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:

@@ -18,6 +18,9 @@ Coverage:
     projects/<project>/artifacts/<version>-<name>.md
   - cm-finalize.sh clears Active RC to 'none' in release-state.md after publishing
   - cm-finalize.sh records Last Released in release-state.md after publishing
+  - cm-finalize.sh publishes every requested format it made (a PDF included),
+    never overwrites an existing artifact, and publishes the Markdown file in
+    place of a requested format it could not make, saying why
   - Finalize exits non-zero when PGAI_WRITER_POLISH_TASK_ARTIFACTS is not set
   - Finalize exits non-zero when polished.md is absent from the artifacts directory
 
@@ -40,7 +43,10 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
 import subprocess
+
+import pytest
 
 from tests.fixtures.section_reader_modules import copy_section_reader_modules
 
@@ -184,6 +190,7 @@ def _make_requirements_file(
     project_name: str,
     version: str,
     artifact_name: str = "test-document",
+    output_formats: tuple | None = ("markdown",),
 ) -> pathlib.Path:
     """Create a requirements file in the project's requirements/ directory.
 
@@ -196,6 +203,8 @@ def _make_requirements_file(
         project_name:  Project to write the requirements file for.
         version:       Target version (e.g. "v0.0.1").
         artifact_name: Value for ## Artifact Name (used in artifact filename).
+        output_formats: The ## Output Formats list items; ``None`` leaves the
+                        section out.
 
     Returns:
         pathlib.Path — the created requirements file.
@@ -204,13 +213,16 @@ def _make_requirements_file(
     req_dir.mkdir(parents=True, exist_ok=True)
     slug = artifact_name.replace(" ", "-").lower()
     req_file = req_dir / f"{version}-{slug}.md"
+    formats = ""
+    if output_formats is not None:
+        formats = "## Output Formats\n" + "".join(f"- {f}\n" for f in output_formats) + "\n"
     req_file.write_text(
         f"# {version}: {slug}\n\n"
         f"## Status\nrunning\n\n"
         f"## Target Version\n{version}\n\n"
         f"## Workflow Type\ndocument\n\n"
         f"## Artifact Name\n{artifact_name}\n\n"
-        "## Output Formats\n- markdown\n\n"
+        f"{formats}"
         "## PM Task\nnone\n\n"
         "## Summary\nIntegration test requirements document.\n",
         encoding="utf-8",
@@ -600,6 +612,107 @@ class TestFinalizePipelineEnd:
             f"got '{last_released}'.\nrelease-state.md:\n{state_text}\n"
             f"finalize stdout: {finalize_result.stdout}\nfinalize stderr: {finalize_result.stderr}"
         )
+
+
+# A pandoc stand-in: writes a placeholder to the file named after -o.
+_PANDOC_STUB = '#!/bin/bash\necho stub-pdf > "$3"\n'
+
+
+def _finalize_formats(
+    tmp_path: pathlib.Path, formats, *, pandoc: bool, existing: dict | None = None, writer_files: dict | None = None
+):
+    """Open and finalize a document asking for *formats*; return the run and artifacts/.
+
+    With *pandoc* a stand-in pandoc is first on PATH; without it the host's
+    PATH is used as it is. *existing* maps artifact file names to content
+    already in artifacts/ before finalize runs; *writer_files* maps file
+    names to content written beside polished.md.
+    """
+    version, project_name = "v0.0.1", "doc-formats-test"
+    pgai_temp = tmp_path / "pgai_temp"
+    root = _build_doc_kanban_root(tmp_path, project_name)
+    _make_requirements_file(root, project_name, version, "white-paper", output_formats=formats)
+    artifacts = root / "projects" / project_name / "artifacts"
+    for name, content in (existing or {}).items():
+        (artifacts / name).write_text(content, encoding="utf-8")
+    path = os.environ.get("PATH", "")
+    if pandoc:
+        stub_dir = tmp_path / "stub-bin"
+        stub_dir.mkdir()
+        (stub_dir / "pandoc").write_text(_PANDOC_STUB, encoding="utf-8")
+        (stub_dir / "pandoc").chmod(0o755)
+        path = f"{stub_dir}{os.pathsep}{path}"
+    writer_artifacts = tmp_path / "writer_polish_artifacts"
+    writer_artifacts.mkdir()
+    (writer_artifacts / "polished.md").write_text("# The paper\n", encoding="utf-8")
+    for name, content in (writer_files or {}).items():
+        (writer_artifacts / name).write_text(content, encoding="utf-8")
+    env = {"PATH": path, "PGAI_WRITER_POLISH_TASK_ARTIFACTS": str(writer_artifacts)}
+    _run_cm_script(_OPEN_DOC_SCRIPT, [project_name, version], root, project_name, pgai_temp_dir=pgai_temp)
+    result = _run_cm_script(
+        _FINALIZE_SCRIPT, [project_name, version], root, project_name, pgai_temp_dir=pgai_temp, extra_env=env
+    )
+    return result, artifacts
+
+
+def _listing(artifacts: pathlib.Path) -> list:
+    return sorted(p.name for p in artifacts.iterdir())
+
+
+class TestFinalizePublishesRequestedFormats:
+    """cm-finalize.sh publishes each output it made, or the Markdown file in place of none."""
+
+    @pytest.mark.parametrize(
+        "formats, published",
+        [
+            (("pdf",), ["v0.0.1-white-paper.pdf"]),
+            (("markdown", "pdf"), ["v0.0.1-white-paper.md", "v0.0.1-white-paper.pdf"]),
+            (("markdown",), ["v0.0.1-white-paper.md"]),
+            (None, ["v0.0.1-white-paper.md"]),
+        ],
+        ids=["pdf-only", "markdown-and-pdf", "markdown-only", "no-formats-section"],
+    )
+    def test_every_output_made_is_published(self, tmp_path: pathlib.Path, formats, published: list) -> None:
+        result, artifacts = _finalize_formats(tmp_path, formats, pandoc=True)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _listing(artifacts) == published, result.stdout + result.stderr
+        if "v0.0.1-white-paper.pdf" in published:
+            assert (artifacts / "v0.0.1-white-paper.pdf").read_text(encoding="utf-8") == "stub-pdf\n"
+
+    @pytest.mark.skipif(shutil.which("pandoc") is not None, reason="needs a host with no pandoc on PATH")
+    def test_pdf_without_pandoc_publishes_the_markdown_file_and_says_why(self, tmp_path: pathlib.Path) -> None:
+        result, artifacts = _finalize_formats(tmp_path, ("pdf",), pandoc=False)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _listing(artifacts) == ["v0.0.1-white-paper.md"]
+        assert "the PDF was not made because pandoc is missing" in result.stdout, result.stdout
+
+    def test_unsupported_only_format_publishes_the_markdown_file_and_says_why(self, tmp_path: pathlib.Path) -> None:
+        result, artifacts = _finalize_formats(tmp_path, ("docx",), pandoc=True)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _listing(artifacts) == ["v0.0.1-white-paper.md"]
+        assert "docx is not supported" in result.stdout, result.stdout
+
+    def test_existing_pdf_is_kept_and_the_markdown_file_still_published(self, tmp_path: pathlib.Path) -> None:
+        existing = {"v0.0.1-white-paper.pdf": "earlier\n"}
+
+        result, artifacts = _finalize_formats(tmp_path, ("markdown", "pdf"), pandoc=True, existing=existing)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _listing(artifacts) == ["v0.0.1-white-paper.md", "v0.0.1-white-paper.pdf"]
+        assert (artifacts / "v0.0.1-white-paper.pdf").read_text(encoding="utf-8") == "earlier\n"
+        assert "destination already exists" in result.stderr
+        assert "v0.0.1-white-paper.pdf" in result.stderr
+
+    def test_summary_is_published_beside_a_pdf_only_release(self, tmp_path: pathlib.Path) -> None:
+        summary = {"white-paper-summary.md": "# Summary\n"}
+
+        result, artifacts = _finalize_formats(tmp_path, ("pdf",), pandoc=True, writer_files=summary)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _listing(artifacts) == ["v0.0.1-white-paper-summary.md", "v0.0.1-white-paper.pdf"]
 
 
 class TestFinalizeGuardBehavior:

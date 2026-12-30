@@ -238,7 +238,9 @@ def test_golden_pair_why_verdict_matches_between_real_cli_and_real_rest_route(
     harness against.
     """
     board_root = tmp_path / "board"
-    build_synthetic_board(board_root)
+    project_dir = build_synthetic_board(board_root)
+    # A dev tree that exists, so the verdict reads the WORKING task rather than holding the project.
+    (project_dir / "project.cfg").write_text(f"[project]\ndev_tree_path = {project_dir}\n", encoding="utf-8")
     working_task_id = task_ids_by_state()["WORKING"]
 
     # --- CLI side: the real why.sh script, as a real subprocess ---

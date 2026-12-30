@@ -156,7 +156,8 @@ YELLOW="$(ansi_code yellow)"
 # Helpers
 # ---------------------------------------------------------------------------
 
-# _active_rc <project> none -- a project's Active RC, or "none" (lib/cm/common.sh).
+# _active_rc <project> none unknown -- a project's Active RC, "none", or
+# "unknown" for a release-state.md that could not be read (lib/cm/common.sh).
 # shellcheck source=../lib/cm/common.sh
 source "${SCRIPT_DIR}/../lib/cm/common.sh"
 
@@ -274,7 +275,7 @@ else
     [[ -z "$_workflow" ]] && _workflow="release"
 
     # active RC
-    _active_rc_val="$(_active_rc "$_proj" none)"
+    _active_rc_val="$(_active_rc "$_proj" none unknown)"
 
     # last released (via pp_last_released_version — uses git tags on dev tree)
     _last_released="$(pp_last_released_version "$_proj" 2>/dev/null || echo "v0.0.0")"

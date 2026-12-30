@@ -19,8 +19,8 @@
 # Contract: the caller must call column_render_gather_data multi first (see
 # column_render_data.sh) and must have already run its own argument parsing,
 # config load, and color setup — this stage reads WIDTH, SUBCOMMAND,
-# COLUMN_TYPE, USE_COLOR, the C_RED/C_YELLOW/C_GREEN/C_WHITE/C_DIM/RESET
-# ANSI variables, DASHBOARD_STATUS_GLYPH, and the DASHBOARD_MIN/MAX_ROWS_PER_
+# COLUMN_TYPE, USE_COLOR, the C_WHITE/C_DIM/RESET ANSI variables,
+# KANBAN_ROOT (whose kanban.cfg sets the status colours), DASHBOARD_STATUS_GLYPH, and the DASHBOARD_MIN/MAX_ROWS_PER_
 # COLUMN/PROJECT layout values; the per-project lists reach the Python
 # process through the environment the gather stage exported.
 #

@@ -16,7 +16,11 @@
 #              K/kanban.cfg, K/projects.cfg, K/VERSION, K/projects (the
 #              folder holding the project roots), K/provider-pause and
 #              its entries, this tree's config/default_palette.txt and its
-#              folder; per project P, P/HALT, P/HALT-AFTER,
+#              folder; the wake stop file and its folder (STOP_FILE, else
+#              K/kanban.cfg [wake] stop_file, else K/STOP; a blank
+#              stop_file adds none) and, only for that default, the old
+#              place <temp root>/wakeup/stop and its folder -- the paths
+#              dashboard_stop_file_seen (lib/stop_file.sh) checks; per project P, P/HALT, P/HALT-AFTER,
 #              P/DEFER-LOW-BUGS, P/project.cfg (or the legacy P/PROJECT.cfg),
 #              release-state.md (pp_release_state), P/operator-inbox.md.
 #              Part of every pane's set.
@@ -98,8 +102,9 @@
 # gone since, or is not older than the expansion marker (<stamp>.expanded,
 # written as each expansion starts; an expansion that finds an input in the
 # marker's own tick runs once more before it returns). The inputs are
-# K/projects.cfg and, for a pane watching Tags or Graph (whose members
-# depend on where each project's dev tree is), K/kanban.cfg and each
+# K/projects.cfg, K/kanban.cfg ([wake] stop_file names the stop file;
+# [paths] dev_tree_path a dev tree) and, for a pane watching Tags or Graph
+# (whose members depend on where each project's dev tree is), each
 # project's P/project.cfg and P/PROJECT.cfg (dev_tree_path), and by
 # existence only, each project's dev tree D and D/.git (D/.git by its time
 # too when it is a file); for a D that holds no git dir, also D/HEAD and
@@ -115,7 +120,8 @@
 # SOURCE THIS FILE; do not execute it directly. Sourcing defines the
 # variables and functions below and sources lib/project_paths.sh,
 # lib/git_dir_paths.sh and lib/pp_run_ops.sh when their functions are not
-# yet defined. Every function is safe under set -euo pipefail.
+# yet defined; the first expansion sources lib/config_loader.sh the same way
+# (config_wake_stop_file). Every function is safe under set -euo pipefail.
 #
 #   pane_inputs_init <stamp> <renderer command>...
 #       Name the pane's gather stamp and its renderer (a command as argv
@@ -430,16 +436,14 @@ _pane_inputs_expand_pass() {
     _PANE_INPUTS_INPUT_PATHS=() _PANE_INPUTS_INPUT_PRESENT=() _PANE_INPUTS_INPUT_TIMED=()
     { printf '%s\n' "${EPOCHSECONDS:-0}" >| "${PANE_INPUTS_STAMP}.expanded"; } 2>/dev/null \
         || PANE_INPUTS_NOTES+=("the expansion marker ${PANE_INPUTS_STAMP}.expanded could not be written; the expansion's inputs are compared with the gather stamp instead")
-    _pane_inputs_add_input 1 "${k}/projects.cfg"
-    if _pane_inputs_watches Tags || _pane_inputs_watches Graph; then
-        # kanban.cfg [paths] dev_tree_path: the dev tree of a project that
-        # names none of its own.
-        _pane_inputs_add_input 1 "${k}/kanban.cfg"
-    fi
+    # kanban.cfg [wake] stop_file names the stop file, and [paths]
+    # dev_tree_path the dev tree of a project that names none of its own.
+    _pane_inputs_add_input 1 "${k}/projects.cfg" "${k}/kanban.cfg"
 
     _pane_inputs_add "$k" "" /HALT /HALT_OVERWATCH /HALT-AFTER /DEFER-LOW-BUGS /kanban.cfg /projects.cfg /VERSION \
         /projects /provider-pause "/provider-pause/*"
     _pane_inputs_add "$_PANE_INPUTS_CONFIG_DIR" "" /default_palette.txt
+    _pane_inputs_add_stop_files "$k"
     if _pane_inputs_watches Logs; then
         _pane_inputs_add_declared "${PANE_INPUTS_LOG_PATHS[$PANE_INPUTS_RENDERER]:-}" ""
     fi
@@ -519,6 +523,33 @@ _pane_inputs_expand_pass() {
             /config /shallow /refs /info "/info/*" /objects "/objects/*/" "/objects/pack/*" "/objects/info/**"
         _pane_inputs_add "$dev" /.mailmap
     done
+    return 0
+}
+
+# _pane_inputs_add_stop_files <kanban root>: add the wake stop file and the
+# folder holding it, resolved as dashboard_stop_file_seen (lib/stop_file.sh)
+# resolves it, and for the default stop file the old place
+# <temp root>/wakeup/stop and its folder. Each path is a base of its own, so
+# no character of it is read as a glob. A blank stop_file adds nothing.
+_pane_inputs_add_stop_files() {
+    local k="$1" cfg path origin old
+    if ! declare -F config_wake_stop_file >/dev/null 2>&1; then
+        # shellcheck source=../../lib/config_loader.sh
+        source "${_PANE_INPUTS_LIB_DIR}/../../lib/config_loader.sh" 2>/dev/null || {
+            PANE_INPUTS_NOTES+=("the stop file path could not be resolved: lib/config_loader.sh did not load")
+            return 0
+        }
+    fi
+    cfg="${k%/}/kanban.cfg"
+    path="$(KANBAN_ROOT="$k" config_wake_stop_file "$cfg" 2>/dev/null)" || path=""
+    [[ -n "$path" ]] || return 0
+    _pane_inputs_add "$path"
+    [[ "$path" != */* ]] || _pane_inputs_add "${path%/*}"
+    origin="$(KANBAN_ROOT="$k" config_wake_stop_file_source "$cfg" 2>/dev/null)" || origin=""
+    [[ "$origin" == "default" && -n "${PGAI_AGENT_KANBAN_TEMP_DIR:-}" ]] || return 0
+    old="${PGAI_AGENT_KANBAN_TEMP_DIR%/}/wakeup"
+    _pane_inputs_add "${old}/stop"
+    _pane_inputs_add "$old"
     return 0
 }
 

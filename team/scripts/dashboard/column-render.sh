@@ -83,14 +83,25 @@
 #   DASHBOARD_ROWS_PER_COLUMN           — global rows override (read from config.cfg)
 #   NO_COLOR                            — set non-empty to disable ANSI colors
 #   TERM=dumb                           — also disables ANSI colors
+#   PGAI_DASHBOARD_COLOR_WORKING / _DONE / _BLOCKED
+#                                       — running, done (wont-do, duplicate)
+#                                         and blocked row colours; else
+#                                         kanban.cfg [dashboard] color_working /
+#                                         color_done / color_blocked, else
+#                                         yellow / green / red
 
 set -euo pipefail
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
 # This script's directory. Built without dirname (one process fewer on every
-# board column render -- see the fast path below).
+# board column render -- see the fast path below). A start through a symlink
+# follows the link first, so the directory is the real one; only that start
+# costs a readlink.
 _column_render_self="${BASH_SOURCE[0]}"
+if [[ -L "$_column_render_self" ]]; then
+    _column_render_self="$(readlink -f -- "$_column_render_self")"
+fi
 [[ "$_column_render_self" == */* ]] || _column_render_self="./${_column_render_self}"
 SCRIPT_DIR="$(cd "${_column_render_self%/*}" && pwd)"
 

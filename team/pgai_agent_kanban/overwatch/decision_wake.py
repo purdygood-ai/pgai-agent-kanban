@@ -234,12 +234,15 @@ class Stop:
         subject:     The task ID, or ``halt:<project>`` / ``project:<project>``.
         inputs:      What ``decide`` reads.
         status_file: The task's status.md, for a task stop.
+        error:       What stopped a blocked task's inputs from being
+                     gathered; such a stop is reported, never decided.
     """
 
     item: str
     subject: str
     inputs: dc.DecisionInput
     status_file: Path | None = None
+    error: BaseException | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,7 +283,7 @@ class WakeReport:
         results:  One :class:`StopResult` per stop decided, in order.
         stopped:  Why the run stopped before deciding every stop, if it did.
         warnings: Things that did not stop the run (the runaway counters
-                  could not be read, a stop that could not be gathered).
+                  could not be read, a status.md that could not be read).
     """
 
     project: str
@@ -423,9 +426,10 @@ def gather(
     """Every stop in *project*, in the order they are decided, with decide's
     inputs. Reads only (block triage's plan and facts run read-only git).
 
-    A task whose stop cannot be gathered (an unreadable status.md, a
-    ``[overwatch] requeue_budget`` that is not a whole number) is left out
-    and named in *warnings* when a list is given.
+    A blocked task whose inputs cannot be gathered (a ``[overwatch]
+    requeue_budget`` that is not a whole number) is handed back as a stop
+    carrying the error, for the run to report. A task whose status.md
+    cannot be read is left out and named in *warnings* when a list is given.
     """
     ctx = OpsContext(kanban_root=kanban_root)
     moment = moment_or_now(now)
@@ -448,6 +452,7 @@ def gather(
     budget = _Budget(ctx, project)
     tasks_dir = ctx.tasks_dir(project)
     for status in sorted(tasks_dir.glob("*/status.md")) if tasks_dir.is_dir() else []:
+        state = ""
         try:
             text = status.read_text(encoding="utf-8")
             state = ts.section_value(text, "State").strip().upper()
@@ -476,7 +481,12 @@ def gather(
                 )
                 needs_human.append(Stop(ITEM_NEEDS_HUMAN, status.parent.name, inputs, status))
         except _STOP_FAILURES as exc:
-            if warnings is not None:
+            if state == "BLOCKED":
+                inputs = dc.DecisionInput(
+                    subject=dc.SUBJECT_BLOCK, project=project, task_id=status.parent.name, task_state=state, **common
+                )
+                blocks.append(Stop(ITEM_BLOCK, status.parent.name, inputs, status, error=exc))
+            elif warnings is not None:
                 key, message, _remedy = _failure_fields(exc, ctx, project)
                 warnings.append(f"{status.parent.name}: not decided this firing ({key}: {message})")
     stops += blocks + needs_human
@@ -730,6 +740,9 @@ def run_project(
         warnings=report.warnings,
     )
     for stop in stops:
+        if stop.error is not None:
+            report.results.append(_failed(ctx, stop, stop.error, None, report=not dry_run))
+            continue
         try:
             line = _decide_one(
                 ctx,

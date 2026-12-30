@@ -35,6 +35,12 @@ Coverage:
   - This checkout's in-repo hook, .pgai/hooks/deep-verify.sh, resolves
     with source in-repo under --dry-run when allow_in_repo_hooks = true.
   - An unregistered --project refuses dual-channel and writes nothing.
+  - A python3 older than 3.12 first on PATH, on demand or --scheduled and
+    due: the guard's refusal is the one error printed, once; exit 1, no hook
+    runs, no log folder, record or bug. On a supported python3 a scheduled
+    run that is not due prints its one narration line and exits 0, and a
+    run whose result cannot be classified still ends with
+    deep_verify.result_unreadable.
   - --image or --operator-approved given to deep-verify.sh before the bare
     -- is refused dual-channel before anything runs; the remedy, run as
     printed, runs the hook with those words after --.
@@ -168,18 +174,24 @@ def _run(
     args: list,
     *,
     script: pathlib.Path = _DEEP_VERIFY_SCRIPT,
+    path_dirs: tuple = (),
+    extra_env: dict | None = None,
 ) -> subprocess.CompletedProcess:
-    env = _env(tmp_path, kanban_root, dev_tree)
+    env = _env(tmp_path, kanban_root, dev_tree, path_dirs=path_dirs)
+    env.update(extra_env or {})
     return subprocess.run(["bash", str(script), *args], capture_output=True, text=True, env=env, timeout=90)
 
 
-def _env(tmp_path: pathlib.Path, kanban_root: pathlib.Path, dev_tree: pathlib.Path | None) -> dict:
+def _env(
+    tmp_path: pathlib.Path, kanban_root: pathlib.Path, dev_tree: pathlib.Path | None, *, path_dirs: tuple = ()
+) -> dict:
+    """The scrubbed environment a run gets; *path_dirs* go first on PATH (a stub python3)."""
     extra = {"PGAI_AGENT_KANBAN_ROOT_PATH": str(kanban_root)}
     if dev_tree is not None:
         extra["PGAI_DEV_TREE_PATH"] = str(dev_tree)
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    return build_scrubbed_env(home_dir=home, extra_env=extra)
+    return build_scrubbed_env(home_dir=home, extra_path_dirs=path_dirs, extra_env=extra)
 
 
 def _ledger_path(kanban_root: pathlib.Path, project: str = _PROJECT) -> pathlib.Path:
@@ -491,6 +503,113 @@ def test_unregistered_project_refuses_dual_channel_and_writes_no_record(tmp_path
     assert "message:" in result.stderr
     assert "remedy:" in result.stderr
     assert not _ledger_path(kanban_root, "nonexistent-project").exists()
+
+
+# ---------------------------------------------------------------------------
+# One error contract: an older python3, and a result that cannot be classified
+# ---------------------------------------------------------------------------
+
+# A hook that takes write permission off its own log folder, so the classifier
+# cannot write result.json there and the run cannot be classified.
+_HOOK_LOCKS_ITS_LOG_DIR = '#!/usr/bin/env bash\nchmod a-w "$PGAI_DEEP_VERIFY_LOG_DIR"\nexit 0\n'
+
+
+def _error_lines(result: subprocess.CompletedProcess) -> list:
+    return [line for line in (result.stdout + result.stderr).splitlines() if line.startswith("error:")]
+
+
+# A clock inside the default 03:00-03:59 UTC off-hours window, and one outside it.
+_NOW_IN_WINDOW = "2026-09-10T03:15:00+00:00"
+_NOW_OUTSIDE_WINDOW = "2026-09-10T12:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "mode_args",
+    [[], ["--scheduled"]],
+    ids=["on-demand", "scheduled-and-due"],
+)
+def test_older_python3_prints_the_guard_refusal_once_and_runs_and_records_nothing(
+    tmp_path: pathlib.Path, mode_args: list
+) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    dev_tree, _ = _make_dev_tree(tmp_path)
+    marker = tmp_path / "hook-ran.txt"
+    _write_hook(kanban_root, f"#!/usr/bin/env bash\ntouch '{marker}'\nexit 0\n")
+    log = tmp_path / "python39.log"
+    old_bin = tmp_path / "old-bin"
+    old_bin.mkdir()
+    stub = old_bin / "python3"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        'if [[ "${1:-}" == "--version" ]]; then echo "Python 3.9.18"; exit 0; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    result = _run(
+        tmp_path,
+        kanban_root,
+        dev_tree,
+        ["--project", _PROJECT, *mode_args],
+        path_dirs=(old_bin,),
+        extra_env={"PGAI_DEEP_VERIFY_NOW": _NOW_IN_WINDOW},
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert _error_lines(result) == ["error:   python_version_guard.too_old"], output
+    assert "deep_verify.result_unreadable" not in output and "[hook deep-verify]" not in output, output
+    assert not marker.exists(), "the hook ran under an old python3"
+    assert not _ledger_path(kanban_root).exists()
+    assert not _logs_root(kanban_root).exists()
+    assert _bug_files(kanban_root) == []
+    assert log.read_text(encoding="utf-8").splitlines() == ["--version"], output
+
+
+def test_scheduled_run_not_due_on_a_supported_python3_prints_its_narration_and_exits_zero(
+    tmp_path: pathlib.Path,
+) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    dev_tree, _ = _make_dev_tree(tmp_path)
+    marker = tmp_path / "hook-ran.txt"
+    _write_hook(kanban_root, f"#!/usr/bin/env bash\ntouch '{marker}'\nexit 0\n")
+
+    result = _run(
+        tmp_path,
+        kanban_root,
+        dev_tree,
+        ["--project", _PROJECT, "--scheduled"],
+        extra_env={"PGAI_DEEP_VERIFY_NOW": _NOW_OUTSIDE_WINDOW},
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert _error_lines(result) == [], output
+    assert [line for line in result.stdout.splitlines() if line.strip()] == [
+        f"deep-verify: project={_PROJECT} scheduled run not due "
+        "(outside off-hours window 03:00-03:59 UTC; checked at 12:00 UTC)"
+    ], output
+    assert not marker.exists(), "a scheduled run that is not due ran the hook"
+    assert not _ledger_path(kanban_root).exists()
+    assert not _logs_root(kanban_root).exists()
+
+
+def test_result_that_cannot_be_classified_on_a_supported_python3_keeps_its_own_error(tmp_path: pathlib.Path) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    dev_tree, _ = _make_dev_tree(tmp_path)
+    _write_hook(kanban_root, _HOOK_LOCKS_ITS_LOG_DIR)
+
+    result = _run(tmp_path, kanban_root, dev_tree, ["--project", _PROJECT])
+    for run_dir in _logs_root(kanban_root).iterdir():
+        run_dir.chmod(0o755)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert _error_lines(result) == ["error:   deep_verify.result_unreadable"], output
+    assert not _ledger_path(kanban_root).exists()
+    assert _bug_files(kanban_root) == []
 
 
 # ---------------------------------------------------------------------------

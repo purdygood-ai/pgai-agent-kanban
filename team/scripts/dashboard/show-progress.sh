@@ -18,11 +18,17 @@
 #   Progress: ▓▓▓▓▓▓▓░░░░░░░░ 45%  (5/11 done, 1 working)
 #
 # Usage:
-#   show-progress.sh [--kanban-root <path>] [--compact] [-h|--help]
+#   show-progress.sh [--project <name>] [--kanban-root <path>] [--compact] [-h|--help]
 #
 # Flags:
-#   --compact   One-line summary format (used by show-status-window.sh)
-#   -h, --help  Print this usage and exit 0
+#   --project <name>  The project whose progress is shown; --project=<name>
+#                     is the same flag as one word. Without it the project
+#                     is PGAI_PROJECT_NAME. A --project with no value or an
+#                     empty one, --project= included, exits 1 with
+#                     dashboard_show_progress.project_needs_value on stderr
+#                     and nothing on stdout.
+#   --compact         One-line summary format (used by show-status-window.sh)
+#   -h, --help        Print this usage and exit 0
 #
 # Configuration (kanban.cfg [dashboard], overridden by the environment):
 #   color_done    / PGAI_DASHBOARD_COLOR_DONE     — done bar color (default: green)
@@ -70,9 +76,24 @@ while [[ $_i -lt ${#_args[@]} ]]; do
   arg="${_args[$_i]}"
   if [[ "$arg" == "--compact" ]]; then
     COMPACT_MODE=true
-  elif [[ "$arg" == "--project" ]]; then
-    _next=$(( _i + 1 ))
-    PROJECT_NAME="${_args[$_next]:-}"
+  elif [[ "$arg" == "--project" || "$arg" == --project=* ]]; then
+    # --project=NAME is one word; --project NAME is two.
+    if [[ "$arg" == --project=* ]]; then
+      _next=$_i
+      PROJECT_NAME="${arg#--project=}"
+    else
+      _next=$(( _i + 1 ))
+      PROJECT_NAME="${_args[$_next]:-}"
+    fi
+    if [[ -z "$PROJECT_NAME" || "$PROJECT_NAME" == --* ]]; then
+      source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+      # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would show another project
+      PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_show_progress.project_needs_value" \
+        "show-progress.sh: --project needs a value (see show-progress.sh --help)" \
+        "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+      # CENSUS-ANCHOR: dashboard-show-progress-project-needs-value-01
+      exit 1
+    fi
     _i=$_next
   fi
   _i=$(( _i + 1 ))

@@ -2,7 +2,8 @@
 # scripts/remove-project.sh
 #
 # Unregister a project from projects.cfg. With --force, also delete the
-# project directory under projects/<name>/, the project's temp subtree, its
+# project directory under projects/<name>/, the project's temp subtree, the
+# temp folder its [project] temp_dir names when that folder is its alone, its
 # wake-batch guard and lock-starvation records under locks/ and the
 # task-liveness records of its tasks (--dry-run --force lists them).
 #

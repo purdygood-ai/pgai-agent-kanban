@@ -7,6 +7,7 @@
 #   cm/release.sh [--project <name>] --force --reason <text>     (operator only)
 #
 # --project <name>   explicit project name (overrides PGAI_PROJECT_NAME env var)
+# --kanban-root DIR  kanban root to act on, anywhere on the line (lib/env_bootstrap.sh)
 # --decide-only      print the ship-policy decision and exit (0 ship, 3 HALT)
 #                     without writing anything (release_decide_only.sh)
 # --detailed-exit    a HALT exits 7 and an approval-gate refusal 9, not 1
@@ -23,7 +24,7 @@
 #                            release-state.md
 # --overwatch-lane-b-ship   OVERWATCH's ship path: admits --force under an
 #                            agent wake only when --reason exactly matches a
-#                            live INTENT.md entry
+#                            live INTENT.md entry that names the open release
 #
 # Thin driver: argument parsing plus an ordered composition of the CM
 # release lib stages under team/scripts/lib/cm/, sourced and called below in
@@ -74,6 +75,16 @@
 # push_to_remote = true; otherwise (an absent key included) the release says
 # nothing retries it and names scripts/cm/push-watchdog.sh to run by hand.
 
+# env_bootstrap.sh exports PGAI_AGENT_KANBAN_ROOT_PATH and touches no
+# project/repo state, so the force-override refusals below still run before
+# any is touched. Sourced before the argument loop, it consumes
+# --kanban-root DIR wherever it sits; the loop never sees the option.
+# shellcheck source=../lib/env_bootstrap.sh
+# BLOCK-WORTHY: the prelude refused and printed its own dual-channel block;
+# without the root it names no release can ship against the intended install.
+# CENSUS-ANCHOR: release-env-bootstrap-01
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
+
 # --- Argument parsing ---
 # Done before strict mode so error messages are clean.
 PROJECT_ARG=""
@@ -116,13 +127,14 @@ _cm_release_usage() {
   echo "  --project <name>  project name (required when PGAI_PROJECT_NAME not set)" >&2
   echo "  --decide-only     print the ship-policy decision and exit; writes nothing but a trigger-8 window" >&2
   echo "  --detailed-exit   a HALT exits 7, the approval-gate refusal 9, instead of 1" >&2
+  env_bootstrap_kanban_root_help >&2 || true
   echo "  --help, -h        print full usage and exit 0" >&2
   echo "" >&2
   echo "Operator-only options:" >&2
   echo "  --force                  override a ship-policy stop (refused under an agent wake)" >&2
   echo "  --reason <text>          required with --force; recorded verbatim in release-state.md" >&2
   echo "  --overwatch-lane-b-ship  admit --force under an agent wake only when --reason" >&2
-  echo "                           exactly matches a live INTENT.md entry" >&2
+  echo "                           exactly matches a live INTENT.md entry naming the open release" >&2
 }
 
 _cm_release_help() {
@@ -162,6 +174,7 @@ Arguments:
                     Every other status keeps its meaning, and with
                     --decide-only a HALT decision still exits 3. For a
                     scripted caller; agents do not pass it.
+$(env_bootstrap_kanban_root_help)
   --help, -h        print this message and exit 0
 
 Operator-only options:
@@ -176,8 +189,9 @@ Operator-only options:
   --overwatch-lane-b-ship
                     OVERWATCH's ship path, not for use by hand: admits
                     --force under an agent wake only when --reason exactly
-                    matches a live entry in the project's INTENT.md;
-                    refused otherwise.
+                    matches a live entry in the project's INTENT.md and
+                    that entry names the open release whole (v1.0.10 does
+                    not name v1.0.1); refused otherwise.
   Usage: $(basename "$0") --project <name> --force --reason "<text>"
 
 Project context resolution (highest to lowest precedence):
@@ -215,18 +229,21 @@ Exit codes:
      --decide-only is refused with 1 before anything is read or written
   3  --decide-only: the decision is HALT (nothing is written but a
      trigger-8 HALT's window record), with or without --detailed-exit
-  5  Not shipped: the squash into main conflicted (trigger 5). The squash
-     was backed out, the RC cancelled and its cargo returned for rebundling
-     through the resolution stage's CANCEL-AND-REBUNDLE drill (its open
-     tasks, this release task included, are closed WONT-DO), and one
-     operator inbox entry names every conflicting path. No HALT is written.
-     When the resolution matrix does not allow the cancel (an approval
-     gate, the retry ceiling), the trigger 5 HALT is written instead (status
-     1, 7 with --detailed-exit)
-  6  Not shipped: the release tag is already on the remote (trigger 7).
-     One operator inbox entry names the tag; no HALT is written and
-     nothing changes locally (main returns to its pre-release commit, no
-     tag is cut, the RC branch and release-state.md are untouched)
+  5  Not shipped: the squash into main conflicted (trigger 5). It was backed
+     out, the RC cancelled and its cargo returned for rebundling through the
+     CANCEL-AND-REBUNDLE drill (its open tasks, this release task included,
+     closed WONT-DO); one inbox entry names every conflicting path, no HALT.
+     Where the resolution matrix forbids the cancel (an approval gate, the
+     retry ceiling) the trigger 5 HALT is written (1, 7 with --detailed-exit).
+     Or: the run's CM release task (PGAI_CM_SCRIPTED_RELEASE_TASK, else
+     PGAI_TASK_ID) is for an unreleased version other than the Active RC:
+     nothing is shipped or changed and that task is set WONT-DO
+  6  Not shipped: the release tag is already on the remote (trigger 7). One
+     inbox entry names the tag; no HALT, nothing changes locally (main back
+     at its pre-release commit, no tag cut, RC branch and release-state.md
+     untouched). Or: the run's release task is for a released version (its
+     tag exists) other than the Active RC, or no release is open (Active RC
+     none, no RC branch): nothing changes, the task is DONE
   7  --detailed-exit only: a HALT condition. The HALT file, the
      release-state.md HALT Event and the operator inbox entry are written
      as for status 1
@@ -330,19 +347,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# env_bootstrap.sh resolves and exports PGAI_AGENT_KANBAN_ROOT_PATH only —
-# it touches no project/repo state (no git, no release-state.md, no HALT
-# file), so sourcing it this early does not weaken the "before ANY
-# project/repo state is touched" guarantee the force-override refusals
-# below still rely on; it must simply run before this script's own first
-# reference to PGAI_AGENT_KANBAN_ROOT_PATH, which is the Lane B admission
-# check further down (_cm_release_lane_b_intent_verified's first argument).
-# shellcheck source=../lib/env_bootstrap.sh
-# BLOCK-WORTHY: the prelude refused and printed its own dual-channel block;
-# without the root it names no release can ship against the intended install.
-# CENSUS-ANCHOR: release-env-bootstrap-01
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
-
 # --- Operator force-override refusals ---
 # Both refusals below must run before ANY project/repo state is touched
 # (before project/config resolution, before the RC branch is even
@@ -357,12 +361,9 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 # shellcheck source=../lib/error_contract.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
 
-# pp_run_ops.sh is also safe to source this early: it is self-locating
-# (BASH_SOURCE[0]-only, no env/project dependency) and sourcing it twice is
-# harmless (this script sources it again, unconditionally, further below
-# for its ordinary post-bootstrap uses). Needed here so the Lane B
-# verification helper immediately below can compose a correct PYTHONPATH
-# before project/config resolution has run.
+# pp_run_ops.sh is self-locating (BASH_SOURCE[0] only), so it is safe to source
+# this early and again below; the Lane B verification helper immediately below
+# needs it to compose PYTHONPATH before project/config resolution has run.
 # shellcheck source=../lib/pp_run_ops.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
 # --detailed-exit's HALT status and the diagnosis-session refusal below.
@@ -370,30 +371,24 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/detailed_exit.sh"
 
 # Helper: independently verify that *reason* is the verbatim declaration
-# text of a LIVE entry in <kanban_root>/projects/<project>/INTENT.md, read
-# through the canonical parser
+# text of a LIVE entry in <kanban_root>/projects/<project>/INTENT.md that
+# names the project's open release (## Active RC of its release-state.md)
+# whole, read through the canonical parser
 # (pgai_agent_kanban.overwatch.intent.parse_entries) — the SAME parser
 # Lane B's own classifier (pgai_agent_kanban.overwatch.resolution_matrix.
-# classify_lane) uses, so this check and that classifier can never disagree
-# about what counts as a match. This is the sole authority behind the Lane
-# B narrow admission below: the flag OVERWATCH passes proves nothing by
-# itself, only this independent re-read of the live ledger does.
+# classify_lane) uses. This is the sole authority behind the Lane B narrow
+# admission below: the flag OVERWATCH passes proves nothing by itself, only
+# this independent re-read of the live ledger does.
 # Usage: _cm_release_lane_b_intent_verified <kanban_root> <project> <reason>
-# Returns 1 (no admission) for a missing kanban_root/project, an absent
-# INTENT.md, or a reason that is not an exact match for some entry's
-# declaration text — fail-closed throughout, exactly like the parser it
-# calls (an unreadable/malformed INTENT.md parses to zero entries there,
-# which never matches anything here either).
+# Returns 1 (no admission), printing which test failed, for a missing
+# kanban_root/project, no entry that is exactly the reason (an absent,
+# unreadable or malformed INTENT.md included), no open release, or an entry
+# that does not name the open release — fail-closed throughout.
 _cm_release_lane_b_intent_verified() {
-  local kanban_root="$1"
-  local project="$2"
-  local reason="$3"
-  if [[ -z "$kanban_root" || -z "$project" ]]; then
-    return 1
-  fi
-  local intent_file="${kanban_root}/projects/${project}/INTENT.md"
-  [[ -f "$intent_file" ]] || return 1
-  pp_run_ops pgai_agent_kanban.overwatch.intent declares "$intent_file" "$reason"
+  local kanban_root="$1" project_dir="$1/projects/$2" reason="$3"
+  [[ -n "$kanban_root" && -n "$2" ]] || { echo "no project was resolved to read INTENT.md from"; return 1; }
+  pp_run_ops pgai_agent_kanban.overwatch.intent declares "${project_dir}/INTENT.md" "$reason" \
+    "$(pp_run_ops pgai_agent_kanban.cm.read_state_field "${project_dir}/release-state.md" "Active RC")"
 }
 
 # --decide-only predicts the unforced decision and writes nothing, so it
@@ -473,17 +468,17 @@ if [[ "$FORCE_ARG" == "true" ]]; then
       # declaration is the entire authority (requirements doc, "Lane B —
       # declared operator intent"), and this script never manufactures one
       # on the caller's behalf.
-      if _cm_release_lane_b_intent_verified \
+      if _lane_b_miss="$(_cm_release_lane_b_intent_verified \
            "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" \
            "${PROJECT_ARG:-${PGAI_PROJECT_NAME:-}}" \
-           "$FORCE_REASON"; then
-        echo "[cm-release] OVERWATCH LANE B: --force admitted under wake context — --reason verbatim-matches a live INTENT.md entry for this project." >&2
+           "$FORCE_REASON")"; then
+        echo "[cm-release] OVERWATCH LANE B: --force admitted under wake context — --reason verbatim-matches a live INTENT.md entry that names the open release." >&2
       else
         echo "" >&2
         pgai_emit_error_contract \
           "cm-release.overwatch-lane-b.intent-not-matched" \
-          "--overwatch-lane-b-ship was passed together with --force --reason under PGAI_AGENT_WAKE_ACTIVE=1, but --reason does not verbatim-match any live entry in the resolved project's INTENT.md — Lane B's declared-intent authority requires an exact match, never a partial or thematic one." \
-          "Add (or correct) a dated entry in the project's INTENT.md whose declaration text is byte-for-byte identical to --reason — not merely containing it as a substring alongside other words — then re-invoke; or, if this was never meant to be a Lane B ship, drop --overwatch-lane-b-ship and --force entirely and let the block escalate to Lane C for a human."
+          "--overwatch-lane-b-ship was passed together with --force --reason under PGAI_AGENT_WAKE_ACTIVE=1, but ${_lane_b_miss:-no live INTENT.md entry matched} — Lane B's declared-intent authority requires an entry equal to --reason that names the open release whole, never a partial or thematic match." \
+          "Add (or correct) a dated entry in the project's INTENT.md whose declaration text is byte-for-byte identical to --reason and names the open release whole (its RC branch or its version), then re-invoke; or, if this was never meant to be a Lane B ship, drop --overwatch-lane-b-ship and --force entirely and let the block escalate to Lane C for a human."
         # BLOCK-WORTHY: an approval-by-design invariant -- OVERWATCH's own
         # Lane B claim must be independently proven against the live
         # INTENT.md ledger before the operator-only override is admitted;
@@ -654,7 +649,7 @@ cm_release_approval_gate_check
 # original execution order (4c, 4d, 4b, 4e, 4f) — HALT precedence is
 # load-bearing there; see that function's own header doc.
 #
-# NOTE: run in a subshell — _run_release_hook calls exit 1 on failure.
+# NOTE: run in a subshell — with --exit-code, _run_release_hook exits with the hook's code.
 _cm_run_pre_squash_hook_step() {
   echo "[Step 4b] Running pre-squash hook (if present)..."
   CM_RESOLVED_HOOK_PATH=""
@@ -675,16 +670,17 @@ _cm_run_pre_squash_hook_step() {
       [[ "${CM_RESOLVED_HOOK_IS_TEMP:-0}" == "1" ]] && rm -f "$CM_RESOLVED_HOOK_PATH"
       cm_halt "cm-release.trigger-4.pre-squash-hook-runner-failed" "Trigger 4: ${_CM_HOOK_RUNNER_FAULT_MESSAGE}" "$_CM_HOOK_RUNNER_FAULT_REMEDY" --inbox
     fi
-    ( _run_release_hook "cm-release-pre-squash" "$CM_RESOLVED_HOOK_PATH" ) || _pre_squash_rc=$?
+    ( _run_release_hook "cm-release-pre-squash" "$CM_RESOLVED_HOOK_PATH" --exit-code ) || _pre_squash_rc=$?
   fi
   # Clean up the materialized RC-branch hook file (only set when the resolver
   # read the hook from the RC branch's git tree rather than a persistent path).
   [[ "${CM_RESOLVED_HOOK_IS_TEMP:-0}" == "1" ]] && rm -f "$CM_RESOLVED_HOOK_PATH"
   if [[ $_pre_squash_rc -ne 0 ]]; then
+    cm_hook_fix_text "$CM_RESOLVED_HOOK_PATH"  # the file to fix: for a hook read from the RC branch, the commit there
     cm_halt \
       "cm-release.trigger-4.pre-squash-hook-failed" \
       "Trigger 4: the cm-release-pre-squash hook exited non-zero (rc=${_pre_squash_rc}) for ${ACTIVE_RC} — the finalization mechanic is broken, so the squash cannot proceed safely." \
-      "Inspect the [hook cm-release-pre-squash]-prefixed lines printed above for the hook's own diagnostic output, fix the hook, then re-run scripts/cm/release.sh." \
+      "Inspect the [hook cm-release-pre-squash]-prefixed lines printed above for the hook's own diagnostic output, ${CM_HOOK_FIX_STEPS}, then re-run scripts/cm/release.sh." \
       --inbox
   fi
 }

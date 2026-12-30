@@ -20,7 +20,8 @@
 #   through pp_git_remote_name) and the variables it reads: RELEASE_TAG,
 #   RC_BRANCH, MAIN_BRANCH, _CM_PUSH_TO_REMOTE (release_preflight.sh) and
 #   the four _CM_*_OUTCOME values cm_release_close initialises and its
-#   Steps 10, 11 and 14 record. It needs to exist by call time only.
+#   Steps 10, 11 and 14 record (a kept RC branch reads "kept <tip>" or
+#   "kept <new branch name>"). It needs to exist by call time only.
 
 # Guard against double-sourcing.
 if declare -F _cm_release_print_origin_summary_lines >/dev/null 2>&1; then
@@ -65,6 +66,7 @@ _cm_release_print_origin_summary_lines() {
       case "${_CM_RC_LOCAL_DELETE_OUTCOME:-not-run}" in
         deleted)        _local_part="deleted locally" ;;
         already-absent) _local_part="already absent locally" ;;
+        "kept "*)       _local_part="kept locally as ${_CM_RC_LOCAL_DELETE_OUTCOME#kept } (it holds a commit this release does not; see the operator inbox)" ;;
         *)              _local_part="local deletion did not run" ;;
       esac
       case "${_CM_RC_ORIGIN_DELETE_OUTCOME:-not-run}" in
@@ -74,6 +76,8 @@ _cm_release_print_origin_summary_lines() {
           echo "  - $RC_BRANCH already absent on ${_remote}; ${_local_part}" ;;
         FAILED)
           echo "  - $RC_BRANCH still on ${_remote} (its deletion was refused; see the Push Lag Event); ${_local_part}" ;;
+        "kept "*)
+          echo "  - $RC_BRANCH kept on ${_remote} at ${_CM_RC_ORIGIN_DELETE_OUTCOME#kept } (a commit this release does not hold; see the operator inbox); ${_local_part}" ;;
         skipped)
           echo "  - $RC_BRANCH ${_local_part}; ${_remote} not touched (local only, push_to_remote=false)" ;;
         *)

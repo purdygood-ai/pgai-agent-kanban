@@ -405,6 +405,34 @@ def test_failed_state_query_exits_one_dual_channel(sandbox, fmt):
     assert "exec ps" not in sandbox.commands()
 
 
+@pytest.mark.parametrize("fmt", [(), ("--json",)], ids=["text", "json"])
+def test_container_of_another_install_is_not_reported_as_this_roots(sandbox, fmt):
+    other = sandbox.tmp / "other install"
+    other.mkdir()
+    env = [f"PGAI_AGENT_KANBAN_ROOT_PATH={other}"]
+    processes = [scheduler_process(_SCHEDULER_PID, other)]
+    sandbox.scenario(containers={_NAME: container(image=_IMAGE, processes=processes, env=env)})
+
+    result = sandbox.status(*fmt)
+
+    assert result.returncode == 1, _diagnostic(result)
+    fields = _contract(result.stderr)
+    assert fields.get("error") == "container_status.container_of_another_root", _diagnostic(result)
+    assert str(other) in fields["message"] and "--name" in fields["message"], fields
+    assert result.stdout == "", _diagnostic(result)
+    assert "exec ps" not in sandbox.commands()
+
+
+def test_container_of_this_root_reports_its_kanban_root_in_json(sandbox):
+    env = [f"PGAI_AGENT_KANBAN_ROOT_PATH={sandbox.root}"]
+    processes = [scheduler_process(_SCHEDULER_PID, sandbox.root)]
+    sandbox.scenario(containers={_NAME: container(image=_IMAGE, processes=processes, env=env)})
+    result, data = sandbox.status_json()
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert data["container"]["kanban_root"] == str(sandbox.root), data["container"]
+
+
 def test_failed_process_listing_on_a_running_container_exits_one(sandbox):
     sandbox.running()
     sandbox.scenario(failures={"exec ps": {"exit": 126, "stderr": "OCI runtime exec failed: permission denied"}})

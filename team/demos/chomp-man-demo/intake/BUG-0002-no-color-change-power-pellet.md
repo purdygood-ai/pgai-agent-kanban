@@ -1,10 +1,11 @@
 # BUG-0002-no-color-change-power-pellet
 
+**Bug ID:** BUG-0002-no-color-change-power-pellet
+**Filed By:** operator
+**Severity:** low
+
 ## Status
 open
-
-## Severity
-low
 
 ## Component
 pgai-chomp-man.py (Chomp-Man sprite rendering during the power-pellet / edible-dragon

@@ -44,9 +44,10 @@ Creators
 --------
 ``creator`` is the repository path of the file that makes the name, or
 :data:`DECLARED` when nothing in the code the name-list lint follows makes
-it today -- a name an earlier release or a test harness left, or one a
-script writes into a folder that only defaults to the temp root -- which
-stays on the list so the purge still removes it. ``note`` says where such
+it today -- a name an earlier release or a test harness left, one a
+script writes into a folder that only defaults to the temp root, or one a
+script reaches through a path it builds itself -- which stays on the list
+so the purge still removes it. ``note`` says where such
 a name comes from.
 
 Variable-name sites
@@ -225,7 +226,7 @@ TEMP_NAMES: tuple[TempName, ...] = (
         ".kanban-root",
         DECLARED,
         KEEP,
-        "a project subtree's owner marker, naming the kanban root that made it; written by "
+        "a project subtree's owner marker, naming the install that made it (kanban root and install id); written by "
         "pgai_project_temp_dir (team/scripts/lib/temp.sh, which the name-list lint reads for joins only)",
     ),
     _entry("api", "team/scripts/api-server.sh", KEEP, "the running API server's log"),
@@ -290,6 +291,12 @@ TEMP_NAMES: tuple[TempName, ...] = (
         SELF,
         "a release hook copied from the RC branch, used while that release runs",
     ),
+    _entry(
+        "cold-lane-output.*",
+        "team/scripts/run-cold-build-tests.sh",
+        SELF,
+        "the cold-build lane's copy of pytest's output, read for its closing line",
+    ),
     _entry("collect_traces*", "team/scripts/collect-reasoning-traces.sh", SELF),
     _entry("config-key-render-*", "team/scripts/lint_config_key_coverage.py", SELF),
     _entry("container-build.*", "team/scripts/container-build.sh", SELF),
@@ -298,6 +305,12 @@ TEMP_NAMES: tuple[TempName, ...] = (
     _entry("container-status.*", "team/scripts/container-status.sh", SELF),
     _entry("container-up.*", "team/scripts/container-up.sh", SELF),
     _entry("crontab_resolved.*", "team/scripts/install-crontab.sh", SELF),
+    _entry(
+        "deep_verify_ledger_read_err.*",
+        "team/scripts/deep-verify.sh",
+        SELF,
+        "a scheduled run's error output from reading the latest deep-verify ledger record",
+    ),
     _entry("deep_verify_mode_stderr.*", "team/scripts/deep-verify.sh", SELF),
     _entry(
         "deep_verify_resolution.*", "team/scripts/deep-verify.sh", SELF, "a scheduled run's held hook-resolution line"
@@ -323,6 +336,12 @@ TEMP_NAMES: tuple[TempName, ...] = (
     _entry("event-band-signal.*", _EVENT_BAND, SELF),
     _entry("event-band-sorted.*", _EVENT_BAND, SELF),
     _entry("event-band.*", _EVENT_BAND, SELF),
+    _entry(
+        "gated-output.*",
+        "team/scripts/run-gated-tests.sh",
+        SELF,
+        "the docker-gated run's copy of pytest's output, read to count its skips",
+    ),
     _entry(
         "git-index-*",
         "team/pgai_agent_kanban/codegraph/changes.py",
@@ -359,6 +378,7 @@ TEMP_NAMES: tuple[TempName, ...] = (
     _entry("pgai_codegraph_pack.*", _CODEGRAPH, SELF),
     _entry("pgai_codegraph_targeted.*", _CODEGRAPH, SELF),
     _entry("pgai_invoke_exit.*", "team/scripts/lib/wake_driver_invoke.sh", SELF),
+    _entry("po-agent.*", "team/scripts/po-agent.sh", SELF, "a PO session's scratch folder"),
     _entry("pre-merge-guard-*", "team/pgai_agent_kanban/testing/pre_merge.py", SELF),
     _entry("pre-merge-*", "team/pgai_agent_kanban/testing/pre_merge.py", SELF),
     _entry("projects_tmp.*", "team/scripts/lib/projects.sh", SELF),
@@ -369,6 +389,12 @@ TEMP_NAMES: tuple[TempName, ...] = (
         "a gated runner's pre-suite snapshot, deleted once the post-suite checks have read it",
     ),
     _entry("smoke-stale-branches-*", "team/scripts/cleanup/test-stale-artifact-branches.sh", SELF),
+    _entry(
+        "summary-call.*",
+        "team/scripts/lib/summary_model_call.sh",
+        SELF,
+        "one project-summary.sh --llm model call's scratch folder; a call ended by SIGKILL leaves it",
+    ),
     _entry("targeted_lint_findings.*", "team/scripts/lib/gated_runner_lint.sh", SELF),
     _entry(
         "tests",
@@ -440,9 +466,10 @@ TEMP_NAMES: tuple[TempName, ...] = (
     _entry("export-project", "team/scripts/export-project.sh", PURGE),
     _entry(
         "green-ledger",
-        "team/scripts/lib/green_ledger.sh",
+        DECLARED,
         PURGE,
-        "the gated runners' per-RC green ledger in a project subtree; losing it costs one full suite run",
+        "the gated runners' per-RC green ledger in a project subtree, made by team/scripts/lib/green_ledger.sh "
+        "through a path the name-list lint does not follow; losing it costs one full suite run",
     ),
     _entry("harness", "team/scripts/harness/lib/throwaway-root.sh", PURGE, "throwaway kanban roots of the harnesses"),
     _entry("harness_worktrees", "team/scripts/wake/harness.sh", PURGE),
@@ -533,6 +560,13 @@ VARIABLE_NAME_SITES: tuple[VariableSite, ...] = (
         "printf '%s/%s' \"$_framework_root\" \"$_td\"",
         "the project temp folder: projects/<project> by default, inside the listed 'projects' entry, "
         "or the operator's own [project] temp_dir from project.cfg, a name no fixed entry can carry",
+    ),
+    VariableSite(
+        "team/pgai_agent_kanban/ops/projects.py",
+        # _configured_temp_dir, which remove-project --force reads to find the folder it may delete.
+        'return os.path.realpath(f"{temp_root}/{value}") if value else ""',
+        "the same [project] temp_dir folder project_paths.sh joins, read to be deleted, never created; "
+        "a name no fixed entry can carry",
     ),
 )
 

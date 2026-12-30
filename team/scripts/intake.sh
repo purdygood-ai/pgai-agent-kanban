@@ -31,10 +31,11 @@
 # re-file markers at its start or end.  The markers: a re-file word (again,
 # redux, recurring, repeat, repeats, repeated, repeating, refile, refiles,
 # refiled, refiling), an ordinal of two or more (second through tenth, 2nd,
-# 3rd, ...), or one trailing counter (the -3 in lock-leak-3).  Every other
-# word or number names the defect, so pane-shows-3-columns and
-# pane-shows-4-columns are distinct, and so are slugs differing by first,
-# once or another.  An ID mentioned in passing, or a remark on another bug's
+# 3rd, ...), or one trailing counter (the -3 in lock-leak-3).  Two slugs
+# that end in two different numbers name two defects, so login-returns-404
+# and login-returns-500 are distinct.  Every other word or number names the
+# defect, so pane-shows-3-columns and pane-shows-4-columns are distinct, and
+# so are slugs differing by first, once or another.  An ID mentioned in passing, or a remark on another bug's
 # status, is not a citation.  The rule is
 # pgai_agent_kanban.lib.bug_filing.find_same_defect.
 #
@@ -45,11 +46,35 @@
 # Answers).  A draft with that slug and a changed body is deposited as a new
 # bug.  The rule is pgai_agent_kanban.lib.bug_filing.find_closed_redraft.
 #
+# A PRIORITY-* name must follow the same ledger filename contract,
+# PRIORITY-NNNN-<slug>.md (lower-case kebab slug, optional -YYYYMMDD- after
+# the number), or it is refused (exit 2, intake.priority_filename_malformed)
+# before anything is written; the remedy renames it to a valid name.
+#
+# A requirements name must be one discovery's requirements scan plans, for
+# the project's version_semantics (its workflow type's, semver when
+# unreadable): vX.Y.Z-<slug>.md on a semver project, any v<digit>...md name
+# on a label one. Any other is refused (exit 2,
+# intake.requirements_filename_malformed) before anything is written. The
+# rule is pgai_agent_kanban.lib.filename_contract.filename_semantics_eligible,
+# the one discovery runs.
+#
 # A requirements file's vX.Y.Z-<slug>.md name carries its target version.
 # One whose "## Target Version" names a different dotted version is refused
 # (exit 2) before anything is written, its message naming both versions; an
 # absent, empty or placeholder section, auto or next-patch is deposited.
 # The rule is pgai_agent_kanban.lib.filename_contract.requirements_target.
+#
+# On a semver project a requirements file whose version (from the name or a
+# dotted "## Target Version"; auto and next-patch are not checked) is at or
+# below the project's last release, or at or below the Active RC while an RC
+# is open, is refused (exit 2, intake.requirements_version_released), and so
+# is one whose version another file in requirements/ or
+# archive/<name>/requirements/ already carries in its name, whatever that
+# file's status (exit 2, intake.requirements_version_taken). Nothing is
+# written; the message names the last release, the holder or the Active RC,
+# and the remedy renames the file to the next free patch version above all of
+# them, rewriting a dotted "## Target Version".
 #
 # Thin delegator: all mutation logic lives in deposit_intake() in
 # pgai_agent_kanban.ops.write (Python).  This script does only argument
@@ -60,8 +85,10 @@
 #   0   File deposited successfully; prints the deposited path.
 #   1   Usage error, source file problem, or destination directory missing.
 #   2   Refused: filename does not match a known intake prefix, is not a bare
-#       file name, is a BUG-* name off the ledger filename contract, or is a
-#       requirements file whose ## Target Version differs from its name's.
+#       file name, is a BUG-* or PRIORITY-* name off the ledger filename
+#       contract, or is a requirements file whose name discovery would skip,
+#       whose ## Target Version differs from its name's, or whose version is
+#       taken, already released or at or below the Active RC.
 #   3   PRIORITY-* or requirements target already exists (no clobber), or
 #       an archived item (archive/<name>/priority/ or requirements/) holds
 #       the name; the message names that path.
@@ -143,6 +170,8 @@ _intake_usage() {
         "                     refiling" \
         "      ordinals:      second, third, ... tenth, 2nd, 3rd, ..." \
         "      a counter:     one trailing number (the -3 in lock-leak-3)" \
+        "    Two slugs that end in two different numbers name two defects:" \
+        "    login-returns-404 and login-returns-500 are distinct." \
         "    Every other word or number names the defect: pane-shows-3-columns" \
         "    and pane-shows-4-columns are distinct, and so are slugs differing" \
         "    by first, once or another. An ID mentioned in passing, or a remark" \
@@ -154,18 +183,36 @@ _intake_usage() {
         "    Operator Answers sections. The same slug with a changed body is" \
         "    deposited as a new bug." \
         "" \
+        "PRIORITY-* names:" \
+        "  - The name must be PRIORITY-NNNN-<slug>.md (lower-case kebab slug," \
+        "    optional -YYYYMMDD- after the number), the name discovery accepts;" \
+        "    any other PRIORITY-* name is REFUSED (exit 2," \
+        "    intake.priority_filename_malformed) before anything is written." \
+        "" \
         "Requirements files:" \
+        "  - The name must be one discovery plans for the project's version" \
+        "    semantics: vX.Y.Z-<slug>.md on a semver project, any v<digit>...md" \
+        "    name on a label one. Any other is REFUSED (exit 2," \
+        "    intake.requirements_filename_malformed) before anything is written." \
         "  - The vX.Y.Z in a vX.Y.Z-<slug>.md name is the target version. A" \
         "    '## Target Version' naming a different version is REFUSED (exit 2)" \
         "    before anything is written; the message names both. Leave the" \
         "    section empty (or vX.Y.Z) to take the name's version, or write" \
         "    auto / next-patch for the next free patch." \
+        "  - On a semver project a version at or below the last release, or" \
+        "    at or below the Active RC while an RC is open" \
+        "    (intake.requirements_version_released), or one another file in" \
+        "    requirements/ or archive/<name>/requirements/ already carries," \
+        "    whatever its status (intake.requirements_version_taken), is" \
+        "    REFUSED (exit 2) before anything is written; the remedy renames" \
+        "    the file to the next free patch version. auto / next-patch is" \
+        "    not checked." \
         "" \
         "NOTE: intake.sh does NOT validate file contents or check headings" \
         "(a BUG-* draft's body is read only for the same-defect check above," \
         "a requirements file's only for its '## Target Version')." \
-        "The discovery pipeline checks names afterwards and quarantines a file" \
-        "it keeps rejecting into" \
+        "The discovery pipeline checks names again afterwards and quarantines a" \
+        "file it keeps rejecting into" \
         "projects/<name>/rejected/ (legacy fallback: <intake>/.rejected/);" \
         "list-rejected.sh and recover-rejected.sh find and restore it." \
         "" \
@@ -176,9 +223,11 @@ _intake_usage() {
         "Exit codes:" \
         "  0  File deposited (prints the deposited path)" \
         "  1  Usage error, source file problem, or destination directory missing" \
-        "  2  Refused: unknown intake prefix, not a bare file name, a BUG-*" \
-        "     name off the ledger filename contract, or a requirements file" \
-        "     whose '## Target Version' differs from its name's version" \
+        "  2  Refused: unknown intake prefix, not a bare file name, a BUG-* or" \
+        "     PRIORITY-* name off the ledger filename contract, or a" \
+        "     requirements file whose name discovery would skip, whose" \
+        "     '## Target Version' differs from its name's version, or whose" \
+        "     version is taken, already released or at or below the Active RC" \
         "  3  PRIORITY-* or requirements target already exists (no clobber)," \
         "     live or archived" \
         "  4  Filesystem error during copy" \

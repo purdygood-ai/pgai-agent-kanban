@@ -38,7 +38,9 @@
 #   operator_args_parse "$@"
 #       Parse the caller's argv using the canonical flag set.  Populates the
 #       standard ARGPARSE_* arrays from argparse.sh.  Normalizes -h to --help
-#       before delegating to argparse_parse.
+#       before delegating to argparse_parse.  A --project carrying a value is
+#       exported as PGAI_PROJECT_NAME, so the command's refusals are recorded
+#       for that project.
 #
 #   operator_args_argparse [--value-flags "name1 name2 ..."] [--] "$@"
 #       Drop-in replacement for argparse_parse for a script that declares its
@@ -46,7 +48,9 @@
 #       argparse_parse's arguments and passes them through unchanged, except
 #       that each -h in the caller's argv is normalized to --help first (the
 #       same mapping operator_args_parse applies).  Like argparse_parse, it
-#       does not reset the ARGPARSE_* arrays.  A script that renders help with
+#       does not reset the ARGPARSE_* arrays.  When "project" is one of its
+#       value flags and carries a value, it is exported as PGAI_PROJECT_NAME,
+#       as operator_args_parse does.  A script that renders help with
 #       operator_args_render_help_for_flags advertises "--help, -h", so it
 #       parses through this function or operator_args_parse, never through
 #       argparse_parse directly.
@@ -95,10 +99,15 @@ _OPERATOR_ARGS_SH_LOADED=1
 #   operator_args_validate_known SCRIPT_NAME VALID_FLAGS_ARRAY_NAME
 #       Per-script unknown-flag validator.  Takes the name of the caller's
 #       declared-flags array (nameref) and rejects any flag present in
-#       ARGPARSE_FLAGS or ARGPARSE_MISSING that is NOT in that array.
-#       Rejection message: '<script>: unknown argument: --FLAG' to stderr.
-#       Returns 0 when all parsed flags are in the declared set.
-#       Returns 1 (and prints rejection for each unknown flag) otherwise.
+#       ARGPARSE_FLAGS or ARGPARSE_MISSING that is NOT in that array, any
+#       declared value flag in ARGPARSE_MISSING (typed with no value), and a
+#       declared --project whose value is empty.
+#       Rejection messages, one line each to stderr:
+#         '<script>: unknown argument: --FLAG (see <script> --help)'
+#         '<script>: --FLAG needs a value (see <script> --help)'
+#       Returns 0 when all parsed flags are in the declared set and carry
+#       their values.
+#       Returns 1 (and prints one rejection line per flag) otherwise.
 #       Usage:
 #           OPERATOR_VALID_FLAGS=(project key force dry-run help)
 #           operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS
@@ -156,7 +165,8 @@ _OPERATOR_ARGS_VALID_STATES="BACKLOG WAITING WORKING BLOCKED DONE WONT-DO"
 # every existing caller.
 #
 # After this function returns, the standard ARGPARSE_FLAGS, ARGPARSE_POSITIONAL,
-# and ARGPARSE_MISSING arrays are populated and available to the caller.
+# and ARGPARSE_MISSING arrays are populated and available to the caller, and
+# a --project carrying a value is exported as PGAI_PROJECT_NAME.
 #
 # Example:
 #   OPERATOR_VALID_FLAGS=(project version help)
@@ -177,6 +187,23 @@ operator_args_parse() {
     argparse_parse \
         --value-flags "${_OPERATOR_ARGS_VALUE_FLAGS}${_extra_value_flags:+ ${_extra_value_flags}}" \
         -- "${_normalized_args[@]+"${_normalized_args[@]}"}"
+    _operator_args_export_project
+}
+
+# ---------------------------------------------------------------------------
+# _operator_args_export_project
+#
+# When the parse just done read --project as a value flag carrying a value,
+# export that value as PGAI_PROJECT_NAME.  Every refusal the command prints
+# from then on -- in this shell and in any Python it starts -- is recorded in
+# the refusal ledger of the project the command was given, not the one the
+# operator's shell happens to name.  Without --project, or with --project
+# typed and no value, the environment is left exactly as it was.
+# ---------------------------------------------------------------------------
+_operator_args_export_project() {
+    if [[ -v "_ARGPARSE_VALUE_FLAGS[project]" && -n "${ARGPARSE_FLAGS[project]:-}" ]]; then
+        export PGAI_PROJECT_NAME="${ARGPARSE_FLAGS[project]}"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -212,6 +239,8 @@ _operator_args_normalize_help_alias() {
 # (_operator_args_normalize_help_alias), then argparse_parse parses the result.
 # For every argv with no "-h" in it the outcome is exactly argparse_parse's.
 # The ARGPARSE_* arrays are not reset first, matching argparse_parse.
+# A "project" value flag carrying a value is then exported as
+# PGAI_PROJECT_NAME (_operator_args_export_project).
 #
 # Example:
 #   OPERATOR_VALID_FLAGS=(project out help h)
@@ -250,6 +279,7 @@ operator_args_argparse() {
 
     argparse_parse "${_oaa_options[@]+"${_oaa_options[@]}"}" \
         -- "${_oaa_args[@]+"${_oaa_args[@]}"}"
+    _operator_args_export_project
 }
 
 # ---------------------------------------------------------------------------
@@ -274,6 +304,8 @@ operator_args_get() {
 #   1. --project flag value (if present and non-empty)
 #   2. $PGAI_PROJECT_NAME environment variable
 #   3. Empty string (caller must handle)
+# A --project typed empty never reaches step 2 on a script that calls
+# operator_args_validate_known first: that call refuses it.
 # ---------------------------------------------------------------------------
 operator_args_project() {
     local _from_flag
@@ -377,8 +409,12 @@ operator_args_render_help() {
 # Per-script unknown-flag validator.  Checks every flag that argparse recorded
 # (in ARGPARSE_FLAGS and ARGPARSE_MISSING) against the caller's declared set.
 # Any flag NOT in the declared set is rejected with the uniform message:
-#   <script>: unknown argument: --FLAG
-# to stderr.
+#   <script>: unknown argument: --FLAG (see <script> --help)
+# and a declared value flag typed with no value after it, or a declared
+# --project typed with an empty value, with:
+#   <script>: --FLAG needs a value (see <script> --help)
+# each one line to stderr.  A script that refuses a missing value in its own
+# words (its own error key or exit code) does so before calling this.
 #
 # Parameters:
 #   $1   SCRIPT_NAME            — the calling script name (e.g. "halt.sh")
@@ -386,8 +422,8 @@ operator_args_render_help() {
 #                                 (passed by nameref; the array must exist in
 #                                 the caller's scope before this call).
 #
-# Returns 0 when all parsed flags are in the declared set.
-# Returns 1 when one or more unknown flags were found (all are reported).
+# Returns 0 when all parsed flags are in the declared set and carry a value.
+# Returns 1 when one or more flags were refused (all are reported).
 #
 # Example:
 #   OPERATOR_VALID_FLAGS=(project key force dry-run help)
@@ -410,22 +446,39 @@ operator_args_validate_known() {
     # Check flags that were fully parsed (present in ARGPARSE_FLAGS).
     for _oavk_f in "${!ARGPARSE_FLAGS[@]}"; do
         if [[ ! -v "_oavk_valid_set[${_oavk_f}]" ]]; then
-            printf '%s: unknown argument: --%s\n' "${_script_name}" "${_oavk_f}" >&2
+            printf '%s: unknown argument: --%s (see %s --help)\n' \
+                "${_script_name}" "${_oavk_f}" "${_script_name}" >&2
             _oavk_rc=1
         fi
     done
 
-    # Check value-taking flags whose value was absent (in ARGPARSE_MISSING).
-    # These flags were parsed (their name was seen) but lack a value; they
-    # still represent flags the user passed and must be validated.
+    # Check value-taking flags whose value was absent (in ARGPARSE_MISSING):
+    # the name was typed and no value followed it (the end of argv, or the
+    # next word is a flag). An undeclared one is an unknown argument; a
+    # declared one is refused too, because reading it as a flag that was not
+    # typed would let --project fall back to $PGAI_PROJECT_NAME. A script
+    # with a missing-value refusal of its own runs it before this call.
     for _oavk_f in "${ARGPARSE_MISSING[@]+"${ARGPARSE_MISSING[@]}"}"; do
-        # Only reject if it is also not in the declared set; callers may
-        # handle missing-value errors themselves for flags they DO declare.
         if [[ ! -v "_oavk_valid_set[${_oavk_f}]" ]]; then
-            printf '%s: unknown argument: --%s\n' "${_script_name}" "${_oavk_f}" >&2
-            _oavk_rc=1
+            printf '%s: unknown argument: --%s (see %s --help)\n' \
+                "${_script_name}" "${_oavk_f}" "${_script_name}" >&2
+        else
+            printf '%s: --%s needs a value (see %s --help)\n' \
+                "${_script_name}" "${_oavk_f}" "${_script_name}" >&2
         fi
+        _oavk_rc=1
     done
+
+    # A declared --project typed with an empty value (--project "" or
+    # --project=) is refused the same way: operator_args_project would read
+    # it as no --project and fall back to $PGAI_PROJECT_NAME. Only project is
+    # checked; an empty value of any other flag stays a value.
+    if [[ -v "_oavk_valid_set[project]" && -v "ARGPARSE_FLAGS[project]" \
+          && -z "${ARGPARSE_FLAGS[project]}" ]]; then
+        printf '%s: --project needs a value (see %s --help)\n' \
+            "${_script_name}" "${_script_name}" >&2
+        _oavk_rc=1
+    fi
 
     return "${_oavk_rc}"
 }

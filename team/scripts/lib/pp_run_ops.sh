@@ -34,11 +34,15 @@
 #      3 when the file has no line for KEY, 1 for a bad MARKER, 4 on I/O error.
 #
 #      pp_run_ops pgai_agent_kanban.ops render_ensure_marker "$queue_file" "$key" "$marker"
+#      pp_run_ops pgai_agent_kanban.ops commit_ensure_marker "$queue_file" "$key" "$marker"
 #
 #      render_ensure_marker prints the queue file with KEY's line set to
 #      MARKER, adding "- [MARKER] KEY" under "## Queue" when there is no
-#      such line (a missing file renders a new cache). It writes nothing;
-#      commit its output with atomic_write.sh's pgai_atomic_write.
+#      such line (a missing file renders a new cache), and writes nothing.
+#      commit_ensure_marker makes that change in place. It, set_marker and
+#      remove_marker hold "<queue_file>.lock" from the read to the write;
+#      a bash caller never commits a rendered queue file with
+#      pgai_atomic_write, which would undo a change made in between.
 #
 # PYTHONPATH PRECEDENCE CONTRACT (explicit; do not change without updating callers):
 #
@@ -63,7 +67,8 @@
 # SELF-LOCATION:
 #   The own-tree root is resolved once, at file scope, while this file is
 #   being sourced or executed: BASH_SOURCE[0] (this file, in both entry
-#   styles) is turned into an absolute path there and kept in
+#   styles; followed first when it is a symlink, so a link in another folder
+#   finds the real tree) is turned into an absolute path there and kept in
 #   _PP_RUN_OPS_OWN_ROOT. A relative BASH_SOURCE[0] is still valid at that
 #   moment, because bash has just opened the file by that same path from the
 #   same directory. pp_pythonpath, pp_run_ops and the exec-style entry read
@@ -81,7 +86,8 @@
 #     environment variables (CDPATH is ignored), or a repository checkout.
 #   - Sourcing it starts no process: paths come from lib/path_builtins.sh
 #     (sourced from this file's own directory first) and the self-run test
-#     below compares files with the shell's own -ef test.
+#     below compares files with the shell's own -ef test. Only a path that
+#     is a symlink costs one readlink, to find the real directory.
 #
 # PYTHON VERSION:
 #   Both entry styles run lib/python_version_guard.sh's
@@ -90,12 +96,23 @@
 #   python_version_guard.too_old, naming that python3's path and version)
 #   and returns 1 without importing any kanban module. The guard file is
 #   sourced on the first call, not with this file; a copy of this folder
-#   without it runs the module unchecked.
+#   without it runs the module unchecked. pp_python_check runs the same
+#   check on its own, for a caller that must tell the refusal apart from
+#   its module failing.
 
-# The path helpers, from this file's own directory: BASH_SOURCE[0] by
-# parameter expansion, since the helpers are not defined yet.
-_PP_RUN_OPS_LIB_DIR="${BASH_SOURCE[0]%/*}"
-[[ "${_PP_RUN_OPS_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PP_RUN_OPS_LIB_DIR="."
+# This file's own path. A path that is a symlink (the file run or sourced
+# through a link in another folder) is followed first, so every lookup below
+# lands in the real scripts/lib/; any other path is kept as it is, so a normal
+# start runs no readlink process.
+_PP_RUN_OPS_SELF="${BASH_SOURCE[0]:-}"
+if [[ -L "${_PP_RUN_OPS_SELF}" ]]; then
+    _PP_RUN_OPS_SELF="$(readlink -f -- "${_PP_RUN_OPS_SELF}")"
+fi
+
+# The path helpers, from this file's own directory: its path by parameter
+# expansion, since the helpers are not defined yet.
+_PP_RUN_OPS_LIB_DIR="${_PP_RUN_OPS_SELF%/*}"
+[[ "${_PP_RUN_OPS_LIB_DIR}" == "${_PP_RUN_OPS_SELF}" ]] && _PP_RUN_OPS_LIB_DIR="."
 # shellcheck source=path_builtins.sh
 source "${_PP_RUN_OPS_LIB_DIR}/path_builtins.sh"
 unset _PP_RUN_OPS_LIB_DIR
@@ -128,11 +145,10 @@ _pp_run_ops_locate_root() {
     printf -v "$1" '%s' "${_root}"
 }
 
-# The own-tree root, resolved now, while BASH_SOURCE[0] still names this
+# The own-tree root, resolved now, while _PP_RUN_OPS_SELF still names this
 # file relative to the directory it was opened from, and read by every
 # function below. Empty when it cannot be derived; pp_pythonpath reports
 # that, naming the path recorded in _PP_RUN_OPS_SELF.
-_PP_RUN_OPS_SELF="${BASH_SOURCE[0]:-}"
 _pp_run_ops_locate_root _PP_RUN_OPS_OWN_ROOT "${_PP_RUN_OPS_SELF}" || _PP_RUN_OPS_OWN_ROOT=""
 
 # ---------------------------------------------------------------------------
@@ -185,12 +201,18 @@ pp_pythonpath() {
 }
 
 # ---------------------------------------------------------------------------
-# _pp_run_ops_python_check <module>
-# Internal: python_version_guard.sh's pgai_python_command_check for
-# <module>, the guard sourced from this file's own scripts/lib on first use.
-# Returns 0 when the module may run, 1 after the refusal is printed.
+# pp_python_check <module>
+# python_version_guard.sh's pgai_python_command_check for <module>, the
+# guard sourced from this file's own scripts/lib on first use: the check
+# pp_run_ops runs before every module. Returns 0 when the module may run,
+# 1 after the python_version_guard.too_old refusal is printed on stderr.
+#
+# A caller that maps any failure of its pp_run_ops step to an error of its
+# own runs this first and exits on 1, so the refusal is the only error it
+# prints. A python3 that passes is remembered in the calling shell and its
+# subshells, so the pp_run_ops calls after it read no second --version.
 # ---------------------------------------------------------------------------
-_pp_run_ops_python_check() {
+pp_python_check() {
     if ! declare -F pgai_python_command_check >/dev/null 2>&1; then
         local _guard="${_PP_RUN_OPS_OWN_ROOT:-}/scripts/lib/python_version_guard.sh"
         [[ -n "${_PP_RUN_OPS_OWN_ROOT:-}" && -f "${_guard}" ]] || return 0
@@ -212,7 +234,7 @@ pp_run_ops() {
     # Compose PYTHONPATH per the precedence contract (see module header).
     local _pythonpath
     _pythonpath="$(pp_pythonpath)" || return 1
-    _pp_run_ops_python_check "${_module}" || return 1
+    pp_python_check "${_module}" || return 1
 
     PYTHONPATH="${_pythonpath}" python3 -P -m "${_module}" "$@"
 }
@@ -251,6 +273,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" || "${BASH_SOURCE[0]}" -ef "${0}" ]]; then
         _exec_pythonpath="${PYTHONPATH:+${PYTHONPATH}:}${_exec_own_root}"
     fi
 
-    _pp_run_ops_python_check "${_exec_module}" || exit 1
+    pp_python_check "${_exec_module}" || exit 1
     exec env PYTHONPATH="${_exec_pythonpath}" python3 -P -m "${_exec_module}" "$@"
 fi

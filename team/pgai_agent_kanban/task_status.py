@@ -59,7 +59,13 @@ Behavior:
     ``agent_operator_data_action`` (or that code without them), or either
     flag on a state other than BLOCKED is refused dual-channel and nothing
     is written. A task whose role is not an owner role (CODER, WRITER,
-    TESTER, CM, PM) gets its state written with a warning and no record.
+    TESTER, CM, PM, PO) gets its state written with a warning and no record.
+  - Opens a closed queue line. A BACKLOG, WAITING or BLOCKED write for a
+    task whose line in ``tasks/queues/<agent>_backlog.md`` reads ``[x]``
+    gives the line ``[ ]``, ``[W]`` or ``[B]``, so the next wake sees the
+    task. Any other line, and any write of another state, leaves the queue
+    file as it is; a queue file that cannot be written leaves the state
+    written with one ``warning:`` line on stderr.
 
 This module is the Python half of the house layering (Python core + thin sh
 wrapper).  The sibling wrapper is ``team/scripts/task-status.sh``.  The
@@ -111,7 +117,7 @@ Subcommands (additive to the flag interface above):
     python3 -m pgai_agent_kanban.task_status render STATUS_FILE \\
         [--section HEADING --body TEXT]... [--skip-missing] \\
         [--insert-after HEADING]... [--append] [--append-missing HEADING]... \\
-        [--wake-note TEXT] [--collapse-blank-lines]
+        [--wake-note TEXT [--wake-note-replaces TEXT]] [--collapse-blank-lines]
     python3 -m pgai_agent_kanban.task_status clip --chars N [TEXT]
     python3 -m pgai_agent_kanban.task_status close-block STATUS_FILE [--reason-code CODE]
 
@@ -131,11 +137,11 @@ Subcommands (additive to the flag interface above):
     the order named, an empty line for a heading with no value, and exits 3
     after printing every line when any heading is absent; both print one
     plain stderr line and exit 1 for an unreadable file, and both decode a
-    byte that is not valid UTF-8 as U+FFFD rather than refuse the file
-    (``render`` and the status writers still refuse it). READING is any of
+    byte that is not valid UTF-8 as U+FFFD rather than refuse the file, as
+    ``render`` and ``read --field`` do (the status writers still refuse it). READING is any of
     ``--exact-heading``, ``--free-spacing``, ``--comments``,
-    ``--end-at-subheading`` and ``--end-at-rule``, the :func:`read_section`
-    keywords of the same names; they apply to ``--raw`` and ``--value``
+    ``--end-at-subheading``, ``--end-at-rule`` and ``--closed-fences``, the
+    :func:`read_section` keywords of the same names; they apply to ``--raw`` and ``--value``
     only. ``--drop-comments`` (``--raw`` only) removes the body's HTML
     comments before printing it (:func:`read_section_uncommented`). Bash callers reach these two modes through ``read_md_field``
     (``team/scripts/lib/md_field.sh``). ``read --field`` prints one value of a
@@ -146,6 +152,8 @@ Subcommands (additive to the flag interface above):
     TEXT`` appends TEXT to ``## Summary`` as a ``[wake]`` note
     (:func:`append_wake_note`), after any section rewrites: every wake
     requeue writes its note this way, so the agent's own Summary is kept.
+    ``--wake-note-replaces TEXT`` first drops every earlier ``[wake] TEXT...``
+    line, so a repeated note (a provider refusal) is held once.
     ``render`` prints the file with section bodies
     replaced (or appended to with ``--append``, or a section upserted, or
     blank-line runs collapsed) and
@@ -182,7 +190,7 @@ rather than carrying their own ``## Section`` regex. The pure readers
     section_regex(heading, ...) -> re.Pattern   read_section's compiled section pattern
     section_value(text, heading, fences=False)  first value line of a section
     read_section_uncommented(text, heading)     section body without HTML comments
-    section_lines(text, heading, max_lines)     non-blank body lines, stripped
+    section_lines(text, heading, max_lines, ...) non-blank body lines, stripped
     first_value_line(body) -> str               release-state value of a body
     is_horizontal_rule(line) -> bool            a line of three or more dashes
     read_state(path) -> str                     ``## State``, uppercased
@@ -195,7 +203,7 @@ rather than carrying their own ``## Section`` regex. The pure readers
     valid_utf8_text(text) -> str                invalid UTF-8 bytes -> U+FFFD
     clip_chars(text, limit) -> str              each line cut to limit characters
     set_or_append_section(text, heading, body)  verbatim body; append if absent
-    remove_section(text, heading) -> str        whole section dropped, if present
+    remove_section(text, heading, ...) -> str   whole section dropped, if present
     record_field(text, heading, field, default) one ``key: value`` record value
     set_section(path, heading, body)            one section, atomic write
     set_sections(path, {heading: body})         several sections, one write
@@ -221,6 +229,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import difflib
 import os
 import pathlib
 import re
@@ -262,6 +271,7 @@ from pgai_agent_kanban.lib.md_sections import (  # noqa: E402,F401
     CANONICAL_STATES,
     first_value_line,
     is_horizontal_rule,
+    mask_closed_fences,
     print_section_body,
     print_value_lines,
     read_section,
@@ -471,6 +481,7 @@ def replace_section(
     body: str,
     *,
     insert_after: str | None = None,
+    closed_fences: bool = False,
 ) -> str:
     """Return *text* with the body of ``## <heading>`` replaced by *body*.
 
@@ -494,6 +505,10 @@ def replace_section(
                       section directly after the section named here,
                       separated by one blank line.  ``None`` (the default)
                       refuses an absent heading instead.
+        closed_fences: A ``## `` line inside a closed fenced code block is
+                      not a heading, for finding either section; a fence
+                      never closed hides nothing (``read_section``'s
+                      *closed_fences*, the intake-file reading).
 
     Returns:
         The full contents with the named section's body replaced.
@@ -505,32 +520,26 @@ def replace_section(
             ask for.
     """
     new_body = body.strip()
+    # Sections are found in the masked text and spliced in the original:
+    # masking keeps every offset, so the spans index both.
+    searched = mask_closed_fences(text) if closed_fences else text
 
-    def _replace(m: re.Match[str]) -> str:
-        heading_line, _inline = _split_heading_line(m.group(1), heading)
+    def _group(m: re.Match[str], index: int) -> str:
+        return text[m.start(index) : m.end(index)]
+
+    m = re.search(_section_pattern(heading), searched, flags=_SECTION_FLAGS)
+    if m is not None:
+        heading_line, _inline = _split_heading_line(_group(m, 1), heading)
         # The separator already begins with every newline between the old
         # body and the next heading (or the file's trailing newlines) — reuse
         # it verbatim; at an end of file with no newline, supply one.
-        return heading_line + "\n" + new_body + (m.group(3) or "\n")
-
-    new_text, n = re.subn(_section_pattern(heading), _replace, text, count=1, flags=_SECTION_FLAGS)
-    if n:
-        return new_text
+        return text[: m.start()] + heading_line + "\n" + new_body + (_group(m, 3) or "\n") + text[m.end() :]
 
     if insert_after is not None:
-
-        def _insert(m: re.Match[str]) -> str:
-            return m.group(1) + m.group(2) + f"\n\n## {heading}\n" + new_body + (m.group(3) or "\n")
-
-        new_text, n = re.subn(
-            _section_pattern(insert_after),
-            _insert,
-            text,
-            count=1,
-            flags=_SECTION_FLAGS,
-        )
-        if n:
-            return new_text
+        m = re.search(_section_pattern(insert_after), searched, flags=_SECTION_FLAGS)
+        if m is not None:
+            inserted = _group(m, 1) + _group(m, 2) + f"\n\n## {heading}\n" + new_body + (_group(m, 3) or "\n")
+            return text[: m.start()] + inserted + text[m.end() :]
 
     raise _missing_section_error(heading)
 
@@ -648,29 +657,36 @@ def append_to_section(text: str, heading: str, addition: str) -> str:
     return replace_section(text, heading, f"{existing}\n\n{addition}" if existing else addition)
 
 
-#: Marks a ``## Summary`` line as a note the wake appended when it requeued
-#: the task; every other line there is the agent's own text.
+#: Marks a ``## Summary`` line as a note the wake appended (a requeue, a
+#: provider refusal); every other line there is the agent's own text.
 WAKE_NOTE_PREFIX = "[wake] "
 
 #: Past this many characters a ``## Summary`` sheds its oldest wake notes.
 SUMMARY_NOTE_LIMIT = 4000
 
 
-def summary_with_wake_note(body: str, note: str, *, limit: int = SUMMARY_NOTE_LIMIT) -> str:
+def summary_with_wake_note(
+    body: str, note: str, *, limit: int = SUMMARY_NOTE_LIMIT, replaces: str | None = None
+) -> str:
     """Return the ``## Summary`` *body* with the wake's *note* appended.
 
     The note becomes one line, ``[wake] <note>`` (its whitespace runs cut
     to single spaces), after one blank line below what the body holds; a
     body that is empty or reads ``none`` becomes the note alone. The agent's
-    text is never changed. When the result would pass *limit* characters,
-    the oldest earlier wake notes are dropped, one at a time, until it fits
-    or none is left; the agent's text and the new note always stay, so a
-    long agent text may leave the result over *limit*.
+    text is never changed. With *replaces*, every earlier wake note that
+    begins with ``[wake] <replaces>`` (whitespace runs cut the same way) is
+    dropped first, so a note the wake repeats is held once, the newest.
+    When the result would pass *limit* characters, the oldest earlier wake
+    notes are dropped, one at a time, until it fits or none is left; the
+    agent's text and the new note always stay, so a long agent text may
+    leave the result over *limit*.
 
     Args:
-        body:  The current ``## Summary`` body.
-        note:  The wake's note, without the prefix.
-        limit: The size, in characters, past which old notes are dropped.
+        body:     The current ``## Summary`` body.
+        note:     The wake's note, without the prefix.
+        limit:    The size, in characters, past which old notes are dropped.
+        replaces: The start of the earlier notes this one supersedes,
+                  without the prefix; None or blank drops none.
 
     Returns:
         The new body, stripped.
@@ -679,6 +695,12 @@ def summary_with_wake_note(body: str, note: str, *, limit: int = SUMMARY_NOTE_LI
     kept = body.strip()
     if kept.lower() == "none":
         kept = ""
+    key = " ".join((replaces or "").split())
+    while key and kept:
+        trimmed = _drop_oldest_wake_note(kept, WAKE_NOTE_PREFIX + key)
+        if trimmed is None:
+            break
+        kept = trimmed.strip()
     while kept and len(kept) + 2 + len(note_line) > limit:
         trimmed = _drop_oldest_wake_note(kept)
         if trimmed is None:
@@ -687,12 +709,13 @@ def summary_with_wake_note(body: str, note: str, *, limit: int = SUMMARY_NOTE_LI
     return f"{kept}\n\n{note_line}" if kept else note_line
 
 
-def _drop_oldest_wake_note(body: str) -> str | None:
-    """*body* without its first ``[wake] `` line and the blank lines that
-    separate it, or None when it holds no wake note."""
+def _drop_oldest_wake_note(body: str, prefix: str = WAKE_NOTE_PREFIX) -> str | None:
+    """*body* without its first line starting with *prefix* (a ``[wake] ``
+    line by default) and the blank lines that separate it, or None when no
+    line does."""
     lines = body.split("\n")
     for index, line in enumerate(lines):
-        if not line.startswith(WAKE_NOTE_PREFIX):
+        if not line.startswith(prefix):
             continue
         end = index + 1
         while end < len(lines) and not lines[end].strip():
@@ -704,12 +727,15 @@ def _drop_oldest_wake_note(body: str) -> str | None:
     return None
 
 
-def append_wake_note(text: str, note: str, *, limit: int = SUMMARY_NOTE_LIMIT) -> str:
+def append_wake_note(
+    text: str, note: str, *, limit: int = SUMMARY_NOTE_LIMIT, replaces: str | None = None
+) -> str:
     """Return status.md *text* with the wake's *note* appended to ``## Summary``.
 
-    The one rule every wake requeue follows (:func:`summary_with_wake_note`):
-    the agent's text stays, the note goes below it, and the oldest wake
-    notes leave first once the section passes *limit* characters.
+    The one rule every wake note follows (:func:`summary_with_wake_note`):
+    the agent's text stays, the note goes below it, an earlier note that
+    begins with *replaces* is dropped, and the oldest wake notes leave
+    first once the section passes *limit* characters.
 
     Raises:
         TaskStatusError: ``task-status.missing-section`` when the file has
@@ -718,7 +744,7 @@ def append_wake_note(text: str, note: str, *, limit: int = SUMMARY_NOTE_LIMIT) -
     existing = read_section(text, "Summary")
     if existing is None:
         raise _missing_section_error("Summary")
-    return replace_section(text, "Summary", summary_with_wake_note(existing, note, limit=limit))
+    return replace_section(text, "Summary", summary_with_wake_note(existing, note, limit=limit, replaces=replaces))
 
 
 def collapse_blank_lines(text: str) -> str:
@@ -834,7 +860,7 @@ def set_or_append_section(text: str, heading: str, body: str) -> str:
     return text + f"\n## {heading}\n{body}\n"
 
 
-def remove_section(text: str, heading: str) -> str:
+def remove_section(text: str, heading: str, *, closed_fences: bool = False) -> str:
     """Return *text* with the whole ``## <heading>`` section removed.
 
     The inverse of :func:`set_or_append_section`'s append: the heading line
@@ -848,14 +874,20 @@ def remove_section(text: str, heading: str) -> str:
     Args:
         text:    Full file contents.
         heading: Section heading name, without the ``## `` prefix.
+        closed_fences: A ``## `` line inside a closed fenced code block is
+                 not a heading, so it is neither removed nor ends the removed
+                 section; a fence never closed hides nothing
+                 (``read_section``'s *closed_fences*).
 
     Returns:
         The rewritten text, or *text* unchanged when the heading is absent.
     """
-    m = re.search(_section_pattern(heading), text, flags=_SECTION_FLAGS)
+    # Found in the masked text, cut from the original: masking keeps offsets.
+    searched = mask_closed_fences(text) if closed_fences else text
+    m = re.search(_section_pattern(heading), searched, flags=_SECTION_FLAGS)
     if m is None:
         return text
-    separator = m.group(3) or ""
+    separator = text[m.start(3) : m.end(3)] if m.group(3) is not None else ""
     if separator.endswith("##"):
         # A later section follows: it moves up into the removed one's place.
         return text[: m.start()] + "##" + text[m.end() :]
@@ -898,24 +930,85 @@ def _undecodable_status_error(status_file: Path, exc: UnicodeDecodeError) -> Tas
     )
 
 
+#: One line and the line end that closes it (``""`` for a last line with none).
+_LINE_AND_END_RE = re.compile(r"([^\r\n]*)(\r\n|\n|\r|)")
+
+
+def _lines_and_ends(text: str) -> tuple[list[str], list[str]]:
+    """Split *text* into its lines and the line end of each, CRLF, LF and CR alike."""
+    lines: list[str] = []
+    ends: list[str] = []
+    for match in _LINE_AND_END_RE.finditer(text):
+        if not match.group(0):
+            break
+        lines.append(match.group(1))
+        ends.append(match.group(2))
+    return lines, ends
+
+
+def with_lf_line_ends(raw: str) -> str:
+    """Return the file text *raw* with every CRLF and CR line end turned into LF.
+
+    The reading the section helpers work on; :func:`with_line_ends_of` puts
+    the file's own line ends back before the text is written.
+    """
+    return raw.replace("\r\n", "\n").replace("\r", "\n") if "\r" in raw else raw
+
+
+def with_line_ends_of(raw: str, new_text: str) -> str:
+    """Return *new_text* (LF line ends) with the line ends of the file text *raw*.
+
+    A line the write kept (the same content, matched in order) keeps the end
+    it had in *raw*; a line the write added or changed gets the end most of
+    *raw*'s lines have (CRLF on a tie). *raw* with no CR is the common case:
+    *new_text* comes back as it is, with no matching done.
+    """
+    if "\r" not in raw:
+        return new_text
+    old_lines, old_ends = _lines_and_ends(raw)
+    new_lines, new_ends = _lines_and_ends(new_text)
+    closed = [end for end in old_ends if end]
+    usual = "\r\n" if 2 * closed.count("\r\n") >= len(closed) else "\n"
+    ends = [usual if end else "" for end in new_ends]
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, old_start, old_stop, new_start, _new_stop in matcher.get_opcodes():
+        if tag != "equal":
+            continue
+        for offset in range(old_stop - old_start):
+            if ends[new_start + offset]:
+                ends[new_start + offset] = old_ends[old_start + offset] or usual
+    return "".join(line + end for line, end in zip(new_lines, ends))
+
+
 def _rewrite_sections(
     status_file: Path,
     updates: Mapping[str, str],
     *,
     insert_after: str | None = None,
     transform: Callable[[str, str], str] | None = None,
+    closed_fences: bool = False,
 ) -> str:
     """Apply *updates* to *status_file* in one atomic write; return the old text.
 
     Every heading in *updates* is replaced in order through
     :func:`replace_section`; all of them must resolve before anything is
     written, so a missing section leaves the file untouched.
+    *closed_fences* is handed to :func:`replace_section`: a ``## `` line
+    inside a closed fenced code block is not a heading (the intake-file
+    reading); off, the default, the file is rewritten as a status.md.
 
     *transform*, when given, is called as ``transform(old_text, new_text)``
     after the updates and returns the text actually written — the hook
     :func:`write_task_status` uses to add or drop the ``## Block Record`` in
     the same atomic write. A TaskStatusError it raises leaves the file
     untouched.
+
+    The file is read without translating its line ends; the updates and
+    *transform* see it, and the old text returned holds it, with LF line
+    ends. Each line written keeps the line end the file gave it, and a line
+    the write adds or changes gets the file's usual one
+    (:func:`with_line_ends_of`), so a file saved with CRLF line ends is
+    written back with them.
 
     Raises:
         TaskStatusError: ``task-status.missing-status-file``,
@@ -934,7 +1027,8 @@ def _rewrite_sections(
         )
 
     try:
-        text = status_file.read_text(encoding="utf-8")
+        with open(status_file, encoding="utf-8", newline="") as handle:
+            raw = handle.read()
     except UnicodeDecodeError as exc:
         raise _undecodable_status_error(status_file, exc) from exc
     except OSError as exc:
@@ -943,10 +1037,11 @@ def _rewrite_sections(
             message=f"cannot read {status_file}: {exc}",
             remedy="check file permissions and retry",
         ) from exc
+    text = with_lf_line_ends(raw)
 
     new_text = text
     for heading, body in updates.items():
-        new_text = replace_section(new_text, heading, body, insert_after=insert_after)
+        new_text = replace_section(new_text, heading, body, insert_after=insert_after, closed_fences=closed_fences)
     if transform is not None:
         new_text = transform(text, new_text)
 
@@ -954,7 +1049,7 @@ def _rewrite_sections(
         new_text += "\n"
     # The file was read as strict UTF-8, so only an update body can carry
     # bytes that are not valid UTF-8; the written status.md never does.
-    new_text = valid_utf8_text(new_text)
+    new_text = with_line_ends_of(raw, valid_utf8_text(new_text))
 
     # The write is atomic (same-directory temp file + fsync + os.replace):
     # a concurrent reader sees the old or the new status.md, never a
@@ -975,10 +1070,12 @@ def set_sections(
     updates: Mapping[str, str],
     *,
     insert_after: str | None = None,
+    closed_fences: bool = False,
 ) -> None:
     """Replace several section bodies of *status_file* in one atomic write.
 
-    Every section not named in *updates* is preserved byte-for-byte.  No
+    Every section not named in *updates* is preserved byte-for-byte, except
+    that a file with no line break at its end gets one.  No
     value is validated: this is the raw section writer.  A ``## State``
     change that should be validated against the six canonical states and
     recorded on the blocked-interval ledger goes through
@@ -991,12 +1088,17 @@ def set_sections(
         updates:      Ordered mapping of heading name -> new body.
         insert_after: Heading after which an absent section is created (see
                       :func:`replace_section`); ``None`` refuses it.
+        closed_fences: A ``## `` line inside a closed fenced code block is
+                      a sample, never a heading to find or change; a fence
+                      never closed hides nothing.  For requirement, bug and
+                      priority files; off by default, so a status.md is
+                      written exactly as before.
 
     Raises:
         TaskStatusError: missing file, unreadable file, an absent section,
             or a failed write.  Nothing is written on any of them.
     """
-    _rewrite_sections(Path(status_file), updates, insert_after=insert_after)
+    _rewrite_sections(Path(status_file), updates, insert_after=insert_after, closed_fences=closed_fences)
 
 
 def set_section(
@@ -1532,7 +1634,7 @@ def _task_owner_role(status_file: Path, text: str) -> str:
 
     The ``## Role`` of the task README beside *status_file* first, then the
     ``## Role`` of status.md itself; the first one that is an owner role
-    (CODER, WRITER, TESTER, CM, PM) wins.
+    (CODER, WRITER, TESTER, CM, PM, PO) wins.
     """
     from pgai_agent_kanban.overwatch.block_evidence import resolve_owner_role
 
@@ -1580,7 +1682,7 @@ class _BlockRecordStep:
             self.result = StatusWriteResult(
                 warning=(
                     f"no Block Record written: the task's ## Role (README.md beside {self.status_file}, "
-                    "then status.md) is not one of CODER, WRITER, TESTER, CM, PM"
+                    "then status.md) is not one of CODER, WRITER, TESTER, CM, PM, PO"
                 )
             )
             return new_text
@@ -2006,6 +2108,12 @@ def _subcommand_parser() -> argparse.ArgumentParser:
     reading.add_argument(
         "--end-at-rule", action="store_true", help="A '---' horizontal rule starting a line ends the section too."
     )
+    reading.add_argument(
+        "--closed-fences",
+        action="store_true",
+        help="A '##' line inside a closed fenced code block neither starts nor ends a section; "
+        "a fence never closed hides nothing.",
+    )
 
     set_p = sub.add_parser(
         "set-section",
@@ -2099,6 +2207,15 @@ def _subcommand_parser() -> argparse.ArgumentParser:
             + str(SUMMARY_NOTE_LIMIT)
             + " characters its oldest [wake] notes are dropped first. A file "
             "with no ## Summary fails unless --skip-missing is given."
+        ),
+    )
+    render_p.add_argument(
+        "--wake-note-replaces",
+        default=None,
+        metavar="TEXT",
+        help=(
+            "With --wake-note: first drop every earlier '" + WAKE_NOTE_PREFIX + "<TEXT>...' "
+            "line from ## Summary, so a note the wake repeats is held once (the newest)."
         ),
     )
     render_p.add_argument(
@@ -2230,6 +2347,9 @@ def _run_render(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.wake_note_replaces is not None and args.wake_note is None:
+        print("render: --wake-note-replaces needs --wake-note", file=sys.stderr)
+        return 1
     if args.insert_after and len(args.section) != 1:
         print("render: --insert-after needs exactly one --section", file=sys.stderr)
         return 1
@@ -2244,7 +2364,8 @@ def _run_render(args: argparse.Namespace) -> int:
         print(f"render: --append-missing {unpaired[0]} names no --section", file=sys.stderr)
         return 1
     status_file = Path(args.status_file)
-    text = _read_text_plain(status_file)
+    # A byte that is not UTF-8 (a session's cut character) is rendered as U+FFFD, so the wake can still move the task.
+    text = _read_text_plain(status_file, errors="replace")
     if text is None:
         return 1
     try:
@@ -2270,7 +2391,7 @@ def _run_render(args: argparse.Namespace) -> int:
         return 1
     if args.wake_note is not None and not (args.skip_missing and read_section(text, "Summary") is None):
         try:
-            text = append_wake_note(text, args.wake_note)
+            text = append_wake_note(text, args.wake_note, replaces=args.wake_note_replaces)
         except TaskStatusError:
             print("Could not update ## Summary block", file=sys.stderr)
             return 1
@@ -2328,7 +2449,7 @@ def _run_read_field(args: argparse.Namespace) -> int:
     status_file = _resolve_subcommand_target(args, require_file=False)
     text = ""
     if status_file.is_file():
-        text = _read_text_plain(status_file)
+        text = _read_text_plain(status_file, errors="replace")
         if text is None:
             return 1
     print(record_field(text, heading, args.field, args.default))
@@ -2469,7 +2590,47 @@ def main(argv: list[str] | None = None) -> int:
     canonical_state = state.strip().upper()
     print(f"status.md updated: {status_file}  (## State -> {canonical_state})")
     _print_block_record_result(result, status_file)
+    _open_closed_queue_line(status_file, key, canonical_state)
     return 0
+
+
+#: The queue marker of each open state, for a task whose queue line is closed.
+_OPEN_STATE_MARKERS: dict[str, str] = {"BACKLOG": " ", "WAITING": "W", "BLOCKED": "B"}
+
+
+def _open_closed_queue_line(status_file: Path, key: str, state: str) -> None:
+    """Give *key*'s closed queue line the marker of the open *state* just written.
+
+    The wake reads no task behind an ``[x]`` line, so a BACKLOG, WAITING or
+    BLOCKED state under one would never be started, checked or read. A line
+    that is not closed keeps its marker, a closed state reads no queue file,
+    and a task with no line or a project with no queue file is left as it is.
+    The queue file is the task's agent backlog beside its folder
+    (``tasks/queues/<agent>_backlog.md``). A queue file that cannot be read
+    or written leaves the state written: one ``warning:`` line on stderr
+    names it, and the exit code stays 0.
+    """
+    marker = _OPEN_STATE_MARKERS.get(state)
+    if marker is None:
+        return
+    # ops/write.py imports this module, so its queue helpers are imported here.
+    from pgai_agent_kanban.lib.ops_errors import OpsError
+    from pgai_agent_kanban.ops.write import queue_markers, set_marker
+
+    agent = key.split("-", 1)[0].lower()
+    queue_file = status_file.parent.parent / "queues" / f"{agent}_backlog.md"
+    try:
+        if not any(found.lower() == "x" for found in queue_markers(queue_file, key)):
+            return
+        set_marker(queue_file, key, marker)
+    except (OpsError, OSError) as exc:
+        print(
+            f"warning: ## State is {state} but its closed line in {queue_file} could not be opened ({exc}); "
+            "run the same command again once the queue file can be written",
+            file=sys.stderr,
+        )
+        return
+    print(f"queue line opened: {queue_file}  ([x] -> [{marker}])")
 
 
 def _print_block_record_result(result: StatusWriteResult, status_file: Path) -> None:

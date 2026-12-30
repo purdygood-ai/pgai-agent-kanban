@@ -43,9 +43,9 @@ or location, and walks nothing -- the caller has already chosen the
 files. Exactly one of the two is required.
 
 Output: one `path:lineno:content` line per finding, on stdout -- the same
-shape `grep -rn` produces, so the calling gate's existing hit-counting
-(`wc -l`) and ID-extraction (`grep -oE 'BUG-[0-9]{4,}'`) work unchanged
-against this module's output.
+shape `grep -rn` produces, so the calling gate's hit-counting (`wc -l`)
+and ID-extraction (`grep -oiE 'BUG-[0-9]+'` over the text after the
+path:lineno: prefix) work unchanged against this module's output.
 
 Exit codes: 0 on a completed scan (findings, if any, are on stdout -- this
 module never itself decides pass/fail; the calling gate does). 2 if
@@ -76,9 +76,9 @@ _SKIP_CALL_NAMES = {"skip", "skipif"}
 # gate's original pattern (no -i flag).
 PLACEHOLDER_CITATION_RE = re.compile(r"BUG-SKIP|BUG-[A-Za-z]")
 
-# GATE 2 -- a real BUG-NNNN citation. Case-insensitive, matching the
-# line-oriented gate's original pattern (-i flag).
-REAL_BUG_ID_RE = re.compile(r"BUG-[0-9]{4,}", re.IGNORECASE)
+# GATE 2 -- a real BUG-NNNN citation: BUG- and one digit or more, in any
+# case, matching the line-oriented gate's pattern (-i flag).
+REAL_BUG_ID_RE = re.compile(r"BUG-[0-9]+", re.IGNORECASE)
 
 _MODE_PATTERNS = {
     "placeholder": PLACEHOLDER_CITATION_RE,

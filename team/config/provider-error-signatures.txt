@@ -29,14 +29,17 @@
 # Classes, and the action each one takes:
 #
 #   transient  The provider failed for a reason that passes on its own:
-#              overload, rate limit, a 5xx, a safeguard or safety-filter abort.
+#              overload, rate limit, a 5xx, a connection that failed, was
+#              dropped or timed out, a safeguard or safety-filter abort.
 #              Action: retry. The wake blocks the task as TRANSIENT API ERROR
 #              and counts it in the ## Transient Retry record; OVERWATCH
 #              requeues a blocked task after its backoff, both up to the one
 #              transient retry ceiling.
-#   refusal    The provider would not run the task: authentication, an unknown
-#              model, a usage limit. Action: no transient retry. A task that
-#              reaches the zero-progress ceiling is recorded provider_refusal.
+#   refusal    The provider would not run the task: authentication (HTTP 401
+#              among it), an unknown model, a forbidden request (HTTP 403: a
+#              model or resource the login or key may not use), a usage limit. Action: no transient
+#              retry. A task that reaches the zero-progress ceiling is recorded
+#              provider_refusal.
 #   billing    The account cannot pay for the run: quota exhausted, credit too
 #              low. Action: never retried as transient, since waiting does not
 #              cure it; recorded provider_refusal like refusal, for an operator
@@ -48,20 +51,34 @@
 #
 # Bare HTTP status codes are digit-bounded, (^|[^0-9])429([^0-9]|$), so they
 # never match inside a task-ID date, a token count or an elapsed-ms value
-# (20260503, 15030, 5029ms).
+# (20260503, 15030, 5029ms). 401 and 403 are bounded tighter: each counts
+# only as the status of the provider's answer -- after "API Error:", after
+# "HTTP" (or "HTTP/1.1"), or as the value of a status field ("status": 403,
+# "status_code": 403, "code": 403, status 403) -- so a request ID, hash, path
+# or line number holding 401 or 403 (req_011CWq403b, app.py:401,
+# /v1/items/403/) is not one.
+#
+# A connection failure counts only on the provider's own line: after
+# "API Error:", or at the start of a Codex error event's "message" field, so
+# an agent's sentence that quotes one, or a Codex "Reconnecting..." notice of
+# a run that recovered, is not one. Words that also appear inside identifiers are word-bounded,
+# \bforbidden\b, so a file named forbidden_words.txt is not one.
 
 # --- transient -------------------------------------------------------------
 transient  server_5xx       API Error: 5[0-9][0-9]
 transient  overloaded       overloaded
 transient  rate_limit       rate[_. -]?limit
 transient  http_429         (^|[^0-9])429([^0-9]|$)
-transient  http_500         (^|[^0-9])50[023]([^0-9]|$)
+transient  http_500         (^|[^0-9])50[0234]([^0-9]|$)
 transient  http_529         (^|[^0-9])529([^0-9]|$)
+transient  connection       API Error:[ ]*(connection error|unable to connect|request timed out)
+transient  connection       "message"[ ]*:[ ]*"(stream disconnected before completion|error sending request for url)
 transient  server_error     server_error
 transient  server_error     the server had an error
 transient  safeguard        API safeguard|safeguard error
 transient  safeguard        safety[ _-]?filter
 transient  safeguard        reasoning_extraction
+transient  safeguard        API Error:.*safeguard
 
 # --- refusal ---------------------------------------------------------------
 refusal    auth             authentication[_ ]error
@@ -69,9 +86,14 @@ refusal    auth             invalid[ _-]?(api[ _-]?key|x-api-key|bearer)
 refusal    auth             unauthori[sz]ed
 refusal    auth             please run /login|not logged in
 refusal    auth             oauth token (has )?expired
+refusal    auth             (API Error:[ ]*|HTTP(/[0-9.]+)?[ :]+|\b(status([ _-]?code)?|code)["']?([ ]*[:=][ ]*["']?|[ ]+))401([^0-9]|$)
 refusal    model_not_found  model[ _-]?not[ _-]?found|not_found_error
 refusal    model_not_found  unknown model|invalid model
 refusal    model_not_found  model\b.{0,80}\b(does not exist|not found|is not available)
+refusal    forbidden        (API Error:[ ]*|HTTP(/[0-9.]+)?[ :]+|\b(status([ _-]?code)?|code)["']?([ ]*[:=][ ]*["']?|[ ]+))403([^0-9]|$)
+refusal    forbidden        \bforbidden\b
+refusal    forbidden        permission_error
+refusal    forbidden        permission_denied|permission denied for (the|this) request
 refusal    usage_limit      usage[ _-]?limit
 refusal    usage_limit      (hit|reached) your (usage )?limit
 

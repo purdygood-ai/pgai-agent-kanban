@@ -58,10 +58,12 @@
 #                   operator verb manifest's reader returns, wake.sh,
 #                   overwatch-sweep.sh, cleanup/cleanup.sh and
 #                   cleanup/cleanup_logs.sh must each exit non-zero with
-#                   python_version_guard.too_old and no Traceback; every
-#                   command runs and the cell log lists each result (a failing
-#                   one is named as verb:<verb>, wake, overwatch-sweep,
-#                   cleanup or cleanup-logs)
+#                   the python_version_guard.too_old error contract printed
+#                   exactly once, no other error contract and no Traceback;
+#                   every command runs and the cell log lists each result (a
+#                   failing one is named as verb:<verb>, wake,
+#                   overwatch-sweep, cleanup or cleanup-logs, its reason
+#                   naming any other error key or a repeated refusal)
 #   commented-settings  every key line of kanban.cfg and config/project.cfg_example
 #                   gets a trailing ' # note', both saved with CRLF line ends;
 #                   the probe list passes, then read_ini and the Python reader

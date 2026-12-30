@@ -106,6 +106,9 @@ if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=scripts/lib/pp_run_ops.sh
     source "${_PROVIDER_CODEX_LIB_DIR}/pp_run_ops.sh"
 fi
+# The advice of a failed check for a key-based setup (codex_key_provider_advice).
+# shellcheck source=scripts/lib/provider_codex_key.sh
+source "${_PROVIDER_CODEX_LIB_DIR}/provider_codex_key.sh"
 unset _PROVIDER_CODEX_LIB_DIR
 
 # ---------------------------------------------------------------------------
@@ -131,9 +134,9 @@ provider_env_preflight() {
 #
 # Strategy: run a minimal codex exec with the selected model and a trivial
 # prompt ("ok"). Codex emits a JSONL event stream that opens with
-# thread.started and turn.started; the whole stream is read, and an error or
-# turn.failed event before any turn.completed means the model is not usable.
-# On success, the stream includes a turn.completed event.
+# thread.started and turn.started; the whole stream is read: a
+# turn.completed event means the model answered and is usable, and an error
+# or turn.failed event in a stream without one fails the check.
 #
 # That call is a real model turn, so:
 #   - A PASS is remembered per model for MODEL_PREFLIGHT_TTL_SECONDS
@@ -150,19 +153,38 @@ provider_env_preflight() {
 #   - A codex that could not run (codex_is_cli_unavailable_error: it exited
 #     non-zero printing nothing, as a missing command does, or printing only
 #     plain text and no JSON event, as "Error: Not logged in." does, or its
-#     error event says it is not logged in) is a FAIL reported as the CLI's
-#     own problem, naming the install and `codex login` steps, never the
-#     model. Plain text on a non-zero exit that names the model reads as an
-#     error event would: a limit, a login problem, or a rejected model.
-#   - Only an error event (or model-naming plain text) that names neither a
-#     limit nor a CLI that cannot run is a rejected model; its advice names
-#     [models.codex] in kanban.cfg, the key the -m model comes from.
+#     error event says it is not logged in or its key is refused) is a FAIL
+#     reported as the CLI's own problem, naming the install and `codex
+#     login` steps (for a key-based setup, the install step and the key
+#     variable), never the model. Plain text on a non-zero exit that names
+#     the model reads as an error event would: a limit, a login problem, or
+#     a rejected model.
+#   - An error event whose message the provider-error signature table
+#     classes transient (a 5xx, an overload; provider_signature_is, read
+#     only here, after a failed check) is a FAIL reported as a passing
+#     provider error, kind limit: the next firing checks again.
+#   - Any other error event whose message names neither the word "model"
+#     nor the model is a FAIL of kind provider (a lost network, say): its
+#     advice names the network and the codex login (for a key-based setup,
+#     the key variable), never the model.
+#   - Only an error event (or model-naming plain text) that names the model
+#     and neither a limit nor a CLI that cannot run is a rejected model; its
+#     advice names [models.codex] in kanban.cfg, the key the -m model comes
+#     from. A turn.completed event passes whatever error events (a reconnect
+#     notice) came before it.
 #
 # Every FAIL sets PROVIDER_PREFLIGHT_FAILURE to its kind -- timeout, limit,
-# cli or rejected -- for the wake's refusal (wake_dispatch_gates.sh), which
-# writes no operator-inbox entry for a limit; a cli FAIL also sets
+# cli, provider or rejected -- for the wake's refusal (wake_dispatch_gates.sh),
+# which writes no operator-inbox entry for a limit; a cli FAIL also sets
 # PROVIDER_PREFLIGHT_REMEDY to the command that installs or logs in to
-# codex. A PASS leaves both empty.
+# codex, a timeout or provider FAIL to `codex login status`. A PASS leaves
+# them empty, and PROVIDER_PREFLIGHT_KEY_VARIABLE (below) too.
+#
+# A key-based setup has no codex login: for it a timeout, cli or provider
+# FAIL advises no `codex login` and no `codex login status`; its second log
+# line, PROVIDER_PREFLIGHT_REMEDY and PROVIDER_PREFLIGHT_KEY_VARIABLE name
+# the variable env_key names instead (codex_key_provider_advice,
+# provider_codex_key.sh, asked only after one of those FAILs).
 #
 # Arguments:
 #   $1  selected_model — model string resolved by 3-tier selection (may be "")
@@ -186,6 +208,7 @@ provider_model_preflight() {
     local log_file="${2:-/dev/stderr}"
     PROVIDER_PREFLIGHT_FAILURE=""
     PROVIDER_PREFLIGHT_REMEDY=""
+    PROVIDER_PREFLIGHT_KEY_VARIABLE=""
 
     codex_note_stack_key_ignored "$log_file"
 
@@ -252,8 +275,8 @@ provider_model_preflight() {
         _pf_jsonl_file="$(printf '%s' "$_pf_output" | pp_run_ops pgai_agent_kanban.lib.codex_provider capture-stdin 2>/dev/null || echo "")"
     fi
 
-    # Scan the whole JSONL stream: an error or turn.failed event before any
-    # turn.completed fails with that event's message; with neither, a
+    # Scan the whole JSONL stream: a turn.completed passes; otherwise an error or
+    # turn.failed event fails with the first such event's message; with neither, a
     # non-zero exit fails whether the CLI printed nothing, only plain text,
     # or only progress events. Prints the failure message, or nothing when
     # the model was accepted.
@@ -267,8 +290,10 @@ provider_model_preflight() {
     # follow-up was needed.
     if (( _pf_timeout > 0 )) && [[ "$_pf_exit" == "124" || "$_pf_exit" == "137" ]]; then
         echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: FAIL — ${PROVIDER_CLI} did not answer within ${_pf_timeout}s (model '${_pf_model}'); stopped it, no task is dispatched this wake" | tee -a "$log_file"
-        echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: check that '${PROVIDER_CLI} exec' runs non-interactively (network, codex login), or raise [wake] model_preflight_timeout_seconds" | tee -a "$log_file"
         PROVIDER_PREFLIGHT_FAILURE="timeout"
+        codex_key_provider_advice timeout "$log_file" && return 1
+        echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: check that '${PROVIDER_CLI} exec' runs non-interactively (network, codex login), or raise [wake] model_preflight_timeout_seconds" | tee -a "$log_file"
+        PROVIDER_PREFLIGHT_REMEDY="${PROVIDER_CLI} login status"
         return 1
     fi
 
@@ -281,10 +306,36 @@ provider_model_preflight() {
 
     if [[ -n "$_pf_error_msg" ]] && codex_is_cli_unavailable_error "$_pf_error_msg"; then
         echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: FAIL — the ${PROVIDER_CLI} CLI could not run, not a model problem: ${_pf_error_msg#*rejected by codex: }" | tee -a "$log_file"
-        echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: install the ${PROVIDER_CLI} CLI (npm install -g @openai/codex) or log in with '${PROVIDER_CLI} login', then retry; the model config needs no change" | tee -a "$log_file"
         PROVIDER_PREFLIGHT_FAILURE="cli"
+        codex_key_provider_advice cli "$log_file" && return 1
+        echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: install the ${PROVIDER_CLI} CLI (npm install -g @openai/codex) or log in with '${PROVIDER_CLI} login', then retry; the model config needs no change" | tee -a "$log_file"
         PROVIDER_PREFLIGHT_REMEDY="${PROVIDER_CLI} login  # when 'command -v ${PROVIDER_CLI}' prints nothing, install it first: npm install -g @openai/codex"
         return 1
+    fi
+
+    # An error that is not about the model is the provider's, not the config's: one the
+    # signature table classes transient (a 5xx, an overload) passes like a limit; any
+    # other that names neither "model" nor the model asks to check the network and login.
+    if [[ -n "$_pf_error_msg" && "$_pf_error_msg" == *"rejected by codex: "* ]]; then
+        local _pf_reason="${_pf_error_msg#*rejected by codex: }"
+        # shellcheck source=scripts/lib/provider_signatures.sh
+        declare -F provider_signature_is >/dev/null 2>&1 || source "${SCRIPT_DIR}/../lib/provider_signatures.sh"
+        if provider_signature_is transient "$_pf_reason"; then
+            echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: FAIL — ${PROVIDER_CLI} reported a passing provider error, not a model problem (model '${_pf_model}'): ${_pf_reason}" | tee -a "$log_file"
+            echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: no task is dispatched this wake; the next firing checks again (the model config needs no change)" | tee -a "$log_file"
+            PROVIDER_PREFLIGHT_FAILURE="limit"
+            return 1
+        fi
+        local _pf_lc="${_pf_reason,,}" _pf_model_lc="${_pf_model,,}"
+        if [[ ! "$_pf_lc" =~ (^|[^a-z])model ]] \
+            && [[ -z "$_pf_model" || "$_pf_model" == "unknown" || "$_pf_lc" != *"$_pf_model_lc"* ]]; then
+            echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: FAIL — ${PROVIDER_CLI} reported an error that names no model, not a model problem (model '${_pf_model}'): ${_pf_reason}" | tee -a "$log_file"
+            PROVIDER_PREFLIGHT_FAILURE="provider"
+            codex_key_provider_advice provider "$log_file" && return 1
+            echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: check the network and that '${PROVIDER_CLI} exec' runs non-interactively (codex login), then retry; the model config needs no change" | tee -a "$log_file"
+            PROVIDER_PREFLIGHT_REMEDY="${PROVIDER_CLI} login status"
+            return 1
+        fi
     fi
 
     if [[ -n "$_pf_error_msg" ]]; then
@@ -388,12 +439,16 @@ codex_record_call_session() {
 # framework temp root (temp.sh's pgai_temp_dir, never bare /tmp):
 #   <temp root>/provider_codex/preflight_pass.<model>
 # Its mtime is when the PASS happened; provider_model_preflight trusts it
-# for MODEL_PREFLIGHT_TTL_SECONDS. Characters outside [A-Za-z0-9._-] in the
-# model name are written as '_'.
+# for MODEL_PREFLIGHT_TTL_SECONDS. Each byte of the model name outside
+# [A-Za-z0-9._-] is written as %XX, so two names never share one memo.
 # ---------------------------------------------------------------------------
 codex_preflight_pass_memo() {
-    local _key="${1:-unknown}"
-    _key="${_key//[^A-Za-z0-9._-]/_}"
+    local LC_ALL=C _name="${1:-unknown}" _key="" _i _c
+    for (( _i = 0; _i < ${#_name}; _i++ )); do
+        _c="${_name:_i:1}"
+        [[ "$_c" == [A-Za-z0-9._-] ]] || printf -v _c '%%%02X' "'$_c"
+        _key+="$_c"
+    done
     printf '%s/provider_codex/preflight_pass.%s' "$(pgai_temp_dir)" "$_key"
 }
 

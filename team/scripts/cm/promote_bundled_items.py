@@ -35,15 +35,18 @@ README names it without saying it is outside the task. A clause that names
 an item only to say it is not ticketed, out of scope, deferred, left unfixed,
 excluded or skipped does not claim it. A bug-file path listed under
 ## Inputs -- the line the task materializer writes for each item a fix
-ticket owns -- always claims its item.
+ticket owns -- always claims its item. The rule lives in
+pgai_agent_kanban.cm.claimed_items, which the recovery migration, the
+release-notes generator and the CHANGELOG writer read too.
 
 Which DONE tasks count: only a DONE task whose README ## Release Version names
-the version being shipped is evidence for this release. The field is read
+the version being shipped, and that belongs to the version's newest attempt
+(claimed_items.newest_attempt_task_dirs), is evidence for this release. The field is read
 through pgai_agent_kanban.cm.release_version, the normaliser the CM TESTER-task
 lookup also uses, so "v1.2.3", "1.2.3" and a branch-prefixed "ai_v1.2.3" all
 name v1.2.3. A DONE task from another release -- an older one never archived,
-or one whose RC was cancelled -- and a DONE task with no Release Version claim
-nothing here: closing an item on their word would record a fix this release
+or one whose RC was cancelled, also when the version was planned again --
+and a DONE task with no Release Version claim nothing here: closing an item on their word would record a fix this release
 does not carry.
 
 Derivation path: In addition to the ## Bundled Items enumeration path, a
@@ -56,7 +59,11 @@ explicitly enumerated in the bundle's ## Bundled Items section.
 --doc-mode: For the document workflow, scans a requirements/ directory for the
 file whose ## Target Version exactly matches a given semver string (e.g. v0.0.1)
 and promotes its ## Status from 'running' to 'done'. Uses the semver verbatim —
-no derivation or transformation.
+no derivation or transformation. A requirement with a ## Bundled Items section
+(a bug or priority bundle) is promoted as a release promotes its bundle: each
+item a DONE task of that version claims goes to 'done', any other is carried,
+and the requirement itself goes to 'done' (the tasks/ and bugs/ directories
+beside req_dir are the tasks_dir and bugs_dir).
 
 Items that were carried (enumerated but claimed by no DONE task) and bugs
 that cannot be auto-promoted (still at 'running' but not derivable from
@@ -102,8 +109,9 @@ Invariants:
       an enumerated item at "needs-operator" is skipped with a
       "left for the operator" line and counted apart (needs_operator_items).
     - An enumerated ## Bundled Items entry at 'running' is promoted ONLY when
-      tasks_dir is supplied AND some DONE task of the shipped version claims
-      that item's BUG-NNNN / PRIORITY-NNNN identifier in its README. Absent that claim -- including
+      tasks_dir is supplied AND some DONE task of the shipped version's newest
+      attempt claims that item's BUG-NNNN / PRIORITY-NNNN identifier in its
+      README. Absent that claim -- including
       when tasks_dir itself is omitted -- the item is left at 'running' and
       named in the post-ship report as carried; once this bundle is
       'done', discovery converts it to 'needs-operator' with an
@@ -143,13 +151,22 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.cm.release_version import release_version_of, task_release_version  # noqa: E402
+from pgai_agent_kanban.cm.claimed_items import (  # noqa: E402
+    derive_shipped_item_ids_from_tasks,
+    extract_item_ids_from_text,
+    item_id_from_filename,
+)
+from pgai_agent_kanban.cm.release_version import release_version_of  # noqa: E402
+from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
 from pgai_agent_kanban.lib.bundle_items import (  # noqa: E402
     has_bundled_items_section as has_bundled_items_section_in,
+    is_superseded_name,
     parse_bundled_item_paths,
 )
+from pgai_agent_kanban.lib.ledger_filename_contract import NUMBER_FIELD as _NUMBER_FIELD  # noqa: E402
 from pgai_agent_kanban.lib.terminal_states import NEEDS_OPERATOR_STATE, canonical_state  # noqa: E402
-from pgai_agent_kanban.task_status import read_section, read_state, section_regex  # noqa: E402
+from pgai_agent_kanban.cm.item_status import own_status_running_match as _own_status_running_match  # noqa: E402
+from pgai_agent_kanban.task_status import read_section, section_regex  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Core promotion helper
@@ -161,11 +178,13 @@ def _status_token(text: str) -> str | None:
 
     The section is read by ``task_status.read_section`` with the intake-file
     reading (``end_at_subheading``: any ``##`` line, ``###`` included, ends
-    it). Returns None when the heading is absent and ``""`` when the section
+    it; ``closed_fences``: a ``##`` line inside a closed fenced code block is
+    a sample, not a heading, and a fence never closed hides nothing).
+    Returns None when the heading is absent and ``""`` when the section
     holds no value; an empty section never reads the heading or text of the
     section after it.
     """
-    body = read_section(text, "Status", end_at_subheading=True)
+    body = read_section(text, "Status", end_at_subheading=True, closed_fences=True)
     if body is None:
         return None
     return body.split(None, 1)[0] if body else ""
@@ -174,17 +193,23 @@ def _status_token(text: str) -> str | None:
 def promote_status_running_to_done(p: pathlib.Path) -> bool:
     """Promote ## Status: running -> done in file p.
 
+    Only the file's own ``## Status`` section is rewritten -- the one
+    :func:`_status_token` reads (closed-fence reading, matched by
+    ``pgai_agent_kanban.cm.item_status.own_status_running_match``); a sample
+    inside a closed fenced code block is left byte-for-byte as it is. Only the value
+    ``running`` itself changes; every other byte is kept.
+
     Returns True if the file was promoted (was at 'running'), False if the
     file was skipped (not at 'running' or lacks a ## Status field).
 
+    The file is rewritten through ``atomic_write``: a write that fails or is
+    killed leaves the old text, the file keeps its mode and a link stays a
+    link, and a byte that is not UTF-8 is written back as it was.
+
     Raises OSError / PermissionError if the file cannot be read or written.
     """
-    content = p.read_text(encoding="utf-8")
-    status_m = re.search(
-        r"^(##\s+Status\s*\n\s*)running(\s*)$",
-        content,
-        re.MULTILINE | re.IGNORECASE,
-    )
+    content = p.read_text(encoding="utf-8", errors="surrogateescape")
+    status_m = _own_status_running_match(content)
     if not status_m:
         cur_val = _status_token(content)
         if cur_val is not None:
@@ -192,10 +217,8 @@ def promote_status_running_to_done(p: pathlib.Path) -> bool:
         else:
             print(f"  skip (no ## Status field): {p.name}", flush=True)
         return False
-    new_content = (
-        content[: status_m.start()] + status_m.group(1) + "done" + status_m.group(2) + content[status_m.end() :]
-    )
-    p.write_text(new_content, encoding="utf-8")
+    new_content = content[: status_m.end(1)] + "done" + content[status_m.start(2) :]
+    atomic_write(p, new_content, prefix=".promote_bundled_items_tmp_", errors="surrogateescape")
     print(f"  promoted (running -> done): {p.name}", flush=True)
     return True
 
@@ -207,10 +230,11 @@ def read_status_value(p: pathlib.Path) -> str | None:
     Used by the ## Bundled Items enumeration path to decide, before writing,
     whether an item is even eligible for promotion -- distinct from
     promote_status_running_to_done()'s own check, which performs the write.
-    An empty ## Status section also reads as None.
+    An empty ## Status section also reads as None. A byte that is not
+    UTF-8 reads as U+FFFD.
     """
     try:
-        content = p.read_text(encoding="utf-8")
+        content = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     return _status_token(content) or None
@@ -219,185 +243,19 @@ def read_status_value(p: pathlib.Path) -> str | None:
 # ---------------------------------------------------------------------------
 # Item-identifier derivation helpers
 #
-# Shared by both the ## Bundled Items enumeration path (BUG- and PRIORITY-
-# items alike) and the task-scanning derivation path (BUG- items only, via
-# the derive_shipped_bug_ids_from_tasks() view below). Both paths apply the
-# same safe bound: an identifier counts as shipped only when some DONE
-# task's README claims it (extract_claimed_item_ids_from_text()).
+# The claim rule itself -- which identifiers a DONE task of the shipped
+# version claims in its README -- lives in pgai_agent_kanban.cm.claimed_items,
+# shared with the recovery migration, the release-notes generator and the
+# CHANGELOG writer. Both paths here apply it: the ## Bundled Items enumeration
+# path (BUG- and PRIORITY- items alike) and the task-scanning derivation path
+# (BUG- items only, via the derive_shipped_bug_ids_from_tasks() view below).
 # ---------------------------------------------------------------------------
-
-_ITEM_ID_PATTERN = re.compile(r"\b(BUG|PRIORITY)-(\d{4})\b", re.IGNORECASE)
-_ITEM_ID_FILENAME_PATTERN = re.compile(r"^(BUG|PRIORITY)-(\d{4})\b", re.IGNORECASE)
-
-
-def extract_item_ids_from_text(text: str) -> set[str]:
-    """Return the set of BUG-NNNN / PRIORITY-NNNN identifiers found in text,
-    normalised to an upper-case prefix (e.g. 'BUG-0001', 'PRIORITY-0004')."""
-    return {f"{m.group(1).upper()}-{m.group(2)}" for m in _ITEM_ID_PATTERN.finditer(text)}
 
 
 def extract_bug_ids_from_text(text: str) -> set[str]:
     """BUG-only view of extract_item_ids_from_text(), kept for
     promote_derived_bugs(), which cross-references BUG-*.md files only."""
     return {item_id for item_id in extract_item_ids_from_text(text) if item_id.startswith("BUG-")}
-
-
-# A whitespace-delimited token that carries an item identifier: a bare ID, a
-# filename stem or filename (its slug may itself hold words such as
-# "deferred"), or a whole path ending in one. Removed from a clause before
-# the clause is read for negative wording, so a slug never reads as a
-# statement about the item.
-_ITEM_TOKEN_PATTERN = re.compile(r"\S*\b(?:BUG|PRIORITY)-\d{4}\b\S*", re.IGNORECASE)
-
-# Wording that says a clause names an item only to put it outside the task:
-# not ticketed, out of scope, deferred, left unfixed, excluded, skipped.
-# "Carries" is deliberately absent: a ride-along ticket "carries" the items
-# it fixes. Matched case-insensitively with loose whitespace and hyphens.
-_NEGATIVE_MENTION_PATTERN = re.compile(
-    r"""
-    \b(?:not|never|isn'?t|aren'?t|wasn'?t|no\s+longer)\s+
-        (?:(?:been|being|yet|be|going\s+to\s+be)\s+)?
-        (?:ticketed|fixed|addressed|covered|included|handled|planned|scheduled|
-           tackled|implemented|in[\s-]+scope|part\s+of)\b
-    | \bout[\s-]+of[\s-]+scope\b
-    | \bun(?:ticketed|fixed|addressed|planned)\b
-    | \bdefer(?:s|red|ring)?\b
-    | \bpostpone[sd]?\b
-    | \bwon'?t[\s-]+(?:be[\s-]+)?(?:fix(?:ed)?|do(?:ne)?|ticketed)\b
-    | \bwont[\s-]do\b
-    | \bleft\s+(?:open|running|unfixed|unticketed|alone|for\s+(?:a\s+)?(?:later|future|next))\b
-    | \bexclude[sd]?\b
-    | \bskip(?:s|ped)?\b
-    | \b(?:no|without\s+a?)\s*(?:ticket|fix)\s+(?:for|in)\b
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
-
-# Clause boundaries inside one line: a sentence end (. ! ? ;) followed by
-# whitespace, or a contrasting conjunction. A parenthetical is read as its
-# own clause, apart from the sentence around it.
-_CLAUSE_SPLIT_PATTERN = re.compile(
-    r"(?<=[.!?;])\s+|,?\s+\b(?:but|whereas|while|however|although)\b\s+",
-    re.IGNORECASE,
-)
-_PARENTHETICAL_PATTERN = re.compile(r"\(([^()]*)\)")
-
-
-def _readme_clauses(text: str) -> list[str]:
-    """Split README text into the clauses a mention is judged within: one
-    per sentence of each line, with every parenthetical split out as a
-    clause of its own."""
-    clauses: list[str] = []
-    for line in text.splitlines():
-        for sentence in _CLAUSE_SPLIT_PATTERN.split(line):
-            clauses.extend(_PARENTHETICAL_PATTERN.findall(sentence))
-            remainder = _PARENTHETICAL_PATTERN.sub(" ", sentence)
-            clauses.append(remainder)
-    return [clause for clause in clauses if clause.strip()]
-
-
-def is_negative_mention(clause: str) -> bool:
-    """True when *clause* names its items only to put them outside the task
-    (not ticketed, out of scope, deferred, left unfixed, skipped ...).
-
-    The item tokens themselves -- IDs, filenames, paths -- are removed first,
-    so wording inside a slug never counts.
-    """
-    return bool(_NEGATIVE_MENTION_PATTERN.search(_ITEM_TOKEN_PATTERN.sub(" ", clause)))
-
-
-def extract_claimed_item_ids_from_text(text: str) -> set[str]:
-    """Return the BUG-NNNN / PRIORITY-NNNN identifiers *text* claims to fix.
-
-    An identifier counts when at least one clause naming it is not a
-    negative mention (see is_negative_mention). A README that names an item
-    only to say it is not ticketed, out of scope or deferred does not claim
-    it. A bug-file path under ## Inputs -- the line the task
-    materializer writes for every item a fix ticket owns -- is a clause with
-    no other wording, so it always counts.
-    """
-    claimed: set[str] = set()
-    for clause in _readme_clauses(text):
-        ids = extract_item_ids_from_text(clause)
-        if ids and not is_negative_mention(clause):
-            claimed |= ids
-    return claimed
-
-
-def item_id_from_filename(name: str) -> str | None:
-    """Return the normalised BUG-NNNN / PRIORITY-NNNN identifier a bundled
-    item's filename starts with, or None when the name carries neither
-    recognised prefix.
-
-    An item whose filename cannot be resolved to an identifier is an item the
-    DONE-reference gate cannot verify -- the caller carries it rather than
-    assuming it is safe to promote.
-    """
-    m = _ITEM_ID_FILENAME_PATTERN.match(name)
-    if not m:
-        return None
-    return f"{m.group(1).upper()}-{m.group(2)}"
-
-
-def derive_shipped_item_ids_from_tasks(tasks_dir: pathlib.Path, version: str) -> set[str]:
-    """Scan tasks_dir for DONE tasks of *version* and extract the BUG-NNNN /
-    PRIORITY-NNNN identifiers their READMEs claim
-    (extract_claimed_item_ids_from_text()).
-
-    A task is considered DONE when its status.md contains a ## State field whose
-    value is 'DONE' (case-insensitive). Only DONE tasks whose README
-    ## Release Version names *version* contribute identifiers; both sides are
-    read through release_version_of(), so "v1.2.3", "1.2.3" and "ai_v1.2.3"
-    are the same release. A task with no Release Version, or one naming
-    another release, contributes nothing, and a *version* that names no
-    release version matches no task at all.
-
-    Returns a set of normalised identifier strings (e.g. {'BUG-0001',
-    'PRIORITY-0004'}). Returns an empty set if tasks_dir does not exist or
-    is empty.
-
-    This is the safe derivation bound shared by the ## Bundled Items
-    enumeration gate and the task-scanning derivation path below: an item is
-    only included if a DONE task README claims it — never inferred from the
-    item file alone, and never from a README that names it only to say it
-    is out of the task.
-    """
-    shipped: set[str] = set()
-    shipped_version = release_version_of(version)
-    if not shipped_version or not tasks_dir.is_dir():
-        return shipped
-
-    for task_dir in sorted(tasks_dir.iterdir()):
-        if not task_dir.is_dir():
-            continue
-        # Skip the queues/ subdirectory — it is not a task folder.
-        if task_dir.name == "queues":
-            continue
-
-        status_file = task_dir / "status.md"
-        readme_file = task_dir / "README.md"
-
-        if not status_file.is_file() or not readme_file.is_file():
-            continue
-
-        # Only a DONE task counts; read_state is the one status.md reader.
-        state_tokens = read_state(status_file).split()
-        if not state_tokens or state_tokens[0] != "DONE":
-            continue
-
-        # A DONE task from another release is no evidence for this one.
-        if task_release_version(readme_file) != shipped_version:
-            continue
-
-        # DONE task of this release — extract identifiers from README
-        try:
-            readme_text = readme_file.read_text(encoding="utf-8")
-        except OSError:
-            continue
-
-        shipped |= extract_claimed_item_ids_from_text(readme_text)
-
-    return shipped
 
 
 def derive_shipped_bug_ids_from_tasks(tasks_dir: pathlib.Path, version: str) -> set[str]:
@@ -411,7 +269,8 @@ def find_running_bugs_in_dir(bugs_dir: pathlib.Path) -> list[pathlib.Path]:
     """Return bug files in bugs_dir whose ## Status is currently 'running'.
 
     Only files matching BUG-*.md are considered. Files are returned sorted
-    by name for deterministic output.
+    by name for deterministic output. A byte that is not UTF-8 reads as
+    U+FFFD, so such a file never stops the scan.
     """
     running: list[pathlib.Path] = []
     if not bugs_dir.is_dir():
@@ -419,7 +278,7 @@ def find_running_bugs_in_dir(bugs_dir: pathlib.Path) -> list[pathlib.Path]:
 
     for bug_file in sorted(bugs_dir.glob("BUG-*.md")):
         try:
-            text = bug_file.read_text(encoding="utf-8")
+            text = bug_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         status = _status_token(text)
@@ -476,7 +335,7 @@ def promote_derived_bugs(
         # Extract the bug ID stem from the filename (e.g. "BUG-NNNN" from
         # "BUG-NNNN-example-bug.md").
         stem = bug_path.stem  # e.g. "BUG-NNNN-example-bug-slug"
-        id_m = re.match(r"^(BUG-\d{4})\b", stem, re.IGNORECASE)
+        id_m = re.match(rf"^(BUG-{_NUMBER_FIELD})\b", stem, re.IGNORECASE)
         bug_id = id_m.group(1).upper() if id_m else None
 
         if bug_id and bug_id in shipped_bug_ids:
@@ -611,7 +470,7 @@ def promote_bundle(
     Does NOT raise — callers can inspect the return value.  Individual item
     errors (OSError on a specific path) are caught and counted as missing.
     """
-    text = bundle_file.read_text(encoding="utf-8")
+    text = bundle_file.read_text(encoding="utf-8", errors="replace")
 
     has_bundled_items_section = has_bundled_items_section_in(text)
 
@@ -812,7 +671,10 @@ def find_requirement_by_version(
     Returns the path of the first matching file (sorted lexicographically for
     determinism), or None when no match is found.
 
-    Files named REQUIREMENTS-TEMPLATE*.md are skipped (template scaffolding).
+    Files named REQUIREMENTS-TEMPLATE*.md are skipped (template scaffolding),
+    and so is a file an unwind withdrew (``.SUPERSEDED-on-cancel-`` in its name).
+    A ``##`` line inside a closed fenced code block (a sample the file shows)
+    is not a heading; a fence never closed hides nothing.
     """
     # Normalise: ensure v-prefix.
     target = semver.strip()
@@ -829,13 +691,13 @@ def find_requirement_by_version(
         return None
 
     for md_file in sorted(req_dir.glob("*.md")):
-        if md_file.name.startswith("REQUIREMENTS-TEMPLATE"):
+        if md_file.name.startswith("REQUIREMENTS-TEMPLATE") or is_superseded_name(md_file.name):
             continue
         try:
-            text = md_file.read_text(encoding="utf-8")
+            text = md_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        body = read_section(text, _TARGET_VERSION_HEADING, **_TARGET_VERSION_READING)
+        body = read_section(text, _TARGET_VERSION_HEADING, closed_fences=True, **_TARGET_VERSION_READING)
         if body is None:
             continue
         if version_pattern.search(body):
@@ -852,7 +714,12 @@ def promote_document_requirement(
 
     Scans req_dir for the requirements file whose ## Target Version exactly
     matches semver.  If found, calls promote_status_running_to_done() on it
-    (idempotent — already-done files are skipped silently).
+    (idempotent — already-done files are skipped silently). A requirement
+    with a ## Bundled Items section goes through promote_bundle() instead,
+    the rule a release uses: each bundled item a DONE task of *semver*
+    claims is promoted, any other is carried, and the requirement itself is
+    promoted. The project's tasks/ and bugs/ directories, beside req_dir,
+    are its tasks_dir and bugs_dir.
 
     Args:
         req_dir: Path to the project's requirements/ directory.
@@ -908,7 +775,14 @@ def promote_document_requirement(
     )
 
     try:
-        promote_status_running_to_done(req_file)
+        if has_bundled_items_section_in(req_file.read_text(encoding="utf-8", errors="replace")):
+            tasks_dir = req_dir.parent / "tasks"
+            bugs_dir = req_dir.parent / "bugs"
+            if not (tasks_dir.is_dir() and bugs_dir.is_dir()):
+                tasks_dir = bugs_dir = None
+            promote_bundle(req_file, display_ver, tasks_dir=tasks_dir, bugs_dir=bugs_dir)
+        else:
+            promote_status_running_to_done(req_file)
     except OSError as exc:
         print(
             f"ERROR: could not read/write {req_file}: {exc}",

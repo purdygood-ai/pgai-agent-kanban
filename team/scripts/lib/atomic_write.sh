@@ -32,10 +32,15 @@
 #           pgai_atomic_write "$status_file" pp_run_ops \
 #               pgai_agent_kanban.task_status render "$status_file" \
 #               --section=State --body=BLOCKED
-#       The scratch file carries <target>'s own mode, or the umask default
-#       a plain `>` redirection would give a new file when <target> does
-#       not exist yet. Returns 1, writing nothing, when the directory is
-#       missing or not writable or the rename fails.
+#       A rewritten file keeps its mode and a link stays a link: the
+#       scratch file carries <target>'s own mode, or the umask default a
+#       plain `>` redirection would give a new file when <target> does not
+#       exist yet, and a <target> that is a symbolic link is resolved
+#       through its whole chain first, so the last file of the chain gets
+#       the new text (also when that file does not exist yet) and the link
+#       is kept. Returns 1, writing nothing, when the directory is missing
+#       or not writable, when <target> is a link that loops or points into
+#       a folder that does not exist, or when the rename fails.
 #
 #       Unchanged content is not written. When <target> already exists, the
 #       command's output first goes to a probe file under the framework temp
@@ -188,6 +193,15 @@ pgai_atomic_write() {
     return 2
   fi
   local scratch rc probe=""
+  # A link is resolved only when there is one, so a plain file starts no
+  # extra process. readlink -f fails on a loop and on a missing folder.
+  if [[ -L "$target" ]]; then
+    local link="$target"
+    if ! target="$(readlink -f -- "$link" 2>/dev/null)" || [[ -z "$target" ]]; then
+      echo "pgai_atomic_write: ${link} is a symbolic link that loops or points into a folder that does not exist; nothing written" >&2
+      return 1
+    fi
+  fi
   if [[ -f "$target" ]]; then
     probe="$(pgai_mktemp atomic_write_probe 2>/dev/null)" || probe=""
   fi

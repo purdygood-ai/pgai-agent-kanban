@@ -133,15 +133,13 @@ _update_readme_feature_branch() {
 # _check_halt_after_for_project <project_name>
 # Evaluates the HALT-AFTER sentinel for a single project on each wake.
 #
-# Scope resolution (project scope takes precedence):
-#   1. $project_root/HALT-AFTER  — project-scoped sentinel
-#   2. $KANBAN_ROOT/HALT-AFTER   — root-scoped sentinel (applies to all projects)
+# The sentinel is $project_root/HALT-AFTER: HALT-AFTER is for one project,
+# and a file at $KANBAN_ROOT is ignored (wake_common_run warns once a batch).
 #
 # Delegates to the Python halt_after module (python3 -m halt_after <scope_root>)
 # which parses the sentinel token, evaluates the drain condition, and when
 # drain is satisfied performs the atomic promotion (rm HALT-AFTER, touch HALT,
-# append audit entry to release-state.md). A root-scoped sentinel is judged on
-# every enabled project, not this one alone (rc_gate.scope_project_roots).
+# append audit entry to release-state.md).
 #
 # The evaluation reads tasks and release-state and may rewrite the sentinel
 # and promote it, so it runs while this wake holds the project's repo lock:
@@ -152,8 +150,8 @@ _update_readme_feature_branch() {
 # sentinel. A project with no sentinel takes no lock.
 #
 # Every firing, the resolver also removes an rc-gate latch
-# (HALT-AFTER.rc-gate) left at the project or root scope with no HALT-AFTER
-# beside it, so a latch never outlives the sentinel it was latched against.
+# (HALT-AFTER.rc-gate) left in the project or at the kanban root with no
+# HALT-AFTER beside it, so a latch never outlives the sentinel it was latched against.
 #
 # Return values (mirroring halt_after exit codes):
 #   0 — HALT-AFTER was promoted to HALT; caller MUST skip this project
@@ -183,30 +181,16 @@ _check_halt_after_for_project() {
   local project_root
   project_root="$(pp_project_root "$project_name" 2>/dev/null)" || return 3
 
-  # Determine the scope root: project scope takes precedence over root scope.
-  # Delegates to the shared helper (team/scripts/lib/halt_after_invoke.sh) so
-  # this resolution has exactly one implementation, shared with CM's
-  # ship-time spend of the version-pinned sentinel
-  # (team/scripts/lib/cm/release_close.sh, Step 12c).
+  # The shared resolver (team/scripts/lib/halt_after_invoke.sh), also used by
+  # CM's ship-time spend (team/scripts/lib/cm/release_close.sh, Step 12c).
   local scope_root
   scope_root="$(pgai_halt_after_resolve_scope_root "$project_root" "$KANBAN_ROOT")" || return 3
-  if [[ "$scope_root" == "$project_root" ]]; then
-    log "project ${project_name}: HALT-AFTER sentinel found at project scope (${project_root}/HALT-AFTER)"
-  else
-    log "project ${project_name}: HALT-AFTER sentinel found at root scope (${KANBAN_ROOT}/HALT-AFTER)"
-  fi
+  log "project ${project_name}: HALT-AFTER sentinel found at ${scope_root}/HALT-AFTER"
 
   # Delegate to the Python module for token parsing, drain evaluation, and the
   # RC-close gate (rc_gate.py) that decides whether a satisfied drain may
   # promote right now or must be latched and deferred until the project's
   # Active RC reads "none".
-  #
-  # When the sentinel is at root scope ($KANBAN_ROOT/HALT-AFTER), scope_root is
-  # $KANBAN_ROOT but release-state.md lives under the per-project directory.
-  # Pass project_root as the second argument so the Python module uses the correct
-  # release-state.md for the rc-token bind and drain checks.  When sentinel is at
-  # project scope, scope_root == project_root, so the second argument is redundant
-  # but harmless (backward-compatible).
   local _ha_lock_file _ha_lock_fd="" _ha_lock_rc=0
   if ! _ha_lock_file="$(pp_repo_lock_path "$project_name" 2>/dev/null)" || [[ -z "$_ha_lock_file" ]]; then
     log "project ${project_name}: HALT-AFTER not evaluated this firing -- the repo lock path could not be resolved"

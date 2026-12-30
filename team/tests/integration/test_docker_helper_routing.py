@@ -308,6 +308,43 @@ def test_container_shell_refuses_new_container_options_while_the_managed_one_run
     assert verbs[0] == "container" and verbs[-1] == "run" and "exec" not in verbs, box.engine.calls()
 
 
+@pytest.mark.parametrize("managed", ["running", "exited"])
+def test_container_shell_refuses_the_container_of_another_install(tmp_path: pathlib.Path, managed: str) -> None:
+    box = _ShellBox(tmp_path, managed)
+    other = tmp_path / "other install"
+    other.mkdir()
+    scenario = box.engine.scenario()
+    scenario["containers"][_MANAGED]["env"] = [f"PGAI_AGENT_KANBAN_ROOT_PATH={other}"]
+    box.engine.set_scenario(scenario)
+
+    result = box.shell()
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    fields = _contract(result.stderr)
+    assert fields.get("error") == "container_shell.container_of_another_root", result.stderr
+    assert str(other) in fields["message"] and "container_name" in fields["message"], fields
+    assert box.verbs() == ["container"], box.engine.calls()
+
+    # --new does not look at the named container.
+    new = box.shell("--new")
+    assert new.returncode == 0, new.stdout + new.stderr
+    assert box.verbs()[-2:] == ["image", "run"], box.engine.calls()
+
+
+def test_container_shell_attaches_to_its_own_container_named_through_a_symlink(tmp_path: pathlib.Path) -> None:
+    box = _ShellBox(tmp_path, "running")
+    link = tmp_path / "root-link"
+    link.symlink_to(box.root)
+    scenario = box.engine.scenario()
+    scenario["containers"][_MANAGED]["env"] = [f"PGAI_AGENT_KANBAN_ROOT_PATH={link}"]
+    box.engine.set_scenario(scenario)
+
+    result = box.shell()
+
+    assert result.returncode == 0, result.stderr
+    assert box.engine.calls()[-1] == ["exec", "-it", "-w", str(box.root), _MANAGED, "/entrypoint.sh"]
+
+
 def test_container_shell_refuses_when_the_state_query_fails(tmp_path: pathlib.Path) -> None:
     box = _ShellBox(tmp_path, "running")
     scenario = box.engine.scenario()

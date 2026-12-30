@@ -50,6 +50,11 @@ Commands (``python3 -m pgai_agent_kanban.cm.release_notes_blocks <command> ...``
       already there (an HTML comment in the section is kept and the value
       goes after it). Prints one ``[Step 4e]`` summary line.
 
+Every file is rewritten whole through ``lib/atomic_write``: a write that
+fails or is killed leaves the file's old text, its mode and its link. A
+byte in a bug file that is not UTF-8 reads as U+FFFD in what is printed,
+and a carry-forward write keeps it as it was.
+
 The internal-ID scrub is the one ``internal_id_scrub.py`` shared with the
 release-notes generator, loaded the way that generator loads it
 (PGAI_CM_INTERNAL_ID_SCRUB_DIR, else this tree's scripts/lib/cm/).
@@ -82,6 +87,7 @@ from pgai_agent_kanban.cm.release_notes_generator import (  # noqa: E402
     _parse_section,
     _strip_internal_ids,
 )
+from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
 
 __all__ = [
     "bugs_skipped_rows",
@@ -133,8 +139,9 @@ def _table_cell(value: str) -> str:
 
 
 def _read(path: str) -> str | None:
+    """*path*'s text, a byte that is not UTF-8 read as U+FFFD; None when it cannot be read."""
     try:
-        return pathlib.Path(path).read_text(encoding="utf-8")
+        return pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 
@@ -235,7 +242,7 @@ def stamp_release_notes(
             lines.append(f"  Stamped ## {heading} in release-notes/{notes_path.name}")
         stamped = updated
     if stamped != text:
-        notes_path.write_text(stamped, encoding="utf-8")
+        atomic_write(notes_path, stamped, prefix=".release_notes_blocks_tmp_")
     return lines
 
 
@@ -244,7 +251,7 @@ def stamp_carry_forward(active_rc: str, bug_files: Sequence[str]) -> str:
     stamped = already_set = 0
     for bug_file in bug_files:
         bug_path = pathlib.Path(bug_file)
-        text = bug_path.read_text(encoding="utf-8")
+        text = bug_path.read_text(encoding="utf-8", errors="surrogateescape")
         match = _CARRY_FORWARD_RE.search(text)
         if match is None:
             new_text = text.rstrip("\n") + f"\n\n## Known Issue Carry Forward\n{active_rc}\n"
@@ -260,7 +267,7 @@ def stamp_carry_forward(active_rc: str, bug_files: Sequence[str]) -> str:
             else:
                 at = match.start(2)
                 new_text = text[:at] + f"\n{active_rc}\n" + text[at:].lstrip("\n")
-        bug_path.write_text(new_text, encoding="utf-8")
+        atomic_write(bug_path, new_text, prefix=".release_notes_blocks_tmp_", errors="surrogateescape")
         stamped += 1
     if stamped == 0 and already_set > 0:
         return (

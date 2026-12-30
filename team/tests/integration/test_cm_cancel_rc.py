@@ -42,6 +42,10 @@ Coverage:
      no push_to_remote key still fetches and deletes the RC branch on
      origin; and ``push_to_remote = false`` makes no network call, not even
      the origin branch check.
+  5. Linked worktrees on the RC branch (TestCancelRemovesPinnedWorktrees):
+     one is removed before the branch delete; one that cannot be removed
+     stops the cancel with the branch and release-state.md kept; and for a
+     locked one the refusal's remedy, run as printed, completes the cancel.
 
 Every root and repository is a throwaway directory under ``tmp_path``. No
 scenario configures an ``origin`` remote: ``git ls-remote origin`` fails
@@ -423,11 +427,11 @@ _REMOTE_NAME_HELP_CHANGES = (
     (
         "    origin/rc/<version>          deleted (git push origin --delete)\n",
         "    <remote>/rc/<version>        deleted (git push <remote> --delete) only when\n"
-        "                                 push_to_remote is not false (in a registered\n"
-        "                                 project with a dev_tree_path), PGAI_AGENT_ROLE\n"
-        "                                 is cm (any case) or unset, and the branch is\n"
-        "                                 present on <remote>; otherwise skipped with a\n"
-        "                                 line saying why\n",
+        "                                 push_to_remote is true, blank or absent (in a\n"
+        "                                 registered project with a dev_tree_path),\n"
+        "                                 PGAI_AGENT_ROLE is cm (any case) or unset, and\n"
+        "                                 the branch is present on <remote>; otherwise\n"
+        "                                 skipped with a line saying why\n",
     ),
     (
         "fast-forward pulled from origin when push_to_remote=true\n",
@@ -457,6 +461,10 @@ _GATE_RETIREMENT_CHANGES = (
         f"skipping release-state.md reset (idempotent).\n  No approval gate of {_VERSION} to retire.\n",
     ),
     (
+        "still open from an earlier run; marking it cancelled.\n",
+        f"still open from an earlier run; marking it cancelled.\n  No approval gate of {_VERSION} to retire.\n",
+    ),
+    (
         "when push_to_remote=true\n\n  DOES NOT TOUCH:",
         "when push_to_remote=true\n"
         "    HUMAN-APPROVE-<version>-NNN  each approval gate of the version is retired:\n"
@@ -467,6 +475,65 @@ _GATE_RETIREMENT_CHANGES = (
     (
         "    task folders / status.md     not modified;",
         "    other task folders, status.md\n                                 not modified;",
+    ),
+)
+
+
+# A cancel takes an unfinished release of the version off local main before
+# any branch is deleted (no recorded scenario has one): --help says so in the
+# main branch line of its footprint. Applied after the gate retirement lines.
+_MAIN_RESET_HELP_CHANGES = (
+    (
+        "when push_to_remote=true\n    HUMAN-APPROVE-<version>-NNN",
+        "when push_to_remote=true;\n"
+        "                                 first reset (git reset --keep) to the commit before\n"
+        "                                 the commits an unfinished release of <version> left\n"
+        "                                 on it, unless its tag holds them or they cannot be\n"
+        "                                 told from other work (one WARNING)\n"
+        "    HUMAN-APPROVE-<version>-NNN",
+    ),
+)
+
+
+# A cancel puts back the files of the RC a killed release left staged on main
+# and checks main out before any delete (no recorded scenario has such a
+# squash): --help says so in the main branch line of its footprint. Applied
+# after the main reset lines.
+_UNCOMMITTED_SQUASH_HELP_CHANGES = (
+    (
+        "told from other work (one WARNING)\n",
+        "told from other work (one WARNING); before that,\n"
+        "                                 the files of rc/<version> a killed release left\n"
+        "                                 staged on it, exactly as the RC has them, go back\n"
+        "                                 (git restore); checked out before any delete\n",
+    ),
+)
+
+
+# Main takes the remote's main in through pgai_agent_kanban.cm.remote_main (a
+# fast-forward, or a merge commit when local main holds commits of its own):
+# --help says so in the main branch line of its footprint. Applied after the
+# main reset lines.
+_REMOTE_MAIN_CHANGES = (
+    (
+        "checked out; fast-forward pulled from <remote> when push_to_remote=true;\n",
+        "checked out; when push_to_remote=true, <remote>'s main\n"
+        "                                 is taken in: a fast-forward, or a merge commit when\n"
+        "                                 local main holds commits of its own;\n",
+    ),
+)
+
+
+# The last NOTE of --help names the reset key that re-runs the release step:
+# the CM release task's ID and where it is listed, not the version.
+_RELEASE_RERUN_KEY_CHANGES = (
+    (
+        "  NOTE: To re-run the CM release step without deleting the rc branch, use\n"
+        "  reset.sh --project <name> --key <version> instead.\n",
+        "  NOTE: To re-run the CM release step without deleting the rc branch, reset\n"
+        "  the CM release task by its task ID (CM-YYYYMMDD-NNN-release-X-Y-Z, listed by\n"
+        "  scripts/dashboard/show-queues.sh --project <name> --details):\n"
+        "  reset.sh --project <name> --key <cm-task-id>\n",
     ),
 )
 
@@ -491,18 +558,56 @@ def _non_cm_remote_probe_changes(role: str) -> tuple[tuple[str, str], ...]:
     )
 
 
+# A cancel switches to main once, before it moves main or deletes anything,
+# so a switch git refuses leaves both branches and release-state.md as they
+# were. Every recorded "Switching to" line goes, and one "Switching to
+# <main>..." stands before the first step of the cancel; from the RC branch
+# the second checkout's "Already on" goes from stderr. Applied last.
+_SECOND_CHECKOUT = re.compile(r"^(Switched to branch '([^'\n]+)'\n)Already on '\2'\n", re.M)
+_SWITCH_LINE = re.compile(r"^Switching to \S+?(?: before deleting local branch)?\.\.\.\n", re.M)
+_FIRST_STEP = re.compile(
+    r"^(?:Removing worktrees |Deleting |\[push_to_remote=false\] skipping \S+ push "
+    r"|  \S+ (?:not found on|on \S+ is unknown))",
+    re.M,
+)
+
+
+def _switch_first(stdout: str) -> str:
+    """*stdout* with its switches to main made one, ahead of the first step of the cancel."""
+    switch = _SWITCH_LINE.search(stdout)
+    if switch is None:
+        return stdout
+    main = switch.group(0).split()[2].removesuffix("...")
+    stdout = _SWITCH_LINE.sub("", stdout)
+    step = _FIRST_STEP.search(stdout)
+    assert step is not None, stdout
+    return f"{stdout[: step.start()]}Switching to {main}...\n{stdout[step.start():]}"
+
+
 def expected(name: str) -> dict:
     """The recorded pre-port outcome of *name*, with the --force additions,
-    the --help remote-name changes, the approval-gate retirement and the
-    non-CM remote-probe skip applied."""
+    the --help remote-name changes, the approval-gate retirement, the main
+    reset in --help, taking the remote's main in, the release re-run key in
+    --help, the non-CM remote-probe skip and the switch to main ahead of
+    every step applied."""
     recorded = dict(_golden()["scenarios"][name])
-    changes = _FORCE_FLAG_ADDITIONS + _REMOTE_NAME_HELP_CHANGES + _GATE_RETIREMENT_CHANGES
+    changes = (
+        _FORCE_FLAG_ADDITIONS
+        + _REMOTE_NAME_HELP_CHANGES
+        + _GATE_RETIREMENT_CHANGES
+        + _MAIN_RESET_HELP_CHANGES
+        + _UNCOMMITTED_SQUASH_HELP_CHANGES
+        + _REMOTE_MAIN_CHANGES
+        + _RELEASE_RERUN_KEY_CHANGES
+    )
     role = _SCENARIOS[name].get("env", {}).get("PGAI_AGENT_ROLE", "")
     if role and role.lower() != "cm":
         changes += _non_cm_remote_probe_changes(role)
     for stream in ("stdout", "stderr"):
         for old, new in changes:
             recorded[stream] = recorded[stream].replace(old, new)
+    recorded["stdout"] = _switch_first(recorded["stdout"])
+    recorded["stderr"] = _SECOND_CHECKOUT.sub(r"\1", recorded["stderr"])
     return recorded
 
 
@@ -716,3 +821,77 @@ class TestCancelPushGate:
         assert case.network_calls() == [], _cancel_out(run)
         assert _gate_skip_lines(_cancel_out(run)) == []
         assert "[cm-cancel-rc] Push policy: push_to_remote=false" in run.stdout
+
+
+class TestCancelRemovesPinnedWorktrees:
+    """A linked worktree on the RC branch is removed before the branch delete, or stops the cancel."""
+
+    def _case(self, tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+        base = tmp_path / "sandbox"
+        base.mkdir(parents=True)
+        repo = _build_repo(base, {})
+        root = _seed_root(base, repo, {})
+        worktree = base / "wt-parent" / "pinned"
+        worktree.parent.mkdir()
+        _git(repo, "worktree", "add", "-q", str(worktree), f"rc/{_VERSION}")
+        return base, root, repo, worktree
+
+    def _active_rc(self, root: pathlib.Path) -> str:
+        text = (root / "projects" / _PROJECT / "release-state.md").read_text(encoding="utf-8")
+        return text.split("## Active RC\n", 1)[1].splitlines()[0]
+
+    def test_the_pinned_worktree_is_removed_and_the_cancel_completes(self, tmp_path: pathlib.Path) -> None:
+        base, root, repo, worktree = self._case(tmp_path)
+        run = _run_cli(_SCRIPT, base, root, repo, {})
+
+        assert run.returncode == 0, _cancel_out(run)
+        assert f"  Removed worktree {worktree} (it was checked out on the RC branch).\n" in run.stdout
+        assert not worktree.exists()
+        assert _git(repo, "branch", "--list", f"rc/{_VERSION}") == ""
+        assert self._active_rc(root) == "none"
+        assert str(repo) in _git(repo, "worktree", "list"), "the main worktree is kept"
+
+    def test_an_unremovable_worktree_stops_the_cancel_with_both_branch_and_state_kept(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root removes a directory under a read-only parent; the refusal cannot be provoked")
+        base, root, repo, worktree = self._case(tmp_path)
+        worktree.parent.chmod(0o555)
+        try:
+            run = _run_cli(_SCRIPT, base, root, repo, {})
+        finally:
+            worktree.parent.chmod(0o755)
+
+        assert run.returncode == 1, _cancel_out(run)
+        assert "error:   cancel_rc.worktree_remove_failed" in run.stderr, run.stderr
+        assert str(worktree) in run.stderr
+        assert f"rc/{_VERSION}" in _git(repo, "branch", "--list", f"rc/{_VERSION}")
+        assert self._active_rc(root) == _VERSION
+
+    def test_a_locked_worktree_remedy_run_as_printed_completes_the_cancel(self, tmp_path: pathlib.Path) -> None:
+        from pgai_agent_kanban.lib.error_contract import parse_error_contract
+
+        base, root, repo, worktree = self._case(tmp_path)
+        _git(repo, "worktree", "lock", str(worktree))
+        run = _run_cli(_SCRIPT, base, root, repo, {})
+
+        assert run.returncode == 1, _cancel_out(run)
+        triple = parse_error_contract(run.stderr)
+        assert triple is not None and triple["error"] == "cancel_rc.worktree_remove_failed", run.stderr
+        assert f"rc/{_VERSION}" in _git(repo, "branch", "--list", f"rc/{_VERSION}")
+        assert self._active_rc(root) == _VERSION
+
+        # The remedy ends with the installed cancel-rc.sh; the sandbox root has
+        # no install, so its clearing commands run as printed and the cancel
+        # is re-run through the script under test.
+        clear, rerun = triple["remedy"].split(" && ", 1)
+        assert clear == f"git -C {repo} worktree unlock {worktree}", triple["remedy"]
+        assert rerun.startswith(f"{root}/scripts/cm/cancel-rc.sh --project {_PROJECT} --key {_VERSION} --yes")
+        subprocess.run(["bash", "-c", clear], check=True, capture_output=True, timeout=_TIMEOUT_SECONDS)
+        run = _run_cli(_SCRIPT, base, root, repo, {})
+
+        assert run.returncode == 0, _cancel_out(run)
+        assert not worktree.exists()
+        assert _git(repo, "branch", "--list", f"rc/{_VERSION}") == ""
+        assert self._active_rc(root) == "none"

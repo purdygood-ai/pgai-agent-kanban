@@ -53,6 +53,16 @@
 #     directory was removed meanwhile), VAR keeps the answer, a message
 #     naming that directory goes to stderr and the status is 1.
 #
+# path_lexical_into VAR PATH
+#     VAR = PATH as an absolute path with every empty, "." and ".."
+#     component resolved by its text alone: what `realpath -m -s PATH`
+#     prints, except that a leading "//" reads as "/". A relative PATH is
+#     read from $PWD; nothing has to exist and no symlink is followed, so
+#     a path through a symlink keeps the symlink's name. ".." at the top
+#     stays at "/":
+#       /a/./b// -> /a/b   /a/b/../c -> /a/c   /.. -> /   a -> $PWD/a
+#     Status 0 always.
+#
 # clock_epoch_into VAR
 #     VAR = what `date +%s` prints: seconds since the epoch. Reads
 #     $EPOCHSECONDS (bash 5); on an older bash, printf '%(%s)T'. Status 0.
@@ -140,6 +150,22 @@ path_abs_dir_into() {
     fi
     # Under set -o physical the cd back writes the physical form; keep the caller's.
     PWD="$_pb_here"
+}
+
+path_lexical_into() {
+    local _pb_rest="$2" _pb_part _pb_out=""
+    [[ "$_pb_rest" == /* ]] || _pb_rest="${PWD%/}/${_pb_rest}"
+    _pb_rest+="/"
+    while [[ -n "$_pb_rest" ]]; do
+        _pb_part="${_pb_rest%%/*}"
+        _pb_rest="${_pb_rest#*/}"
+        case "$_pb_part" in
+            "" | .) ;;
+            ..) _pb_out="${_pb_out%/*}" ;;
+            *) _pb_out+="/${_pb_part}" ;;
+        esac
+    done
+    printf -v "$1" '%s' "${_pb_out:-/}"
 }
 
 clock_epoch_into() {

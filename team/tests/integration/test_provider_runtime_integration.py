@@ -24,6 +24,10 @@ function:
      refuses the flag gets one more call without it, and the rest of the
      batch dispatches with the key off; a canary memo that is missing,
      failed or for another CLI version draws one WARNING per batch.
+  5. A secrets file with a syntax error stops the wake firing with exit 1
+     and the wake_secrets.syntax_error refusal naming the file and line,
+     before any of its lines runs and before any dispatch, printing none
+     of its text; a valid secrets file lets the same firing dispatch.
 
 Every fixture below drives the REAL production entry point -- a real
 `bash scripts/wake/claude.sh --agent=writer` subprocess against a real,
@@ -425,6 +429,45 @@ def test_cron_wake_honours_claude_env_ceiling_override_in_the_agent_process(tmp_
     assert (
         agent_env.get("BASH_MAX_TIMEOUT_MS") != "5430000"
     ), "The derived default leaked through despite the operator override being present."
+
+
+_BROKEN_SECRETS = 'echo "SECRETS-LINE-1-RAN" >&2\nexport PGAI_REPRO_VAR=fake-value\nif then\n'
+
+
+@pytest.mark.parametrize("broken", [True, False], ids=["syntax-error", "valid"])
+def test_a_secrets_file_with_a_syntax_error_stops_the_wake_before_any_line_runs(
+    tmp_path: pathlib.Path, broken: bool
+) -> None:
+    """The wake refuses a broken secrets file whole, as it refuses a broken
+    claude-env: exit 1, the dual-channel refusal, no dispatch, and none of
+    the file's text in its output. The same firing with the file fixed
+    dispatches the queued task."""
+    project_name = "secrets-syntax"
+    task_id = "WRITER-20260101-003-secrets-syntax"
+    home_dir, root = _cron_shaped_root(tmp_path, project_name, queued_task_id=task_id)
+    secrets = root / "secrets"
+    secrets.write_text(_BROKEN_SECRETS if broken else "export PGAI_REPRO_VAR=fake-value\n", encoding="utf-8")
+    secrets.chmod(0o600)
+    bin_dir = tmp_path / "stub-bin"
+    control_dir = tmp_path / "stub-control"
+    install_claude_provider_stub(bin_dir, control_dir)
+
+    result = _run_wake(root, "writer", _cron_env(home_dir, root, bin_dir))
+
+    output = result.stdout + result.stderr
+    if not broken:
+        assert result.returncode == 0, output
+        assert call_count(control_dir) == 1, output
+        return
+    assert result.returncode == 1, output
+    assert "error:   wake_secrets.syntax_error" in output, output
+    assert f"secrets file {secrets} has a bash syntax error at line 3 and was not sourced." in output, output
+    assert call_count(control_dir) == 0, "a task was dispatched past the refused secrets file"
+    batch_logs = glob.glob(str(root / "logs" / "agents" / "*.log"))
+    for text in ("SECRETS-LINE-1-RAN", "fake-value", "if then"):
+        assert text not in output, f"{text!r} printed by the wake"
+        for log in batch_logs:
+            assert text not in pathlib.Path(log).read_text(encoding="utf-8"), f"{text!r} in {log}"
 
 
 # ---------------------------------------------------------------------------

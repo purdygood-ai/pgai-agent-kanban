@@ -24,6 +24,10 @@
 # marking it: "archived: <KEY> is not in the live project; read from the
 # archive: <path>" (exit 0). A live item always wins over an archived one.
 #
+# NOT UTF-8: a document holding bytes that are not valid UTF-8 is emitted with
+# U+FFFD in place of each, and stderr carries one line: "show.sh: <path> is
+# not valid UTF-8; undecodable bytes are shown as U+FFFD" (exit 0).
+#
 # Task key behavior:
 #   --file status (default) — emit tasks/<KEY>/status.md
 #   --file readme           — emit tasks/<KEY>/README.md
@@ -184,7 +188,9 @@ _project_value="$(pp_resolve_project_name "${_project_value}")" || exit 1
 # project's archive) and prints the selected document to stdout. An
 # ambiguous prefix prints the resolver's notice to stderr and still emits the
 # first match (exit 0); an archived item prints the "archived:" line to
-# stderr and is emitted unchanged (exit 0). Exit 3 means nothing matched;
+# stderr and is emitted unchanged (exit 0); a document that is not valid
+# UTF-8 prints its notice line to stderr and is emitted with U+FFFD in place
+# of each undecodable byte (exit 0). Exit 3 means nothing matched;
 # exit 1 covers a missing project root, a task folder without status.md, and
 # a task without the --file document. Errors go to stderr.
 # ---------------------------------------------------------------------------

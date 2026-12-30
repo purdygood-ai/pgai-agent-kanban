@@ -91,6 +91,21 @@ fi
 # shellcheck source=../lib/env_bootstrap.sh
 source "${_RUN_MIG_SCRIPT_DIR}/../lib/env_bootstrap.sh"
 
+# A flag typed without its value is refused in this script's own words,
+# before the shared check would refuse it in its generic ones.
+if argparse_missing "from"; then
+    echo "ERROR: --from requires a value (e.g. --from v2.22.5)" >&2
+    exit 1
+fi
+if argparse_missing "to"; then
+    echo "ERROR: --to requires a value (e.g. --to v2.23.0)" >&2
+    exit 1
+fi
+if argparse_missing "project"; then
+    echo "ERROR: --project requires a value" >&2
+    exit 1
+fi
+
 operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
 
 if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
@@ -99,16 +114,12 @@ if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
     exit 1
 fi
 
-if ! argparse_has "from" || argparse_missing "from"; then
+if ! argparse_has "from"; then
     echo "ERROR: --from requires a value (e.g. --from v2.22.5)" >&2
     exit 1
 fi
-if ! argparse_has "to" || argparse_missing "to"; then
+if ! argparse_has "to"; then
     echo "ERROR: --to requires a value (e.g. --to v2.23.0)" >&2
-    exit 1
-fi
-if argparse_missing "project"; then
-    echo "ERROR: --project requires a value" >&2
     exit 1
 fi
 

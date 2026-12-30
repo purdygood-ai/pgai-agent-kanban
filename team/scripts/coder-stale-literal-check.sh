@@ -403,13 +403,18 @@ GENERATED_ARTIFACT_PATHSPEC=(
 )
 DIFF_PATHSPEC=("${PRODUCTION_PATHSPEC[@]}" "${GENERATED_ARTIFACT_PATHSPEC[@]}")
 
+# The diff this script parses is read with the user's presentation settings
+# off: an external diff program, colour or a textconv driver would print
+# something other than the change, and the check would miss its literals.
+DIFF_FLAGS=(--no-color --no-ext-diff --no-textconv)
+
 # stderr is dropped on success (a rename-detection warning is not diff
 # text); a failing git diff means the range did not resolve, which is a
 # check that did not run -- never an empty diff.
 DIFF_OUTPUT=""
-if ! DIFF_OUTPUT="$(git diff "${DIFF_RANGE}" -- "${DIFF_PATHSPEC[@]}" 2>/dev/null)"; then
+if ! DIFF_OUTPUT="$(git diff "${DIFF_FLAGS[@]}" "${DIFF_RANGE}" -- "${DIFF_PATHSPEC[@]}" 2>/dev/null)"; then
     # Re-run on this failure path only, to quote git's own first line.
-    _csl_git_msg="$(git diff "${DIFF_RANGE}" -- "${DIFF_PATHSPEC[@]}" 2>&1 >/dev/null \
+    _csl_git_msg="$(git diff "${DIFF_FLAGS[@]}" "${DIFF_RANGE}" -- "${DIFF_PATHSPEC[@]}" 2>&1 >/dev/null \
         | sed -n '/[^[:space:]]/{s/^[[:space:]]*\(fatal\|error\):[[:space:]]*//;p;q;}' || true)"
     _csl_git_msg="${_csl_git_msg:-git diff exited non-zero}"
     _csl_range_remedy="git -C $(printf '%q' "${REPO_ROOT}") branch --all --list"
@@ -430,7 +435,7 @@ if [[ -z "$DIFF_OUTPUT" ]]; then
     # in ANY path checked nothing -- typically the work is still
     # uncommitted -- so it must never read as "(none ...)".  The unfiltered
     # range tells them apart; exit 0 there means no difference at all.
-    if git diff --quiet "${DIFF_RANGE}" -- 2>/dev/null; then
+    if git diff "${DIFF_FLAGS[@]}" --quiet "${DIFF_RANGE}" -- 2>/dev/null; then
         _csl_repo_q="$(printf '%q' "${REPO_ROOT}")"
         _csl_commit_remedy="git -C ${_csl_repo_q} add -A && git -C ${_csl_repo_q} commit -m 'Commit work before the stale-literal check'"
         _csl_commit_remedy="${_csl_commit_remedy} && $(_csl_rerun_command "${REPO_ROOT}" "$(_csl_range_after_commit)")"

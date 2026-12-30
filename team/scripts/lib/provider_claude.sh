@@ -30,9 +30,13 @@
 #       dispatch for this wake — the queue is left untouched). Writes its
 #       verdict to <log_file> via `tee` so the operator sees it in both the
 #       batch log and (via caller redirection) stdout/stderr. A failure may
-#       set PROVIDER_PREFLIGHT_FAILURE to timeout, limit, cli (the CLI could
+#       set PROVIDER_PREFLIGHT_FAILURE to timeout, limit (a usage or rate
+#       limit, or a passing provider error), provider (an error that names
+#       no model, such as a lost network), cli (the CLI could
 #       not run; PROVIDER_PREFLIGHT_REMEDY may name its install or login
-#       command), cli-too-old (the CLI runs but is below the version the
+#       command, and PROVIDER_PREFLIGHT_CAUSE=not-logged-in says the CLI
+#       reported itself logged out, so the refusal names logging in alone),
+#       cli-too-old (the CLI runs but is below the version the
 #       model needs; PROVIDER_PREFLIGHT_REMEDY may name its update command)
 #       or rejected; the wake's refusal (wake_dispatch_gates.sh) reads an
 #       unset kind as a rejected model.
@@ -200,6 +204,14 @@ if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=scripts/lib/pp_run_ops.sh
     source "${_PROVIDER_CLAUDE_LIB_DIR}/pp_run_ops.sh"
 fi
+# The login question provider_model_preflight asks (claude_preflight_login).
+# shellcheck source=scripts/lib/provider_claude_login.sh
+source "${_PROVIDER_CLAUDE_LIB_DIR}/provider_claude_login.sh"
+# The CLI-too-old-for-model signature, its records and the dispatch refusal
+# (claude_cli_too_old_for_model, claude_required_cli_memo,
+# claude_dispatch_refusal_memo, claude_refuse_if_cli_too_old).
+# shellcheck source=scripts/lib/provider_claude_too_old.sh
+source "${_PROVIDER_CLAUDE_LIB_DIR}/provider_claude_too_old.sh"
 unset _PROVIDER_CLAUDE_LIB_DIR
 
 # ---------------------------------------------------------------------------
@@ -213,35 +225,6 @@ claude_cli_version() {
     local _v
     _v="$("$PROVIDER_CLI" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
     printf '%s' "$_v"
-    return 0
-}
-
-# ---------------------------------------------------------------------------
-# claude_cli_too_old_for_model <text>
-#
-# The CLI-too-old-for-model signature, named once. When <text> — one
-# dispatch's provider output — carries it, prints "<installed> <required>"
-# (each "unknown" when the text did not name it) and returns 0; returns 1
-# and prints nothing otherwise. Either line of the pair the CLI prints
-# qualifies on its own:
-#
-#   [claude-code:unrecognized_model] {"model":"...","query_source":"sdk"}
-#   API Error: 400 Claude Code 2.1.276 does not support this model;
-#   version 2.1.280 or newer is required.
-#
-# A transient provider error (5xx, overloaded, rate limit), a safeguard
-# refusal, or any other 400 never matches — those keep their own handling.
-# ---------------------------------------------------------------------------
-claude_cli_too_old_for_model() {
-    local _text="${1:-}"
-    [[ -n "$_text" ]] || return 1
-    if ! grep -qiE 'unrecognized_model|does[[:space:]]+not[[:space:]]+support[[:space:]]+this[[:space:]]+model' <<< "$_text"; then
-        return 1
-    fi
-    local _installed _required
-    _installed="$(printf '%s' "$_text" | grep -oiE 'Claude Code[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
-    _required="$(printf '%s' "$_text" | grep -oiE 'version[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+[[:space:]]+or[[:space:]]+newer' | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
-    printf '%s %s' "${_installed:-unknown}" "${_required:-unknown}"
     return 0
 }
 
@@ -285,72 +268,6 @@ _claude_dispatch_output() {
 }
 
 # ---------------------------------------------------------------------------
-# claude_required_cli_memo / claude_dispatch_refusal_memo <task_id>
-#
-# Paths of the two memo files a CLI-too-old refusal leaves under the
-# framework temp root (temp.sh's pgai_temp_dir, never bare /tmp):
-#   required_cli_version         — "<model><TAB><required-version>", read by
-#                                  provider_model_preflight on the next wake
-#                                  so the refusal moves ahead of dispatch
-#   dispatch_refused.<task_id>   — the per-task flag provider_dispatch_refused
-#                                  answers from; cleared at each dispatch
-# ---------------------------------------------------------------------------
-claude_required_cli_memo() {
-    printf '%s/provider_claude/required_cli_version' "$(pgai_temp_dir)"
-}
-
-claude_dispatch_refusal_memo() {
-    printf '%s/provider_claude/dispatch_refused.%s' "$(pgai_temp_dir)" "${1:-none}"
-}
-
-# ---------------------------------------------------------------------------
-# claude_refuse_if_cli_too_old <task_id> <selected_model> <log_file>
-#                               <log_offset> <raw_output_file>
-#
-# BLOCK-WORTHY (verification unable to run, SOP "Gates and Refusals"): the
-# installed CLI cannot run the configured model at all, so no agent ran and
-# dispatching again changes nothing until the CLI is updated. The stop is
-# scoped to this wake's dispatching — no task state is written here; the
-# driver returns the task to BACKLOG without spending its zero-progress
-# budget (never BLOCKED, never Needs Human), and provider_model_preflight
-# refuses ahead of dispatch on later wakes until `claude --version`
-# satisfies the required version.
-#
-# Reads the output this one dispatch produced — the stderr appended to
-# <log_file> past <log_offset> plus the stdout captured in
-# <raw_output_file> (either stream may carry the signature) — and, when it
-# carries the CLI-too-old-for-model signature, narrates the dual-channel
-# refusal into <log_file> and stderr, leaves both memo files, and returns
-# 0. Returns 1 silently for any other output.
-# ---------------------------------------------------------------------------
-claude_refuse_if_cli_too_old() {
-    local task_id="${1:-}" selected_model="${2:-}" log_file="${3:-}"
-    local log_offset="${4:-0}" raw_output_file="${5:-}"
-    local _output
-    _output="$(_claude_dispatch_output "$log_file" "$log_offset" "$raw_output_file")"
-    local _versions
-    _versions="$(claude_cli_too_old_for_model "$_output")" || return 1
-    local _installed="${_versions%% *}" _required="${_versions##* }"
-    local _model="${selected_model:-<provider CLI default>}"
-
-    local _memo_dir
-    _memo_dir="$(dirname "$(claude_required_cli_memo)")"
-    mkdir -p "$_memo_dir" 2>/dev/null || true
-    printf '%s\t%s\n' "$selected_model" "$_required" > "$(claude_required_cli_memo)" 2>/dev/null || true
-    : > "$(claude_dispatch_refusal_memo "$task_id")" 2>/dev/null || true
-
-    echo "[$(date -Iseconds)] wake(${AGENT:-wake}): task ${task_id}: ${PROVIDER_CLI} CLI ${_installed} refused the dispatch before any work began — model '${_model}' needs CLI ${_required} or newer (infrastructure condition, not task progress)" | tee -a "$log_file" >&2
-    local _refusal
-    # CENSUS-ANCHOR: provider-claude-01
-    _refusal="$(pgai_emit_error_contract \
-        "provider-claude-cli-too-old-for-model" \
-        "task ${task_id}: the installed Claude Code CLI ${_installed} does not support the configured model '${_model}'; version ${_required} or newer is required. The provider refused before any work began, so this dispatch is an infrastructure condition, not task progress: the task returns to BACKLOG with its zero-progress count unchanged, and no further task is dispatched this wake." \
-        "claude update && claude --version" 2>&1)"
-    printf '%s\n' "$_refusal" | tee -a "$log_file" >&2
-    return 0
-}
-
-# ---------------------------------------------------------------------------
 # provider_env_preflight
 # Check that the provider CLI is available in PATH.
 # Called by lib/wake_entry.sh before wake_common.sh / wake_driver.sh are sourced.
@@ -374,12 +291,18 @@ provider_env_preflight() {
 # as a preflight, so model support is verified on the first dispatch
 # (claude_refuse_if_cli_too_old). What IS cheap is `claude --version`, and
 # a previous dispatch's CLI-too-old refusal leaves the required version in
-# the memo claude_required_cli_memo names. When that memo names the model
-# this wake would dispatch with and the installed CLI is still below the
-# required version, this preflight refuses dual-channel and returns 1 so
-# the wake dispatches nothing (the queue is left untouched) instead of
-# burning a 3-second failed dispatch per task; once the installed CLI
-# satisfies it, the memo is cleared and the preflight passes.
+# the per-model memo claude_required_cli_memo names. When that memo names the
+# model this wake would dispatch with and the installed CLI is still below
+# the required version -- or, for a refusal that named no required version,
+# is still the version that was refused -- this preflight refuses
+# dual-channel and returns 1 so the wake dispatches nothing (the queue is
+# left untouched) instead of burning a 3-second failed dispatch per task;
+# once the installed CLI satisfies it (or reports another version), the
+# memo is cleared and the preflight passes.
+#
+# Equally cheap is the CLI's own login state: claude_preflight_login
+# (provider_claude_login.sh) refuses a CLI that reports itself logged out
+# and passes one whose login cannot be read.
 #
 # Arguments:
 #   $1  selected_model — resolved model string (may be empty: CLI default)
@@ -392,7 +315,9 @@ provider_env_preflight() {
 #        log_file, PROVIDER_PREFLIGHT_FAILURE is cli-too-old and
 #        PROVIDER_PREFLIGHT_REMEDY is the update command, so the wake's
 #        refusal names updating the CLI rather than changing the model.
-#        A pass leaves both empty.
+#        Or the CLI reports itself not logged in (claude_preflight_login
+#        sets the kind cli and the cause not-logged-in). A pass leaves
+#        all three empty.
 # ---------------------------------------------------------------------------
 provider_model_preflight() {
     local selected_model="${1:-}"
@@ -401,30 +326,54 @@ provider_model_preflight() {
     local _pf_installed
     PROVIDER_PREFLIGHT_FAILURE=""
     PROVIDER_PREFLIGHT_REMEDY=""
+    PROVIDER_PREFLIGHT_CAUSE=""
     _pf_installed="$(claude_cli_version)"
 
-    local _pf_memo _pf_memo_model="" _pf_memo_required=""
-    _pf_memo="$(claude_required_cli_memo)"
+    local _pf_memo _pf_memo_line="" _pf_memo_model="" _pf_memo_required="" _pf_memo_refused="" _pf_rest
+    _pf_memo="$(claude_required_cli_memo "$selected_model")"
     if [[ -f "$_pf_memo" ]]; then
-        IFS=$'\t' read -r _pf_memo_model _pf_memo_required < "$_pf_memo" || true
+        # Split at the tabs by hand: IFS=$'\t' read drops the leading tab of an empty model's record.
+        IFS= read -r _pf_memo_line < "$_pf_memo" || true
+        if [[ "$_pf_memo_line" == *$'\t'* ]]; then
+            _pf_memo_model="${_pf_memo_line%%$'\t'*}" _pf_rest="${_pf_memo_line#*$'\t'}"
+            _pf_memo_required="${_pf_rest%%[[:space:]]*}"
+            [[ "$_pf_rest" != *$'\t'* ]] || { _pf_memo_refused="${_pf_rest#*$'\t'}"; _pf_memo_refused="${_pf_memo_refused%%[[:space:]]*}"; }
+        fi
     fi
-    if [[ -f "$_pf_memo" && "$_pf_memo_model" == "$selected_model" && -n "$_pf_memo_required" && -n "$_pf_installed" ]]; then
-        if semver_lt "$_pf_installed" "$_pf_memo_required"; then
+    if [[ -f "$_pf_memo" && "$_pf_memo_model" == "$selected_model" && -n "$_pf_installed" ]]; then
+        # A required version refuses while the CLI is below it; a refusal that named none refuses only
+        # while the CLI it refused is installed. Anything else (an old record without the refused version) clears.
+        local _pf_why="" _pf_seen="now satisfies the ${_pf_memo_required} required" _pf_named=false
+        [[ ! "$_pf_memo_required" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || _pf_named=true
+        if [[ "$_pf_named" == true ]]; then
+            ! semver_lt "$_pf_installed" "$_pf_memo_required" \
+                || _pf_why="is below the ${_pf_memo_required} a previous dispatch reported as required"
+        else
+            _pf_seen="is not the version ${_pf_memo_refused} refused, with no required version named,"
+            [[ -n "$_pf_memo_refused" ]] || _pf_seen="was checked against a record that names neither a required nor a refused version"
+            [[ -z "$_pf_memo_refused" || "$_pf_installed" != "$_pf_memo_refused" ]] \
+                || _pf_why="is the version a previous dispatch was refused at, with no required version named,"
+        fi
+        if [[ -n "$_pf_why" ]]; then
             PROVIDER_PREFLIGHT_FAILURE="cli-too-old"
             PROVIDER_PREFLIGHT_REMEDY="claude update && claude --version"
-            echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: FAIL — installed ${PROVIDER_CLI} CLI ${_pf_installed} is below the ${_pf_memo_required} a previous dispatch reported as required for model '${_pf_model}'; not dispatching this wake" | tee -a "$log_file"
+            echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: FAIL — installed ${PROVIDER_CLI} CLI ${_pf_installed} ${_pf_why} for model '${_pf_model}'; not dispatching this wake" | tee -a "$log_file"
+            local _pf_needed="version ${_pf_memo_required} or newer is required"
+            [[ "$_pf_named" == true ]] || _pf_needed="the provider named no required version, so any other CLI version is tried"
             # BLOCK-WORTHY (verification unable to run): the same condition
             # claude_refuse_if_cli_too_old classifies, caught before dispatch.
             # CENSUS-ANCHOR: provider-claude-02
             pgai_emit_error_contract \
                 "provider-claude-cli-too-old-for-model" \
-                "the installed Claude Code CLI ${_pf_installed} does not support the configured model '${_pf_model}'; version ${_pf_memo_required} or newer is required (reported by the provider on an earlier dispatch). No task is dispatched this wake; the queue is untouched." \
+                "the installed Claude Code CLI ${_pf_installed} does not support the configured model '${_pf_model}'; ${_pf_needed} (reported by the provider on an earlier dispatch). No task is dispatched this wake; the queue is untouched." \
                 "claude update && claude --version" 2>&1 | tee -a "$log_file" >&2
             return 1
         fi
         rm -f "$_pf_memo" 2>/dev/null || true
-        echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: installed ${PROVIDER_CLI} CLI ${_pf_installed} now satisfies the ${_pf_memo_required} required for model '${_pf_model}'; memo cleared" | tee -a "$log_file"
+        echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: installed ${PROVIDER_CLI} CLI ${_pf_installed} ${_pf_seen} for model '${_pf_model}'; memo cleared" | tee -a "$log_file"
     fi
+
+    claude_preflight_login "$log_file" "$_pf_installed" || return 1
 
     claude_warn_on_canary_memo "$log_file" "$_pf_installed"
     echo "[$(date -Iseconds)] wake(${AGENT:-wake}): model-preflight: claude provider — installed CLI ${_pf_installed:-unknown}; support for model '${_pf_model}' is verified on first dispatch (no cheap validation endpoint)" | tee -a "$log_file"

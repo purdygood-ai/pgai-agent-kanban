@@ -9,19 +9,20 @@ agree on what a written value means:
     (pgai_agent_kanban.cm.ship_policy_report_inputs, run by
     team/scripts/lib/cm/release_ship_policy_report.sh), which picks the
     TESTER task for the RC being decided; and
-  - the bundled-item promotion at release time
-    (team/scripts/cm/promote_bundled_items.py), which counts a DONE task as
-    evidence that an item's fix shipped only when the task belongs to the
-    version being shipped; and
+  - the bundled-item claim rule (pgai_agent_kanban.cm.claimed_items, read
+    by the promotion at release time, the status migration, the release
+    notes and the CHANGELOG), which counts a DONE task as evidence that an
+    item's fix shipped only when the task belongs to the version being
+    shipped; and
   - the archive plan (pgai_agent_kanban/archive/plan.py), which orders a
     role's tasks by release version and holds those of the Active RC.
 
 Public API
 ----------
     version_token(raw) -> str
-        The field as written, reduced to one comparable token: bold markers,
-        backticks and HTML comments dropped, the first word taken and
-        lowercased, a bare ``X.Y.Z`` read as ``vX.Y.Z``. ``"none"`` when the
+        The field as written, reduced to one comparable token: bold markers
+        (``**`` or ``__``), backticks and HTML comments dropped, the first
+        word taken and lowercased, a bare ``X.Y.Z`` read as ``vX.Y.Z``. ``"none"`` when the
         value is absent or reads ``none``; any other word is returned as
         written (lowercased) so a caller can report it.
 
@@ -62,8 +63,10 @@ def version_token(raw: str) -> str:
     """Reduce a written ``## Release Version`` value to one comparable token.
 
     Args:
-        raw: The field value as written (may carry ``**``, backticks, an
-            inline HTML comment, or trailing annotation text).
+        raw: The field value as written (may carry ``**``, ``__``,
+            backticks, an inline HTML comment, or trailing annotation text).
+            Underscores at the start and end of the first word are dropped;
+            one inside it (``ai_v1.2.3``) stays.
 
     Returns:
         ``"vX.Y.Z"`` when the first word is version-shaped (a bare ``X.Y.Z``
@@ -72,8 +75,8 @@ def version_token(raw: str) -> str:
         caller can name the unexpected value in its own narration.
     """
     cleaned = re.sub(r"[*`]", " ", re.sub(r"<!--.*?-->", " ", raw)).strip()
-    m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", cleaned)
-    word = m.group(1).lower().rstrip(".") if m else ""
+    m = re.match(r"_*([A-Za-z0-9][A-Za-z0-9._-]*)", cleaned)
+    word = m.group(1).lower().rstrip("._") if m else ""
     if not word or word == "none":
         return "none"
     if re.match(r"^\d+\.\d+\.\d+$", word):
@@ -112,6 +115,7 @@ def task_release_version(readme_path: str | os.PathLike[str]) -> str:
 
     Returns:
         ``"vX.Y.Z"``, or ``""`` when the file or field is missing, reads
-        ``none``, or names no release version.
+        ``none``, or names no release version. A byte in the README that is
+        not UTF-8 reads as U+FFFD, so it never hides the field.
     """
-    return release_version_of(read_state_field(os.fspath(readme_path), "Release Version"))
+    return release_version_of(read_state_field(os.fspath(readme_path), "Release Version", errors="replace"))

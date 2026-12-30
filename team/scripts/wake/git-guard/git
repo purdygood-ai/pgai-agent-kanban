@@ -17,17 +17,22 @@
 # Behavior contract ("fetch/pull/push" below stands for every remote verb
 # the library lists -- ls-remote, send-pack, remote update, submodule
 # update and the rest -- and for an alias of any of them):
-#   - fetch/pull/push under a non-CM, determinable role: refused, however
-#     many git global options precede the verb. The refusal prints the
+#   - fetch/pull/push to a destination that is not fixture-local: refused
+#     whatever PGAI_AGENT_ROLE says -- a non-CM role, the role cm (the wake
+#     puts this directory on PATH only for a dispatch whose role is not cm,
+#     so a cm here was set inside another role's session) and an unset or
+#     empty role alike -- however many git global options precede the verb.
+#     With no evidence file set no record is written and one stderr line
+#     says so; the call is refused all the same. The refusal prints the
 #     dual-channel error/message/remedy block (see
 #     team/scripts/lib/git_boundary_guard.sh) and this process exits 1
 #     without ever invoking the real git binary. Refusing here stops one
 #     git command, not the agent's session -- the agent keeps running and
 #     sees a failed subprocess, exactly as it would for any other command
 #     that returned non-zero.
-#   - Every other invocation -- every other subcommand, fetch/pull/push
-#     under role cm, or fetch/pull/push when the role or the evidence sink
-#     is not configured -- execs the real git binary with the exact
+#   - Every other invocation -- every other subcommand, or fetch/pull/push
+#     to a fixture-local destination (see the library's header) -- execs
+#     the real git binary with the exact
 #     argument vector this process received, so its exit status, stdout,
 #     and stderr are the real git's, byte-identical.
 #   - A git invocation made through this shim completes or dies with the
@@ -60,22 +65,31 @@
 #                          resolves the same real binary instead of each
 #                          one re-walking a PATH that may no longer carry
 #                          an unshimmed "git" at all by then. When set
-#                          (either way), it is the ONLY resolution step run
-#                          -- no PATH walk, no /usr/bin/git fallback.
+#                          (either way), it is used verbatim, with no PATH
+#                          walk and no /usr/bin/git fallback -- unless an
+#                          earlier guard in this chain of calls already
+#                          handed over to it (PGAI_GIT_GUARD_HANDED_TO,
+#                          below), in which case it is skipped like unset.
 #                          When unset, resolution falls back to a PATH
-#                          lookup with THIS invocation's own directory (and
-#                          any other PATH entry that resolves to it)
-#                          removed, and finally to /usr/bin/git. Resolved
-#                          independently on every invocation -- including a
-#                          sentinel-triggered re-entry, below -- rather than
-#                          cached and handed down: a value this shim
-#                          resolved for itself is only ever trustworthy
-#                          relative to ITS OWN directory, so a nested
-#                          invocation re-deriving it from ITS OWN directory
-#                          is what makes an unexpected extra hop (a rogue
-#                          PATH entry that itself looks like a guard) self-
-#                          correct within one more hop instead of latching
-#                          onto a wrong value forever.
+#                          lookup that skips THIS invocation's own directory
+#                          (and any other PATH entry that resolves to it)
+#                          and every other directory whose "git" is a copy
+#                          of this guard -- recognised by this file's own
+#                          path header on its second line -- and finally to
+#                          /usr/bin/git. However many guards sit on PATH
+#                          (two kanban installs, a sandbox beside the live
+#                          one), the lookup therefore lands on a real git
+#                          binary and never hands off guard to guard. A
+#                          stand-in "git" that is not a copy of this file
+#                          (a test fixture's stub, a distro wrapper) is not
+#                          skipped. Resolved independently on every
+#                          invocation -- including a sentinel-triggered
+#                          re-entry, below -- rather than cached and handed
+#                          down: a value this shim resolved for itself is
+#                          only ever trustworthy relative to ITS OWN
+#                          directory, so a nested invocation re-derives it
+#                          for itself instead of latching onto a wrong
+#                          value forever.
 #   PGAI_GIT_GUARD_DEPTH   Recursion sentinel. Unset on a normal, top-level
 #                          invocation; this shim sets it to 1 and exports
 #                          it before running policy. If a shim process
@@ -91,7 +105,24 @@
 #                          itself, which bounds POLICY evaluation to once
 #                          per call no matter what a later change
 #                          reintroduces -- termination itself is the PATH-
-#                          walk's job (above), not this variable's.
+#                          walk's job (above) and PGAI_GIT_GUARD_HANDED_TO's
+#                          (below), not this variable's.
+#   PGAI_GIT_GUARD_HANDED_TO
+#                          The scripts (targets whose first two bytes are
+#                          "#!") a guard earlier in this chain of calls
+#                          already handed over to, ':'-separated. This shim
+#                          appends its own target when that target is a
+#                          script and exports the list before policy, so an
+#                          operator's wrapper `git` that runs the next `git`
+#                          on PATH -- which is this guard again -- runs once
+#                          per call: further down the chain this shim skips
+#                          every listed script (GIT_GUARD_REAL_GIT, PATH
+#                          entries and /usr/bin/git alike, compared by file
+#                          identity) and takes the next git. A git binary is
+#                          never listed, so a hook it runs still reaches it.
+#                          With no unlisted git left the shim exits 127
+#                          naming the listed scripts and GIT_GUARD_REAL_GIT.
+#                          Never set it by hand.
 #
 # Configuration for the boundary decision itself (role, evidence sink) is
 # entirely environment-driven too (see team/scripts/lib/git_boundary_guard.sh's
@@ -107,22 +138,68 @@ fi
 
 # --- Resolve the real git binary for THIS invocation ---------------------
 # Precedence: GIT_GUARD_REAL_GIT (operator/wake override, trusted verbatim)
-# -> a PATH lookup with this invocation's own directory removed ->
-# /usr/bin/git. Run fresh on every invocation (see the "Tunables" header
+# -> a PATH lookup that skips this invocation's own directory and every
+# directory holding another copy of this guard -> /usr/bin/git, each step
+# skipping a script this chain of calls already handed over to
+# (PGAI_GIT_GUARD_HANDED_TO in the "Tunables" header). Run fresh on every invocation (see the "Tunables" header
 # comment on GIT_GUARD_REAL_GIT for why this is never cached/exported). The
 # literal command name "git" never appears as a command anywhere in this
 # file's body -- every internal use below is $_gbg_real_git, which is what
 # keeps this resolution safe to grep for and keeps a later probe or the
 # final hand-off from ever resolving back into this same shim.
+_gbg_handed_to="${PGAI_GIT_GUARD_HANDED_TO:-}"
+
+# ---------------------------------------------------------------------------
+# _gbg_was_handed_to <candidate>
+# Internal: succeeds when <candidate> is the same file (device and inode,
+# so a link or an unresolved path matches too) as a script an earlier
+# guard in this chain of calls handed over to (PGAI_GIT_GUARD_HANDED_TO).
+# Builtins only.
+# ---------------------------------------------------------------------------
+_gbg_was_handed_to() {
+    local candidate="$1" earlier
+    local -a earlier_list
+    [[ -n "$_gbg_handed_to" ]] || return 1
+    IFS=':' read -ra earlier_list <<< "$_gbg_handed_to"
+    for earlier in "${earlier_list[@]}"; do
+        [[ -n "$earlier" && "$candidate" -ef "$earlier" ]] && return 0
+    done
+    return 1
+}
+
 _gbg_real_git="${GIT_GUARD_REAL_GIT:-}"
+if [[ -n "$_gbg_real_git" ]] && _gbg_was_handed_to "$_gbg_real_git"; then
+    _gbg_real_git=""
+fi
+
+# ---------------------------------------------------------------------------
+# _gbg_is_guard_copy <candidate>
+# Internal: succeeds when <candidate> is an executable regular file whose
+# first line is a shebang and whose second line is this file's own path
+# header ("# team/scripts/wake/git-guard/git") -- the line every copy of
+# this guard carries, installed or in a checkout, current or older. Reads
+# at most two bounded lines with builtins only, so a real git binary costs
+# one short read and no extra process. Fails for anything else, including
+# a missing candidate.
+# ---------------------------------------------------------------------------
+_gbg_is_guard_copy() {
+    local candidate="$1" first="" second=""
+    [[ -f "$candidate" && -x "$candidate" && -r "$candidate" ]] || return 1
+    { IFS= read -r -n 256 first && IFS= read -r -n 256 second; } < "$candidate" 2>/dev/null || return 1
+    [[ "$first" == '#!'* ]] || return 1
+    [[ "$second" =~ ^#[[:space:]]*(team/)?scripts/wake/git-guard/git[[:space:]]*$ ]]
+}
 
 if [[ -z "$_gbg_real_git" ]]; then
     # A bare `command -v git` (or exec'ing "git" by bare name) could
     # resolve right back to this file if this shim's directory is still
     # ahead of the real git's directory on PATH -- self-recursion, not a
-    # passthrough. Build a PATH with every entry that resolves (by
-    # realpath) to this shim's own directory removed, and look up "git" on
-    # that filtered PATH instead.
+    # passthrough -- or to ANOTHER copy of this guard further along PATH,
+    # which would resolve back to this one, and the two would hand off to
+    # each other forever. Build a PATH with every entry that resolves (by
+    # realpath) to this shim's own directory removed, and every entry
+    # whose "git" is a guard copy removed too, and look up "git" on that
+    # filtered PATH instead.
     _gbg_filtered_path=""
     if [[ -n "${PATH:-}" ]]; then
         IFS=':' read -ra _gbg_path_dirs <<< "$PATH"
@@ -130,6 +207,8 @@ if [[ -z "$_gbg_real_git" ]]; then
             [[ -z "$_gbg_dir" ]] && _gbg_dir="."
             _gbg_resolved="$(cd "$_gbg_dir" 2>/dev/null && pwd -P)" || continue
             [[ "$_gbg_resolved" == "$_gbg_shim_dir" ]] && continue
+            _gbg_is_guard_copy "${_gbg_resolved}/git" && continue
+            _gbg_was_handed_to "${_gbg_resolved}/git" && continue
             _gbg_filtered_path="${_gbg_filtered_path:+${_gbg_filtered_path}:}${_gbg_resolved}"
         done
     fi
@@ -138,13 +217,26 @@ if [[ -z "$_gbg_real_git" ]]; then
     fi
 fi
 
-if [[ -z "$_gbg_real_git" && -x /usr/bin/git ]]; then
+if [[ -z "$_gbg_real_git" && -x /usr/bin/git ]] && ! _gbg_was_handed_to /usr/bin/git; then
     _gbg_real_git="/usr/bin/git"
 fi
 
-if [[ -z "$_gbg_real_git" ]]; then
-    echo "git-guard: no real git executable found (GIT_GUARD_REAL_GIT unset, none on PATH outside ${_gbg_shim_dir}, and /usr/bin/git missing) -- refusing to recurse into this shim" >&2
+if [[ -z "$_gbg_real_git" && -n "$_gbg_handed_to" ]]; then
+    echo "git-guard: no real git executable found: every git left (GIT_GUARD_REAL_GIT, PATH outside ${_gbg_shim_dir} and other git-guard directories, /usr/bin/git) is missing or is a script this chain of calls already handed over to and that led back to this guard: ${_gbg_handed_to//:/, } -- set GIT_GUARD_REAL_GIT to the real git binary, for example GIT_GUARD_REAL_GIT=/usr/bin/git" >&2
     exit 127
+fi
+if [[ -z "$_gbg_real_git" ]]; then
+    echo "git-guard: no real git executable found (GIT_GUARD_REAL_GIT unset, none on PATH outside ${_gbg_shim_dir} and other git-guard directories, and /usr/bin/git missing) -- refusing to recurse into this shim" >&2
+    exit 127
+fi
+
+# A script target may run `git` again and so reach this guard again: list it,
+# so that a guard further down this chain takes the next git instead. One read
+# of the target's first two bytes; a git binary is never listed.
+_gbg_target_head=""
+IFS= read -r -n 2 _gbg_target_head < "$_gbg_real_git" 2>/dev/null
+if [[ "$_gbg_target_head" == '#!' ]]; then
+    export PGAI_GIT_GUARD_HANDED_TO="${_gbg_handed_to:+${_gbg_handed_to}:}${_gbg_real_git}"
 fi
 
 # --- Parent-death guard: the hand-off dies with the process that made it
@@ -203,8 +295,9 @@ export PGAI_GIT_GUARD_DEPTH=1
 # shellcheck source=../../lib/git_boundary_guard.sh
 source "${_gbg_shim_dir}/../../lib/git_boundary_guard.sh"
 
-# Refuses and exits 1 in-place for a refused remote verb under a non-CM
-# role; returns 0 (falls through to the exec below) for everything else.
+# Refuses and exits 1 in-place for a remote verb to a destination that is
+# not fixture-local, whatever the role; returns 0 (falls through to the exec
+# below) for everything else.
 # Any probe git_boundary_guard_enforce itself needs to make MUST use
 # $_gbg_real_git (or re-derive its own via the same precedence above),
 # never a bare "git" command.

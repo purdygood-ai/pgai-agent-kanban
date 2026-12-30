@@ -22,6 +22,9 @@ by name, in one hop, from the role file that sends you here.
 - The five contracts binding a test that reaches outside its own process
   — an external binary, a subprocess, or the shipped entry point.
 - The test-fidelity checklist TESTER applies to test *results*.
+- Live-install safety: running a probe in a sandbox root with
+  `sandbox-run.sh`, what an `env.live_path_mismatch` refusal means, and
+  why a copied worktree is not an isolated tree.
 - The two gated test scripts, what each covers, and who runs them when.
 - The runners' `--files`, `--quarantined` and `--reuse-if-green` flags,
   the quarantine marker policy, the `serial` marker and the parallel
@@ -107,7 +110,7 @@ For a single line that never touches the filesystem — a sample command string 
 
 **Rule: a fixture may run `git push`, `git fetch` or `git pull` against a repository it created itself, provided the destination resolves to a filesystem path at or below `PGAI_AGENT_KANBAN_TEMP_DIR`. Name that destination explicitly — a path, or a remote whose configured URL is that path — and pass `-C <repo>` so a relative one resolves against the repository rather than the caller's directory.**
 
-Every role but CM runs with a `git` shim ahead of the real binary on PATH, and that shim refuses the remote verbs the header of `team/scripts/lib/git_boundary_guard.sh` lists — `push`, `fetch` and `pull` among them — and an alias of any of them. The refusal reads the destination before it reads the role (except for `submodule update` and a shell alias, whose destinations it never resolves): a destination resolving inside the framework's own throwaway root is not the publishing hazard the boundary exists to stop, so it passes through for every role, CM or not. A destination anywhere else is refused for every role but CM — which is the environment coupling in this shape. A suite whose fixture pushes into a repository the author put outside that root passes in an operator's own shell and fails inside any agent's dispatch, with a `CalledProcessError` raised from fixture setup that reads as a broken tree.
+Every role but CM runs with a `git` shim ahead of the real binary on PATH, and that shim refuses the remote verbs the header of `team/scripts/lib/git_boundary_guard.sh` lists — `push`, `fetch` and `pull` among them — and an alias of any of them. The refusal reads the destination before it reads the role (except for `submodule update` and a shell alias, whose destinations it never resolves): a destination resolving inside the framework's own throwaway root is not the publishing hazard the boundary exists to stop, so it passes through for every role, and for no role at all. A destination anywhere else is refused whatever `PGAI_AGENT_ROLE` says — a non-CM role, `cm`, or none — and only a CM dispatch, which runs without the shim, reaches it: that is the environment coupling in this shape. A suite whose fixture pushes into a repository the author put outside that root passes in an operator's own shell and fails inside any agent's dispatch, with a `CalledProcessError` raised from fixture setup that reads as a broken tree.
 
 Four things disqualify the exemption, each of them deliberately conservative — an unresolvable destination is refused rather than assumed harmless:
 
@@ -132,7 +135,7 @@ subprocess.run(["git", "-C", str(local), "push", "origin", "HEAD"], check=True)
 
 Give the repository path with `-C` and not with `--git-dir`/`--work-tree`: the destination check tracks `-C` alone, and a relative destination given without it is resolved against the caller's directory, which is the coupling this whole anti-pattern is about.
 
-**What tells you when you got it wrong.** The guard appends one JSON-Lines record per refusal — timestamp, role, task, and the full argv — to the file `PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE` names, which under a dispatch is the running task's `logs/git-boundary-guard.jsonl`. An operation that took the exemption records nothing. So the check is one run and one file: put the guard directory ahead of git on PATH, set a non-CM role and an evidence file, run the suite, and read the records. Your own fixture's argv in that file is the entire diagnosis. Both halves of that environment matter — with the role or the evidence sink unset the guard fails open and refuses nothing, so a run missing either proves only that the suite passes unguarded.
+**What tells you when you got it wrong.** The guard appends one JSON-Lines record per refusal — timestamp, role, task, and the full argv — to the file `PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE` names, which under a dispatch is the running task's `logs/git-boundary-guard.jsonl`. An operation that took the exemption records nothing. So the check is one run and one file: put the guard directory ahead of git on PATH, set an evidence file, run the suite, and read the records. Your own fixture's argv in that file is the entire diagnosis. The role does not change the answer; the evidence file does — with it unset the guard still refuses, but writes no record and says so in one stderr line, so the run shows the failure and not its cause.
 
 **When acceptable:** the exemption belongs to the destination, never to the caller — there is no "it is only a test" opt-out, and a fixture must not acquire one by pointing at a real remote and asking to be excused. A test whose subject IS the refusal does the opposite on purpose: it names a destination outside the throwaway root and asserts the refusal and its evidence record, which is what keeps the boundary's own refusal path covered.
 
@@ -162,7 +165,7 @@ env = build_scrubbed_env(
 
 The check is deliberately narrow. It fires only on the pairing that actually produces a host-dependent verdict — a file that both compares a captured surface against a committed golden **and** builds a subprocess environment by inheritance. Neither half alone is a finding.
 
-**When acceptable:** inheritance stays acceptable for the ordinary case. A test whose assertions are about return codes, emitted files, or log lines needs a real `PATH` and a plausible `HOME`, and inheriting the ambient environment to get them costs nothing — over a hundred sites in `team/tests/` do exactly that and are correct. What is never acceptable is inheriting one underneath a golden comparison. `docs/inherited-environment-exposure-survey.md` carries the measured extent of the inherited-environment shape across the test tree, the commands that reproduce it, and why a blanket conversion of all of those sites is not the intended follow-up. Opt an individual line out with `# anti-pattern-allowlist: 7 (justification: ...)`.
+**When acceptable:** inheritance stays acceptable for the ordinary case. A test whose assertions are about return codes, emitted files, or log lines needs a real `PATH` and a plausible `HOME`, and inheriting the ambient environment to get them costs nothing — over a hundred sites in `team/tests/` do exactly that and are correct. What is never acceptable is inheriting one underneath a golden comparison. `docs/inherited-environment-exposure-survey.md` carries the commands that measure the extent of the inherited-environment shape across the test tree, and why a blanket conversion of all of those sites is not the intended follow-up. Opt an individual line out with `# anti-pattern-allowlist: 7 (justification: ...)`.
 
 ### An absolute-path assertion is checked against a computed value, not a free-floating substring
 
@@ -482,7 +485,7 @@ An acceptance test drives production code, so it owes the sandbox rule in full: 
 
 ### Own every process your subprocess starts
 
-**Rule: a test that launches a subprocess owns every process that subprocess starts, and owes that ownership hardest at the moment its own timeout fires. Give the invocation its own process group and kill the whole group on timeout, then let the timeout stand. A finished run leaves no descendant of the test alive.**
+**Rule: a test that launches a subprocess owns every process that subprocess starts, and owes that ownership hardest at the moment its own timeout fires. Give the invocation its own process group and kill the whole group on timeout, then let the timeout stand. A child started in its own session must also end when the test process dies: start it through `popen_in_guarded_session()` (`team/tests/fixtures/session_guard.py`). A finished run, or a killed one, leaves no descendant of the test alive.**
 
 `subprocess.run(..., timeout=N)` SIGKILLs the one child it spawned and nothing else. A child that is itself a wrapper — a shell script, a PATH shim, anything that runs another command as an ordinary foreground child — has descendants that kill never reaches. They are reparented to init and keep running, or block forever reading a pipe whose writer is already gone. Nothing fails at the time; the test that leaked them reports its own timeout and the suite moves on.
 
@@ -493,10 +496,11 @@ The cost lands on the host instead, and on tests that have nothing to do with th
 # reparented to init, and this call returns as though it cleaned up
 result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
 
-# BETTER — own the group, kill the group, and still fail on a real hang
-proc = subprocess.Popen(
+# BETTER — own the group, kill the group, still fail on a real hang,
+# and let nothing outlive a killed test process
+proc = popen_in_guarded_session(                     # Popen with start_new_session=True,
     argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    text=True, env=env, start_new_session=True,      # its pid is also its pgid
+    text=True, env=env,                              # its pid is also its pgid
 )
 try:
     stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
@@ -508,9 +512,11 @@ except subprocess.TimeoutExpired:
 
 Two details carry their weight. Re-raise after the cleanup rather than swallowing the timeout — a helper that tidies up and returns quietly converts a hang into a silent pass. And hand the child a stdin you control (a pipe you write and close, or `DEVNULL`); a descendant that inherits an open pipe it can neither read to completion nor be woken from is exactly the process that sits blocked for an hour.
 
-`run_dashboard_script` in `team/tests/fixtures/dashboard_render_fixture.py` is this shape as a shared helper. Reach for it rather than re-rolling the `Popen` block per file.
+**A new session must also end when the test dies.** A child in its own session is outside the process group a test runner ends, and a `finally:` teardown never runs when the test process is SIGKILLed or timed out; the child is reparented to init and runs until the host restarts. `popen_in_guarded_session()` takes the same arguments as `subprocess.Popen` and returns the same `Popen`, its pid still the group id, so a `killpg` teardown keeps working unchanged. It first starts a watcher that SIGKILLs the child, everything left in its session, and every descendant carrying the child's per-start environment marker — one that left under `setsid` included — when the test process dies, when the test calls `end_guarded_session(proc)`, or when the `Popen` is garbage collected. Use it wherever you would write `start_new_session=True`, and call `end_guarded_session(proc)` in teardown after your own kill and wait; it fails the test, naming the survivors, when anything outlasts SIGKILL. It needs `/proc`: without it the test is skipped with a narrated reason. Not covered: a descendant that both clears its environment and leaves the session.
 
-A callee may defend itself — the git-boundary-guard shim arms a parent-death signal on its hand-off to the real binary, so that one invocation dies with whatever spawned it — but that is the callee's guarantee about itself, not yours about your subprocess tree. A test never gets to assume the program it invoked was written that way, and the program it invoked is rarely the last process in the chain.
+`run_dashboard_script` in `team/tests/fixtures/dashboard_render_fixture.py` is the group-and-timeout half of this shape as a shared helper, for a dashboard script the test waits on in the same call. Reach for it rather than re-rolling the `Popen` block per file.
+
+A callee may defend itself — the git-boundary-guard shim arms a parent-death signal on its hand-off to the real binary, so that one invocation dies with whatever spawned it — but that is the callee's guarantee about itself, not yours about your subprocess tree. A test never gets to assume the program it invoked was written that way, and the program it invoked is rarely the last process in the chain. Likewise the gated test runners end, on exit, each process whose command line names the run's scratch root or pytest basetemp, and print a line naming it: that net excuses no test, and a process it had to end is the leak of the test that started it.
 
 **The observable a reviewer can check.** After the suite finishes, the set of live descendants of the test process must be empty. Assert it from inside the suite by walking `/proc` for every process whose parent chain reaches the test's own pid once the call has returned; check it from outside with `ps -eo pid,ppid,etimes,args`, where a stray shows up twice over — as a helper still alive with an age past the timeout that was supposed to bound it, and as `PPid` 1, the signature of a process whose spawner died without it. The coarse host-level tell is a load average climbing past the core count during a run and dropping when the strays are killed.
 
@@ -518,8 +524,17 @@ A callee may defend itself — the git-boundary-guard shim arms a parent-death s
 
 ## Where a test goes
 
-One test module per source module: a change to a source module is proved
-in the test module that already covers it, named `test_<module>`. A new case whose
+One test module per source file, at a fixed path: the test file of
+`team/<folder>/<name>` is `team/tests/unit/<folder>/test_<name>.py`. In
+`<name>`, the extension of a Python file is dropped; in `<name>` and in each
+folder name, every other character that is not a letter, a digit or an
+underscore becomes an underscore (`team/pm-agent/pm_materialize.py` is proved
+in `team/tests/unit/pm_agent/test_pm_materialize.py`). A folder named
+`fixtures`, `artifacts` or `cold` gets `_dir` added, and a source file outside
+`team/` uses the folder `_repo/` in place of `team/`.
+`team/tests/rules/README.md` (W-21) states the rule in full and comes first
+where the two differ. A change to a source file is proved in that test file. A
+new case whose
 only difference from an existing test is its input or expected value is
 parametrised onto that test, not written as a sibling. A new test file is
 created only when the change creates a new source module. A test file is
@@ -555,27 +570,30 @@ A concrete concern — one where you can point at the specific mocked-away condi
 
 **The same discipline binds the commands an agent types by hand, and this section is the canonical statement of it.** `team/roles/CODER.md`, `team/roles/TESTER.md` and `team/roles/WRITER.md` carry a short runnable form of the rule and cite this section for the rest; where they differ from it, this section is the one to trust.
 
-Any script that writes under the kanban root — the project create/add/remove scripts, `cleanup.sh`, a reproduction step being replayed, or a test file run directly outside the gated runners — runs against a throwaway root anchored under `$PGAI_AGENT_KANBAN_TEMP_DIR` via `mktemp -p` or `pgai_mktemp_d`. Repointing one variable does not put it there. Seven names in the inherited environment resolve to the operator's live install, and a sandbox holds only when the command sets or clears all of them: `PGAI_AGENT_KANBAN_ROOT_PATH`, `KANBAN_ROOT`, `PGAI_TASKS_DIR`, `PGAI_PROJECT_ROOT`, `PP_TEMP_DIR`, `STOP_FILE`, and `PGAI_AGENT_KANBAN_TEMP_DIR`.
+Any script that writes under the kanban root — the project create/add/remove scripts, `cleanup.sh`, a reproduction step being replayed, or a test file run directly outside the gated runners — runs in a sandbox root, never against the install the agent runs in. One command makes the root and runs the probe in it: `sandbox-run.sh` (`team/scripts/sandbox-run.sh` in a checkout, `scripts/sandbox-run.sh` in an install). Never build that command line by hand.
 
 ```bash
-SANDBOX="$(mktemp -d -p "$PGAI_AGENT_KANBAN_TEMP_DIR" sandbox-XXXXXX)"
-mkdir -p "$SANDBOX/tmp"
-env -u PGAI_TASKS_DIR -u PGAI_PROJECT_ROOT -u PP_TEMP_DIR -u STOP_FILE \
-    KANBAN_ROOT="$SANDBOX" \
-    PGAI_AGENT_KANBAN_ROOT_PATH="$SANDBOX" \
-    PGAI_AGENT_KANBAN_TEMP_DIR="$SANDBOX/tmp" \
-    bash team/scripts/cleanup/cleanup.sh --project <name> --dry-run
+S="$(bash team/scripts/sandbox-run.sh --new)"
+bash team/scripts/sandbox-run.sh --root "$S" -- bash team/scripts/cleanup/cleanup.sh --temp-only --dry-run
 ```
 
-**Why overriding one root is not a sandbox.** A script that resolves its paths through `scripts/lib/project_paths.sh` takes `KANBAN_ROOT` when it is set, else `PGAI_AGENT_KANBAN_ROOT_PATH`, else fails closed. `KANBAN_ROOT` wins even when the two disagree, so an inherited `KANBAN_ROOT` outranks a repointed `PGAI_AGENT_KANBAN_ROOT_PATH` — override the documented name alone and every resolved path still names whatever root the inherited `KANBAN_ROOT` holds. An entry point's shared prelude (`scripts/lib/env_bootstrap.sh`) settles one root before that: `PGAI_AGENT_KANBAN_ROOT_PATH` wins over a differing `KANBAN_ROOT`, both are pointed at it, and one `env_bootstrap: KANBAN_ROOT (...) differs ...` line on stderr names both — read that line as a half-built sandbox. A library sourced on its own, as a test does, gets no prelude and still takes `KANBAN_ROOT` first, so set both roots on the same throwaway path.
+`--new` makes a root under the kanban temp root holding `tmp/` and the marker file `.pgai-sandbox-root`, and prints its path. `--root` runs the command after `--` in that root: every live name removed, `KANBAN_ROOT` and `PGAI_AGENT_KANBAN_ROOT_PATH` set to the root, `PGAI_AGENT_KANBAN_TEMP_DIR` set to its `tmp/`, the crontab command replaced by a stand-in that changes no crontab, and every other variable kept as the agent had it. The exit status is the command's. A probe of `install.sh` or `upgrade.sh` adds `--home` after `--root "$S"`: the command gets a `HOME` inside the sandbox, and `CLAUDE_CONFIG_DIR` and `PGAI_PROJECT_NAME` are removed as well. A `--root` with no marker file is refused with `sandbox_run.not_a_sandbox` and nothing runs, so a live install can never be the target; make the root with `--new`. Options, the stand-in and both refusals in full: [operator-commands.md](operator-commands.md), "sandbox-run.sh".
 
-**Why four of the seven are cleared rather than repointed.** `PGAI_TASKS_DIR` and `PGAI_PROJECT_ROOT` arrive as fully-resolved live-install paths and take precedence over anything either root derives, so no root override reaches them — leave `PGAI_TASKS_DIR` in place and a run whose every other step is sandboxed still prunes task folders from the operator's tasks directory. `PP_TEMP_DIR` (the project temp directory, `pgai_project_temp_dir`) and `STOP_FILE` (the operator stop file the wake checks) arrive the same way and outrank what the roots derive. `PGAI_AGENT_KANBAN_TEMP_DIR` governs temp-space sweeps on its own, so a run that purges temp space needs it pointed inside the sandbox too.
+The live names are listed once, in `team/pgai_agent_kanban/lib/sandbox_env.py`; `sandbox-run.sh --help` prints them. `sandbox-run.sh` and the in-harness pytest sandbox both read that list.
+
+**Why overriding one root is not a sandbox.** A wake exports resolved paths of its own install, and each outranks both root names for the code that reads it: point the roots at a scratch copy but leave `PGAI_TASKS_DIR` in place, and a run whose every other step is sandboxed still prunes task folders from the operator's tasks directory. The two root names also rank against each other. A script that resolves its paths through `scripts/lib/project_paths.sh` takes `KANBAN_ROOT` when it is set, else `PGAI_AGENT_KANBAN_ROOT_PATH`, so an inherited `KANBAN_ROOT` outranks a repointed `PGAI_AGENT_KANBAN_ROOT_PATH`. An entry point's shared prelude (`scripts/lib/env_bootstrap.sh`) settles one root first — `PGAI_AGENT_KANBAN_ROOT_PATH` wins, both are pointed at it, and one `env_bootstrap: KANBAN_ROOT (...) differs ...` line on stderr names both — but a library sourced on its own, as a test does, gets no prelude and takes `KANBAN_ROOT` first. `sandbox-run.sh` sets both roots and removes every live name, which is why it is the only recipe.
+
+**`env.live_path_mismatch`: a half-built sandbox refuses.** A script that sources the prelude checks each live path it inherited against the root it settled on, before it reads or writes anything else. A path that does not belong to that root is refused with `env.live_path_mismatch`: the message names the variable, its value and the settled root, and the script exits non-zero having written nothing, the refusal ledger included. It means the command was started with one root and an environment that describes another install. The remedy is the same command run through `sandbox-run.sh` — `--root` that root when it is a sandbox root, else a new one made with `--new`; run it as printed rather than unsetting the one name the message shows, since the next live name would be refused in turn. An unset name is never a mismatch, so the environment a wake builds for its own install passes. The exact rule for each name: [OPERATIONS.md](OPERATIONS.md), "Environment: Source-Then-Fail-Loud".
 
 The in-harness pytest sandbox protects code run through the gated runners; it does not protect ad-hoc invocations launched by hand. The forbidden shape is "run the script with whatever environment the wake script inherited" — that environment points at the operator's live install, and an overnight run can leave stray fixture projects in the operator's `projects.cfg`, or delete task folders that nothing can bring back.
 
+**A sandbox keeps the agent role.** `sandbox-run.sh` removes the live names and nothing else, so `PATH`, `PGAI_AGENT_ROLE` and `PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE` reach the command as the agent had them: the git guard stays on `PATH` and records what it refuses. Never empty the environment to build a sandbox. Through the guard, a remote verb whose destination lies outside the throwaway root is refused with the role unset or set to `cm` just as under any other role, and recorded under `unknown` or `cm`; a command line that drops the evidence file is refused all the same and only loses the record.
+
+A reproduction or probe whose path needs a remote verb to answer — a release step that fetches before it decides — gets that answer from the network stub, as the stub rule under "A fixture's own git remote operation resolves inside the throwaway root" says. Dropping or overriding the role to get past the guard is never the fix.
+
 ### A copied worktree is not an isolated tree
 
-The same class of hazard — an inherited pointer that makes a seemingly-isolated command act on real state — exists one layer down, in git, and it is not covered by any of the seven variables above.
+The same class of hazard — an inherited pointer that makes a seemingly-isolated command act on real state — exists one layer down, in git, and neither the live names nor `sandbox-run.sh` covers it.
 
 A per-task working directory is normally a **linked worktree**, and in a linked worktree `.git` is not a directory. It is a one-line file naming the shared repository's metadata:
 
@@ -659,7 +677,7 @@ Every path in this section sits under the framework temp root, `$PGAI_AGENT_KANB
 ```bash
 # Run from the repository root. Paths are relative to team/; a team/-prefixed
 # or absolute path is also accepted.
-bash team/scripts/run-unit-tests.sh --files tests/unit/test_semver.py
+bash team/scripts/run-unit-tests.sh --files tests/unit/test_package_modules_run_by_path.py
 bash team/scripts/run-integration-tests.sh --files tests/integration/test_verify_rc_state_release_check.py
 ```
 
@@ -687,6 +705,8 @@ Neither check walks a directory or scans runtime scripts on a targeted run, so i
 ### `--quarantined`, and the quarantine marker policy
 
 A **quarantined test** is one whose verdict depends on test order or wall-clock timing rather than on the code under test. It carries `@pytest.mark.quarantine(reason="...")`, or a module-level `pytestmark = pytest.mark.quarantine(reason="...")` when every test in the module shares the dependence. The marker is registered in `team/pyproject.toml`.
+
+A unit test also carries the `rule` marker, `@pytest.mark.rule("HALT-03")`, which names the behavior rules it proves, as `team/tests/rules/README.md` describes.
 
 Both runners pass pytest `-m "not quarantine and not slow"` on every run by default, `--files` runs included, so the slow tier (`@pytest.mark.slow`) stays out too; `run-integration-tests.sh --full` passes `-m "not quarantine"`. `--quarantined` inverts that to `-m "quarantine"` and runs exactly the quarantined tests; combined with `--files`, it runs only the quarantined tests inside the named files. When the selection leaves nothing to run — a `--files` run over a file whose every test is quarantined, say — pytest's exit code 5 is narrated and the runner exits 0.
 
@@ -763,7 +783,7 @@ Every run without `--files` or `--count` appends one record to a **green ledger*
 $PGAI_AGENT_KANBAN_TEMP_DIR/projects/<project>/green-ledger/<rc>/ledger.jsonl
 ```
 
-`<project>` is `PGAI_PROJECT_NAME` (default `pgai-agent-kanban`). `<rc>` is the project's `## Active RC` value from its `release-state.md`, read and never written; when no release-state file is readable, or the value is absent, blank or `none`, the directory is `no-active-rc`. The temp purge removes `green-ledger/` once nothing under it has changed for one day (its age rule on the temp name list), so a ledger lasts while its RC keeps recording runs, and a new RC starts a new, empty one.
+`<project>` is `PGAI_PROJECT_NAME` (default `pgai-agent-kanban`); when another install sharing the temp root owns `projects/<project>`, the ledger is in this install's own `projects/<project>@<hash>` instead. `<rc>` is the project's `## Active RC` value from its `release-state.md`, read and never written; when no release-state file is readable, or the value is absent, blank or `none`, the directory is `no-active-rc`. The temp purge removes `green-ledger/` once nothing under it has changed for one day (its age rule on the temp name list), so a ledger lasts while its RC keeps recording runs, and a new RC starts a new, empty one.
 
 **What each record holds.** One JSON object per line, appended and never rewritten:
 
@@ -831,11 +851,11 @@ The unit runner's pre-merge run hands over to the pre-merge engine, `python3 -m 
 | Check | What it does | It fails when |
 |---|---|---|
 | `by-path` | Runs `tests/unit/test_package_modules_run_by_path.py` over the whole `pgai_agent_kanban` package: every package module with a `__main__` block is started by file path, with no `PYTHONPATH`. | A module with a `__main__` block lacks the self-location guard, so it cannot import its own package when started by path. |
-| `lint: inline-python`, `lint: python-duplicates`, `lint: engine-size`, `lint: api-route-impl` | Runs four of the ratchet lints (`lint_inline_python.py`, `lint_python_duplicates.py`, `lint_engine_size_dupe.py`, `lint_api_route_impl.py`) exactly as the gated runners run them, in fail-on-regression mode. | The lint reports anything: a file over its recorded allowance, an unlisted new file, an allowlist entry left above the measured count, a malformed allowlist line, an engine file over its line ceiling, or a cross-file shell function collision. |
+| `lint: inline-python`, `lint: python-duplicates`, `lint: engine-size`, `lint: api-route-impl` | Runs four of the ratchet lints (`lint_inline_python.py`, `lint_python_duplicates.py`, `lint_engine_size_dupe.py`, `lint_api_route_impl.py`) exactly as the gated runners run them, in fail-on-regression mode. | The lint reports anything: a file over its recorded allowance, an unlisted new file, an allowlist entry left above the measured count, a malformed allowlist line, an engine file over its line ceiling, or a cross-file shell function collision. A copied Python function the engine-size lint reports is counted in the row's note and does not fail the run. |
 | `lint: echo-pipe-grep-q` | Runs the fifth ratchet lint, `team/scripts/lint_echo_pipe_grep_q.py`, the same way. It reports every `echo` or `printf` whose output is piped into a quiet `grep` (`-q`, `--quiet` or `--silent`) in non-test bash under `team/` and in `install.sh`, against the per-file ceilings in `team/config/echo-pipe-grep-q-allowlist.txt`. Under `set -o pipefail` that pipeline can report "no match" for text that matches: `grep` exits at its first match, and the still-writing `echo` dies of SIGPIPE. | The lint reports anything: a site in a file the allowlist does not list, a file over its allowance, an allowlist entry left above the measured count, or a malformed or missing allowlist. **Fix:** test the text without a pipe — `grep -q PATTERN <<< "$text"` (same pattern and flags) or `[[ $text =~ $re ]]` — at each site the output names; where a listed file's count drops, lower its allowlist entry in the same change; then re-check with `python3 team/scripts/lint_echo_pipe_grep_q.py`. |
 | `lint: section-parsers` | Runs the sixth ratchet lint, `team/scripts/lint_section_parsers.py`, the same way. It reports code that finds a markdown `## ` section by matching its heading itself — `startswith("## ")`, a comparison with a `"## ..."` literal, a pattern anchored on `^##` — in non-test Python under `team/pgai_agent_kanban`, `team/pm-agent` and `team/scripts` and non-test bash under `team/scripts`. A section is read only through `task_status.read_section` (Python) or `read_md_field` (bash); a site that reads no value, such as a section writer or a heading counter, is listed with its class in `team/config/section-parser-allowlist.txt`. | The lint reports anything: a site the allowlist does not name, an entry that names no site, or a malformed allowlist line. **Fix:** read the value through `read_section` or `read_md_field` at each site the output names; for a site that reads no value, add its allowlist line (`--list-sites` prints every site); remove each entry reported as naming no site; then re-check with `python3 team/scripts/lint_section_parsers.py`. |
 | `lint: tracked-ignored` | Runs `team/scripts/lint_tracked_ignored.py` after the ratchet lints and judges it the same way. It is not a ratchet: it keeps no allowlist. It reports every tracked file a `.gitignore` rule matches (`git ls-files -ci --exclude-standard`), and every tracked file whose name marks it as generated output — `*.log`, `*.lock`, `.coverage`, `coverage*.json`, `*.orig`, `nohup.out`, rotated `*.previous-RUN-*` artifacts and the like. | The lint reports anything. **Fix:** untrack each file the output names with the `git rm --cached -- <file>` its remedy prints, commit, then re-check with `python3 team/scripts/lint_tracked_ignored.py`. |
-| `guard: env-bootstrap` | Runs `team/scripts/lint_env_bootstrap.py`: every Python module reads the kanban root through `resolve_kanban_root()`, and every bash entry point that reads it sources the bootstrap prelude in a way that stops the script when the prelude fails. | A module reads the kanban root directly, such as an `os.environ.get("PGAI_AGENT_KANBAN_ROOT_PATH")`, a bash entry point reads it without the prelude, or a bash entry point sources the prelude where its failure would not stop the script (no `|| exit 1` on the source line and no `set -e` above it). **Fix:** read the root through `resolve_kanban_root()` from `pgai_agent_kanban.env` (Python) or source `scripts/lib/env_bootstrap.sh` (bash) at each site the output names; where the prelude source does not stop on failure, append `|| exit 1` to that source line, as the finding's remedy does; then re-check with `python3 team/scripts/lint_env_bootstrap.py`. |
+| `guard: env-bootstrap` | Runs `team/scripts/lint_env_bootstrap.py`: every Python module reads the kanban root through `resolve_kanban_root()`, and every bash entry point that reads it sources the bootstrap prelude in a way that stops the script when the prelude fails. | A module reads the kanban root directly, such as an `os.environ.get("PGAI_AGENT_KANBAN_ROOT_PATH")`, a bash entry point reads it without the prelude, or a bash entry point sources the prelude where its failure would not stop the script (no `|| exit 1` on the source line and no `set -e` above it, or an `||` branch that does not exit). **Fix:** read the root through `resolve_kanban_root()` from `pgai_agent_kanban.env` (Python) or source `scripts/lib/env_bootstrap.sh` (bash) at each site the output names; where the prelude source does not stop on failure, append `|| exit 1` to that source line, as the finding's remedy does; then re-check with `python3 team/scripts/lint_env_bootstrap.py`. |
 | `guard: operator-verb-docs` | Runs `team/scripts/generate_operator_verb_docs.py --check`: the generated verb and route references in `docs/operator-commands.md` and `docs/operator-api.md` match a fresh render from the verb census and each verb's own `--help`. | A verb's `--help` text or census row changed and the generated references were not regenerated. **Fix:** run `python3 team/scripts/generate_operator_verb_docs.py`, then commit `docs/operator-commands.md` and `docs/operator-api.md`. |
 | `guard: dashboard-window-docs` | Runs `team/scripts/dashboard/generate_window_docs.py --check`: the dashboard window surfaces match a fresh render from `team/config/dashboard_windows.census`. | The census or a rendered surface changed without a regeneration. **Fix:** run `python3 team/scripts/dashboard/generate_window_docs.py`, then commit every file it reports on a `generate_window_docs: wrote` line: `team/scripts/dashboard/create.sh`, `docs/dashboard.md`, or the per-pane reference beside it, which lives only in the repository checkout. |
 | `guard: docs-citations` | Runs `team/scripts/check_docs_citations.py`: every `docs/` page an installed governance file cites is named in `team/config/docs-manifest.txt`. | A governance file cites a `docs/` page the manifest does not name, so the citation would dangle on every installed root. That includes a `docs/`-prefixed citation of a recorded exclusion: a page the manifest's `EXCLUDED-CITATION-TARGETS` line keeps in the repository checkout only, never delivered. **Fix:** follow the checker's own "To fix" steps. For a cited page not yet delivered, add the manifest line the finding names to `team/config/docs-manifest.txt`. For a recorded exclusion, never add a manifest line: reword the citation — drop the `docs/` prefix and say the page is in the repository checkout only (from a page inside `docs/`, a bare sibling filename carrying that caveat is allowed) — or remove it. Then re-check with `python3 team/scripts/check_docs_citations.py`. |

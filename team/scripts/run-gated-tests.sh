@@ -27,10 +27,13 @@
 #
 # Docker gate:
 #   When the docker binary is absent or the docker daemon is unreachable, the
-#   test module skips itself with a narrated reason.  This script treats
-#   pytest exit code 5 (no tests collected) as success so a docker-absent CI
-#   environment produces a clean exit.  Exit code 0 from a full skip run still
-#   surfaces in the test log as SKIPPED, not silently absent.
+#   test module skips its image tests with a narrated reason, and the
+#   Dockerfile structural tests still run and pass, so pytest exits 0.
+#   pytest runs with -rfEs: its summary prints a SKIPPED line per skip
+#   reason beside the FAILED and ERROR lines. When any test was skipped the
+#   closing lines say how many and why instead of PASSED, and the exit code
+#   stays 0: an unavailable engine is not a failure. PASSED means no test
+#   was skipped. pytest exit code 5 (no test collected) also exits 0.
 #
 # Scope:
 #   Runs ONLY tests in team/tests/unit/test_entrypoint_shipped_image.py.
@@ -124,6 +127,9 @@ trap cleanup_on_exit EXIT
 # and the helper never affects this runner's own exit code.
 _rg_release_basetemp_on_exit() {
   gated_runner_pytest_basetemp_cleanup "${_RGT_PYTEST_BASETEMP:-}"
+  # The copy of the pytest output the closing lines were read from.
+  [[ -n "${_RGT_OUTPUT:-}" ]] && pgai_temp_cleanup "${_RGT_OUTPUT}" >/dev/null 2>&1
+  return 0
 }
 CLEANUP_ON_EXIT_PRE_HOOK=_rg_release_basetemp_on_exit
 
@@ -163,9 +169,9 @@ with PGAI_CONTAINER_TIER=1 set outside an agent wake. Without it they skip
 before any docker command, naming the gate (key=container_tier.operator_only),
 and only the Dockerfile structural tests run.
 
-When no docker daemon is available, all docker-gated tests skip cleanly.
-This script treats pytest exit code 5 (no tests collected or all skipped)
-as success.
+When no docker daemon is available, the image tests skip cleanly and the
+closing lines say how many were skipped and why, in place of PASSED; the
+exit code stays 0. PASSED means no test was skipped.
 
 Options:
   --verbose, -v   Pass --verbose flag through to pytest
@@ -215,8 +221,11 @@ export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--basetemp=${_RGT_PY
 
 # --- Build pytest arguments ---
 # Run only the shipped-image entrypoint test module (the docker-gated suite).
+# -rfEs: the summary names each failed and errored test, as pytest's
+# default does, and each skip reason with its count.
 PYTEST_ARGS=(
   "tests/unit/test_entrypoint_shipped_image.py"
+  "-rfEs"
 )
 if [[ "$VERBOSE" == "true" ]]; then
   PYTEST_ARGS+=("--verbose")
@@ -225,16 +234,43 @@ fi
 # --- Run tests ---
 cd "$REPO_ROOT/team"
 echo "Running docker-gated tests in $(pwd)/tests/unit/test_entrypoint_shipped_image.py"
+# pytest's stdout is also kept in a file under the framework temp root, so
+# the closing lines can count the skips; the exit hook removes the file.
+_RGT_OUTPUT="$(pgai_mktemp gated-output)"
 set +e
-python3 -m pytest "${PYTEST_ARGS[@]}"
-PYTEST_EXIT=$?
+python3 -m pytest "${PYTEST_ARGS[@]}" | tee "${_RGT_OUTPUT}"
+PYTEST_EXIT=${PIPESTATUS[0]}
 set -e
 
-# Treat exit code 5 (no tests collected / all skipped) as success.
-# This ensures a docker-absent environment exits cleanly.
+# pytest exits 5 only when it collected no test at all.
 if [[ $PYTEST_EXIT -eq 5 ]]; then
-  echo "Docker-gated tests: all skipped (no docker daemon available) — exit 0"
+  echo "Docker-gated tests: no test collected — exit 0"
   exit 0
+fi
+
+# A passing run with skipped tests built no image for them: say how many
+# and why (each "SKIPPED [N] file:line: reason" summary line) in place of
+# PASSED. The exit code stays 0.
+if [[ $PYTEST_EXIT -eq 0 ]]; then
+  _rgt_skipped=0
+  _rgt_reasons=()
+  declare -A _rgt_seen=()
+  while IFS= read -r _rgt_line; do
+    if [[ "${_rgt_line}" =~ ^SKIPPED[[:space:]]+\[([0-9]+)\][[:space:]]+[^:[:space:]]+(:[0-9]+)?:[[:space:]]*(.*)$ ]]; then
+      _rgt_skipped=$(( _rgt_skipped + BASH_REMATCH[1] ))
+      _rgt_reason="${BASH_REMATCH[3]}"
+      if [[ -z "${_rgt_seen["${_rgt_reason}"]:-}" ]]; then
+        _rgt_seen["${_rgt_reason}"]=1
+        _rgt_reasons+=("${_rgt_reason}")
+      fi
+    fi
+  done < "${_RGT_OUTPUT}"
+  if (( _rgt_skipped > 0 )); then
+    echo "Docker-gated tests: ${_rgt_skipped} image test(s) skipped, so no image was checked for them; the reasons:"
+    printf '  - %s\n' "${_rgt_reasons[@]}"
+    echo "Docker-gated tests: ${_rgt_skipped} skipped, nothing failed — exit 0"
+    exit 0
+  fi
 fi
 
 if [[ $PYTEST_EXIT -ne 0 ]]; then

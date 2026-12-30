@@ -18,11 +18,40 @@ SCOPES
 ``--week [YYYY-Www|current]``, ``--year [YYYY|current]``, ``--since``,
 ``--until`` and ``--last N`` (alias ``--last-N-days``), which become one
 ``range`` scope whose value is ``START|END|LABEL``. At most one scope group
-may be given; ``--since`` with ``--until`` is one group.
+may be given; ``--since`` with ``--until`` is one group. A malformed value
+is a usage error (exit 1, nothing read, run or written): ``--month`` must be
+``YYYY-MM``, ``--day``/``--since``/``--until`` a real calendar date
+``YYYY-MM-DD``, ``--year`` four digits or ``current``, ``--week``
+``YYYY-Www`` or ``current``, ``--rc`` ``vX.Y.Z`` or ``X.Y.Z``, ``--last`` a
+whole number of at least 1.
 
-A ``--week YYYY-Www`` starts on the Monday that is ``(W-1)*7 - D + 1``
-days after 1 January, D being 1 January's ISO weekday (1 = Monday); a week
-or year that reaches past today ends today.
+CALLER MISTAKES
+---------------
+A usage error -- a malformed or missing flag value, conflicting scope
+flags, an unknown argument -- prints the house error block
+(``error:``/``message:``/``remedy:``) with the key
+``cost_report.argument_invalid``, its message naming the flag and the value,
+its remedy the script's ``--help``. No project (no ``--project``, no
+``PGAI_PROJECT_NAME``) prints ``cost_report.project_required``. Both exit 1;
+``GET /costs`` answers them 422, from the key's last segment.
+
+A ``--week YYYY-Www`` is ISO week W of ISO year YYYY, Monday through
+Sunday: week 1 is the week holding 4 January, so it starts on the Monday on
+or before that day. A value that is not four digits, ``-W`` and two digits,
+or that names a week the year does not have (``2026-W00``, ``2027-W53``), is
+a usage error. ``--week current`` is labeled with today's ISO year and week.
+A week or year that reaches past today ends today.
+
+RCS SHIPPED AND THE PROJECTION
+------------------------------
+The month and range scopes' ``RCs shipped`` (the CSV ``rcs_shipped``
+column) counts the distinct RCs whose ``release-state/<version>.json``
+reads ``"outcome": "shipped"`` with a ``closed_at`` on a UTC day in the
+scope (:func:`rcs_shipped_between`); no roll-up is read for it. The day
+scope's ``RCs on this day`` is the day roll-up's own list. A month scope
+prints ``Projected monthly`` and prices the subscription comparison at
+that projection only when it is the current UTC month; a finished month,
+like every other scope, is compared at its actual total.
 
 COST SOURCE
 -----------
@@ -60,10 +89,14 @@ MISSING AND STALE ROLL-UPS
 --------------------------
 Before it reads a scope, ``cost_report()`` rebuilds every roll-up in it that
 is stale -- missing, older than the newest task ``tokens.json`` it is built
-from, or still counting a task whose record has moved to another day or
-release (:mod:`pgai_agent_kanban.metrics.rollup_freshness` says which) -- so
-a cost recorded after an earlier report is never left out and a task
-dispatched again on a later day is counted on that day only. A roll-up is
+from, still counting a task whose record has moved to another day or
+release, or older than a price table that now lists a model it counted at
+$0.00 while one of its task ``tokens.json`` files still has tokens on that
+model priced from the table
+(:mod:`pgai_agent_kanban.metrics.rollup_freshness` says which) -- so a cost
+recorded after an earlier report is never left out, a task dispatched again
+on a later day is counted on that day only, and a price added for a missing
+model reaches the next report. A roll-up is
 never rebuilt into less than it holds: a task it counts whose folder has
 since been purged is carried into the rebuild from the roll-up's own
 per-task figures (:mod:`pgai_agent_kanban.metrics.saved_task_figures`). One
@@ -72,10 +105,13 @@ and has none in its scope now, is read as saved; when its inputs changed
 since it was written, so it would otherwise have been rebuilt, the report
 says so in one ``NOTE:`` line on stderr naming it
 (``rollup_freshness.kept_reason``). ``--rc`` and ``--day``
-rebuild their one roll-up; ``--month`` and the ranges rebuild each stale
+rebuild their one roll-up; a missing ``--rc`` roll-up is built only when a
+task ``tokens.json`` of that release exists, so asking for a release no task
+names saves nothing and reads "no data"; ``--month`` and the ranges rebuild each stale
 day in the scope, a day roll-up left with no task included, in one
-aggregator run, and a month with no day roll-up at all builds every roll-up
-(``--all``). It hands the aggregator's path and arguments to its *aggregate*
+aggregator run (``--day D`` per day). A month with no day roll-up at all
+builds the days of that month that have a task ``tokens.json``, and one
+with none builds nothing and reads "no data". It hands the aggregator's path and arguments to its *aggregate*
 callable. The aggregator is the caller's when it exists, else the one
 :func:`pgai_agent_kanban.lib.token_pricing.find_aggregator` resolves the
 same way as the pricing table.
@@ -95,13 +131,15 @@ import csv
 import dataclasses
 import datetime
 import io
+import json
 import pathlib
 import re
 from typing import TYPE_CHECKING, Any
 from collections.abc import Callable, Sequence
 
+from ..error_contract import format_error_contract, shell_quote
 from ..token_pricing import PRICING_REL_PATH, find_aggregator, find_pricing_table
-from .common import TextOutput, TextResult, codegraph_query_total, load_json_object
+from .common import TextOutput, TextResult, codegraph_query_total, load_json_object, registered_projects
 
 if TYPE_CHECKING:
     from ...metrics.rollup_freshness import TokensInput
@@ -113,6 +151,7 @@ __all__ = [
     "cost_report",
     "parse_cost_report_args",
     "resolve_range",
+    "rcs_shipped_between",
     "script_help",
     "stale_rollup_warnings",
 ]
@@ -124,10 +163,42 @@ Aggregate = Callable[[str, list[str]], None]
 #: rebuild would change (missing ones with no task to build from left out).
 Rebuild = Callable[[list[str], list[pathlib.Path]], None]
 
-_USAGE_HINT = "Run with --help for usage."
-
 #: A --month value: four year digits, a dash, and a month 01-12.
 _MONTH_RE = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
+
+#: The shape of a --day, --since or --until value; it must also be a real calendar date.
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+#: A --week value other than ``current``: four year digits, ``-W`` and two week digits.
+_WEEK_RE = re.compile(r"[0-9]{4}-W[0-9]{2}")
+
+#: A --year value other than ``current``: four digits.
+_YEAR_RE = re.compile(r"[0-9]{4}")
+
+#: An --rc value: ``vX.Y.Z`` or ``X.Y.Z``, each part a whole number.
+_RC_RE = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+")
+
+
+def _iso_week_monday(value: str) -> datetime.date | None:
+    """The Monday of ISO week ``YYYY-Www``; None for another shape or a week the year does not have."""
+    if not _WEEK_RE.fullmatch(value):
+        return None
+    year_part, week_part = value.split("-W")
+    try:
+        return datetime.date.fromisocalendar(int(year_part), int(week_part), 1)
+    except ValueError:
+        return None
+
+
+def _is_calendar_date(value: str) -> bool:
+    """True when *value* is ``YYYY-MM-DD`` naming a day that exists (``2026-02-30`` does not)."""
+    if not _DATE_RE.fullmatch(value):
+        return False
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 _FOOTER = (
     "",
@@ -189,11 +260,35 @@ class _Stop(Exception):
         self.exit_code = exit_code
 
 
+#: The script a refusal's remedy names when the caller gave none.
+_DEFAULT_SCRIPT = "cost-report.sh"
+
+
 class _Run(TextOutput):
-    """The stdout and stderr lines one report run produces, and its two early exits."""
+    """The stdout and stderr lines one report run produces, and its early exits.
+
+    *script* is the command a refusal's remedy runs: the cost-report.sh the
+    caller ran, or the one installed under the kanban root, shell-quoted.
+    """
+
+    def __init__(self, script: str = _DEFAULT_SCRIPT) -> None:
+        super().__init__()
+        self.script = script
 
     def fail(self, *lines: str) -> _Stop:
         self.err.extend(lines)
+        return _Stop(1)
+
+    def usage_error(self, message: str) -> _Stop:
+        """Record a caller mistake in an argument as the ``cost_report.argument_invalid`` block."""
+        # BLOCK-WORTHY (docs/blocking-site-census.md): a malformed, missing
+        # or conflicting argument names no scope the report could read, so
+        # nothing is read, run or written. The "invalid" segment makes
+        # GET /costs answer 422.
+        # CENSUS-ANCHOR: cost-report-argument-invalid-01
+        self.err.append(
+            format_error_contract("cost_report.argument_invalid", f"cost-report.sh: {message}", f"{self.script} --help")
+        )
         return _Stop(1)
 
     def no_data(self, scope_label: str) -> _Stop:
@@ -227,8 +322,14 @@ class CostReportArgs:
 def parse_cost_report_args(argv: Sequence[str], run: _Run, default_project: str = "") -> CostReportArgs:
     """Parse *argv* left to right, the way cost-report.sh always has.
 
-    A usage error records its message on *run* and raises ``_Stop(1)``;
-    ``-h``/``--help`` sets ``help`` and stops parsing.
+    A usage error records the ``cost_report.argument_invalid`` block on *run*
+    and raises ``_Stop(1)``;
+    ``-h``/``--help`` sets ``help`` and stops parsing. Every scope value is
+    checked here, before anything is read, run or written: ``--month`` is
+    ``YYYY-MM``; ``--day``, ``--since`` and ``--until`` are real calendar
+    dates ``YYYY-MM-DD``; ``--year`` is ``current`` or four digits;
+    ``--week`` is ``current`` or ``YYYY-Www`` naming a week the ISO year has;
+    ``--rc`` is ``vX.Y.Z`` or ``X.Y.Z``.
     """
     args = CostReportArgs(project=default_project)
     argv = list(argv)
@@ -238,74 +339,83 @@ def parse_cost_report_args(argv: Sequence[str], run: _Run, default_project: str 
             if (args.scope_flag, flag) in (("--since", "--until"), ("--until", "--since")):
                 args.scope_flag = f"{args.scope_flag}+{flag}"
                 return
-            raise run.fail(
-                f"ERROR: conflicting scope flags: {args.scope_flag} and {flag} cannot be combined.",
-                _USAGE_HINT,
-            )
+            raise run.usage_error(f"conflicting scope flags: {args.scope_flag} and {flag} cannot be combined.")
         args.scope_flag = flag
 
     def _value(i: int, message: str) -> str:
         value = argv[i + 1] if i + 1 < len(argv) else ""
         if not value:
-            raise run.fail(message)
+            raise run.usage_error(message)
         return value
 
     def _optional_value(i: int) -> str | None:
         value = argv[i + 1] if i + 1 < len(argv) else ""
         return value if value and not value.startswith("--") else None
 
+    def _require_date(flag: str, value: str) -> None:
+        if not _is_calendar_date(value):
+            raise run.usage_error(f"{flag} requires YYYY-MM-DD, a real calendar date (got '{value}')")
+
     i = 0
     while i < len(argv):
         arg = argv[i]
         if arg == "--month":
-            value = _value(i, "ERROR: --month requires YYYY-MM argument")
+            value = _value(i, "--month requires YYYY-MM argument")
             if not _MONTH_RE.fullmatch(value):
-                raise run.fail(f"ERROR: --month requires YYYY-MM with a month 01-12 (got '{value}')", _USAGE_HINT)
+                raise run.usage_error(f"--month requires YYYY-MM with a month 01-12 (got '{value}')")
             _set_scope_flag("--month")
             args.scope_type, args.scope_value = "month", value
             i += 2
         elif arg == "--day":
-            value = _value(i, "ERROR: --day requires YYYY-MM-DD argument")
+            value = _value(i, "--day requires YYYY-MM-DD argument")
+            _require_date("--day", value)
             _set_scope_flag("--day")
             args.scope_type, args.scope_value = "day", value
             i += 2
         elif arg == "--rc":
-            value = _value(i, "ERROR: --rc requires a version argument")
+            value = _value(i, "--rc requires a version argument")
+            if not _RC_RE.fullmatch(value):
+                raise run.usage_error(f"--rc requires a version vX.Y.Z or X.Y.Z (got '{value}')")
             _set_scope_flag("--rc")
             args.scope_type, args.scope_value = "rc", value
             i += 2
         elif arg in ("--week", "--year"):
+            value = _optional_value(i)
+            if arg == "--year" and value is not None and value != "current" and not _YEAR_RE.fullmatch(value):
+                raise run.usage_error(f"--year requires YYYY or current (got '{value}')")
+            if arg == "--week" and value is not None and value != "current" and _iso_week_monday(value) is None:
+                raise run.usage_error(f"--week requires YYYY-Www or current (got '{value}')")
             _set_scope_flag(arg)
             args.scope_type = "range"
-            value = _optional_value(i)
             setattr(args, arg[2:], value if value is not None else "current")
             i += 2 if value is not None else 1
         elif arg in ("--since", "--until"):
-            value = _value(i, f"ERROR: {arg} requires YYYY-MM-DD argument")
+            value = _value(i, f"{arg} requires YYYY-MM-DD argument")
+            _require_date(arg, value)
             _set_scope_flag(arg)
             args.scope_type = "range"
             setattr(args, arg[2:], value)
             i += 2
         elif arg in ("--last", "--last-N-days"):
-            value = _value(i, f"ERROR: {arg} requires an integer argument")
+            value = _value(i, f"{arg} requires an integer argument")
             _set_scope_flag(arg)
             args.scope_type = "range"
             args.last = value
             i += 2
         elif arg == "--project":
-            args.project = _value(i, "ERROR: --project requires a name argument")
+            args.project = _value(i, "--project requires a name argument")
             i += 2
         elif arg == "--csv":
             args.csv_mode = True
             i += 1
         elif arg == "--kanban-root":
-            args.kanban_root_override = _value(i, "ERROR: --kanban-root requires a path argument")
+            args.kanban_root_override = _value(i, "--kanban-root requires a path argument")
             i += 2
         elif arg in ("-h", "--help"):
             args.help = True
             return args
         else:
-            raise run.fail(f"ERROR: unknown argument: {arg}", _USAGE_HINT)
+            raise run.usage_error(f"unknown argument: {arg}")
     return args
 
 
@@ -328,18 +438,15 @@ def resolve_range(args: CostReportArgs, today: datetime.date, run: _Run) -> str:
     today_str = today.isoformat()
     if args.week is not None:
         if args.week == "current":
-            start = today - datetime.timedelta(days=today.isoweekday() - 1)
+            iso = today.isocalendar()
+            start = today - datetime.timedelta(days=iso.weekday - 1)
             end = today_str
-            label = f"Week {start.year}-W{start.isocalendar()[1]:02d} ({start.isoformat()} through {end})"
+            label = f"Week {iso.year}-W{iso.week:02d} ({start.isoformat()} through {end})"
         else:
-            year_part = args.week.rsplit("-W", 1)[0]
-            week_part = args.week.rsplit("-W", 1)[-1]
-            try:
-                jan1 = datetime.date(int(year_part), 1, 1)
-                offset = (int(week_part) - 1) * 7 - jan1.isoweekday() + 1
-                start = jan1 + datetime.timedelta(days=offset)
-            except (ValueError, OverflowError):
-                raise run.fail(f"ERROR: --week requires YYYY-Www or current (got '{args.week}')")
+            monday = _iso_week_monday(args.week)
+            if monday is None:
+                raise run.usage_error(f"--week requires YYYY-Www or current (got '{args.week}')")
+            start = monday
             end = (start + datetime.timedelta(days=6)).isoformat()
             if end > today_str:
                 end = today_str
@@ -355,9 +462,9 @@ def resolve_range(args: CostReportArgs, today: datetime.date, run: _Run) -> str:
         return f"{start_str}|{end}|Year {args.year} ({start_str} through {end})"
     if args.last is not None:
         if not re.fullmatch(r"[0-9]+", args.last):
-            raise run.fail(f"ERROR: --last requires a positive integer argument (got '{args.last}')")
+            raise run.usage_error(f"--last requires a positive integer argument (got '{args.last}')")
         if int(args.last) < 1:
-            raise run.fail(f"ERROR: --last requires N >= 1 (got {args.last}). Use --day today for a single day.")
+            raise run.usage_error(f"--last requires N >= 1 (got {args.last}). Use --day YYYY-MM-DD for a single day.")
         start = today - datetime.timedelta(days=int(args.last) - 1)
         return f"{start.isoformat()}|{today_str}|Last {args.last} days ({start.isoformat()} through {today_str})"
     if args.since and args.until:
@@ -395,6 +502,9 @@ class RollupRecord:
     days_with_activity: int = 0
     rcs_shipped: int = 0
     days_observed: int = 0
+    # True for a month scope that is the current UTC month, the one month a
+    # projected monthly cost is shown for.
+    current_month: bool = False
     scope_label: str = ""
     daily_costs: list[float] = dataclasses.field(default_factory=list)
     # True once an absorbed roll-up carried per-category costs, which the
@@ -527,6 +637,35 @@ def _freshness():
     return rollup_freshness
 
 
+def rcs_shipped_between(project_dir: str | pathlib.Path, first: str, last: str) -> int:
+    """How many distinct RCs of *project_dir* shipped on a UTC day from *first* to *last* (inclusive).
+
+    An RC shipped when its ``release-state/<version>.json`` reads
+    ``"outcome": "shipped"`` and its ``closed_at`` falls on a UTC day in the
+    span; the version is the record's ``rc``, else the file name. A record
+    that cannot be read or parsed is skipped, and a missing
+    ``release-state/`` folder reads as none shipped. No roll-up is read.
+    """
+    from ...metrics.task_tokens import normalise_version, timestamp_utc_day
+
+    try:
+        paths = sorted((pathlib.Path(project_dir) / "release-state").glob("*.json"))
+    except OSError:
+        return 0
+    shipped: set[str] = set()
+    for path in paths:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(state, dict) or str(state.get("outcome") or "").strip().lower() != "shipped":
+            continue
+        closed = timestamp_utc_day(state.get("closed_at"))
+        if closed is not None and first <= closed.isoformat() <= last:
+            shipped.add(normalise_version(str(state.get("rc") or path.stem)))
+    return len(shipped)
+
+
 def _day_args(days: Sequence[str]) -> list[str]:
     """The aggregator arguments that rebuild each of *days*: ``--day D`` per day."""
     return [arg for day in days for arg in ("--day", day)]
@@ -562,7 +701,8 @@ def _stale_warning(project_dir: pathlib.Path, rollup: pathlib.Path) -> str:
     flag, value = _rollup_scope(rollup) or ("--day", rollup.stem)
     command = f"{project_dir.parent.parent}/scripts/cost-report.sh --project {project_dir.name} {flag} {value}"
     return (
-        f"WARNING: {rollup} is stale (missing, or out of date with the task tokens.json files it counts) "
+        f"WARNING: {rollup} is stale (missing, out of date with the task tokens.json files it counts, or "
+        "older than a price table that now lists a model it counted at $0.00) "
         f"and was not rebuilt, so figures read from it may be wrong. Rebuild it: {command}"
     )
 
@@ -571,6 +711,7 @@ def stale_rollup_warnings(
     project_dir: str | pathlib.Path,
     rollups: Sequence[str | pathlib.Path],
     inputs: Sequence[TokensInput] | None = None,
+    pricing_table: str | pathlib.Path | None = None,
 ) -> list[str]:
     """One warning per roll-up in *rollups* that is stale and that a rebuild would change.
 
@@ -579,24 +720,31 @@ def stale_rollup_warnings(
     :func:`pgai_agent_kanban.metrics.rollup_freshness.needs_rebuild`'s. A
     missing roll-up with no task to build it from has nothing to rebuild and
     gets no warning. *inputs* are the project's task ``tokens.json`` files
-    (default: scanned from *project_dir*'s ``tasks/``). Reads only.
+    (default: scanned from *project_dir*'s ``tasks/``); *pricing_table* is
+    the price table (default: ``find_pricing_table`` for the kanban root
+    holding *project_dir*). Reads only.
     """
     project_dir = pathlib.Path(project_dir)
     everything = list(inputs) if inputs is not None else _freshness().scan_inputs(project_dir / "tasks")
+    table = pathlib.Path(pricing_table) if pricing_table else find_pricing_table(project_dir.parent.parent)
     warnings: list[str] = []
     for rollup in dict.fromkeys(pathlib.Path(r) for r in rollups):
         if _rollup_scope(rollup) is None or not _worth_rebuilding([rollup], everything):
             continue
-        if _freshness().needs_rebuild(rollup, _rollup_inputs(rollup, everything), everything):
+        if _freshness().needs_rebuild(rollup, _rollup_inputs(rollup, everything), everything, pricing_table=table):
             warnings.append(_stale_warning(project_dir, rollup))
     return warnings
 
 
 def _note_if_kept(
-    run: _Run, rollup: pathlib.Path, own: Sequence[TokensInput], everything: Sequence[TokensInput]
+    run: _Run,
+    rollup: pathlib.Path,
+    own: Sequence[TokensInput],
+    everything: Sequence[TokensInput],
+    pricing_table: pathlib.Path | None = None,
 ) -> None:
     """One ``NOTE:`` line on stderr when *rollup* is read as saved instead of rebuilt, saying why."""
-    reason = _freshness().kept_reason(rollup, own, everything)
+    reason = _freshness().kept_reason(rollup, own, everything, pricing_table=pricing_table)
     if reason is not None:
         run.err.append(
             f"NOTE: figures read from the saved roll-up {rollup}: {reason}, so it is not rebuilt "
@@ -612,24 +760,38 @@ def _build_record(
     aggregate: Rebuild,
     run: _Run,
     inputs: Callable[[], list[TokensInput]] = list,
+    project_dir: pathlib.Path | None = None,
+    pricing_table: pathlib.Path | None = None,
 ) -> RollupRecord:
     """Absorb every roll-up the scope covers; "no data" stops the run with exit 0.
 
     *inputs* returns the project's task ``tokens.json`` files as roll-up
     inputs; a roll-up in the scope that is stale (the module docstring's
     MISSING AND STALE ROLL-UPS) is rebuilt through *aggregate* before it is
-    read.
+    read. *project_dir* holds the ``release-state/`` records the month and
+    range scopes count shipped RCs from (default: the folder above
+    ``usage/``). *pricing_table* is the price table the aggregator prices
+    from; a roll-up priced before it listed a model is stale only when it
+    is given.
     """
+    project_dir = project_dir if project_dir is not None else usage_rc_dir.parent.parent
     rec = RollupRecord()
     scope_type, scope_value = args.scope_type, args.scope_value
     fresh = _freshness()
 
     if scope_type == "rc":
         rc_file = usage_rc_dir / f"{scope_value}-tokens.json"
-        if fresh.needs_rebuild(rc_file, fresh.rc_inputs(inputs(), scope_value), inputs()):
-            aggregate(["--rc", scope_value], _worth_rebuilding([rc_file], inputs()))
+        if fresh.needs_rebuild(
+            rc_file, fresh.rc_inputs(inputs(), scope_value), inputs(), pricing_table=pricing_table
+        ):
+            # A missing roll-up of a release no task record names has nothing
+            # to build from: the aggregator is not run, so no empty roll-up
+            # of a mistyped version is saved.
+            worth = _worth_rebuilding([rc_file], inputs())
+            if worth:
+                aggregate(["--rc", scope_value], worth)
         else:
-            _note_if_kept(run, rc_file, fresh.rc_inputs(inputs(), scope_value), inputs())
+            _note_if_kept(run, rc_file, fresh.rc_inputs(inputs(), scope_value), inputs(), pricing_table)
         data = _load(rc_file, run)
         if data is None:
             raise run.no_data(f"rc={scope_value}")
@@ -641,10 +803,12 @@ def _build_record(
 
     if scope_type == "day":
         day_file = usage_daily_dir / f"{scope_value}.json"
-        if fresh.needs_rebuild(day_file, fresh.day_inputs(inputs(), scope_value), inputs()):
+        if fresh.needs_rebuild(
+            day_file, fresh.day_inputs(inputs(), scope_value), inputs(), pricing_table=pricing_table
+        ):
             aggregate(["--day", scope_value], _worth_rebuilding([day_file], inputs()))
         else:
-            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), scope_value), inputs())
+            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), scope_value), inputs(), pricing_table)
         data = _load(day_file, run)
         if data is None:
             raise run.no_data(f"day={scope_value}")
@@ -663,10 +827,15 @@ def _build_record(
 
         day_files = _json_files(usage_daily_dir, _in_month)
         if not day_files:
+            # Only the month's own days that have task inputs are built; a
+            # month with none builds nothing and reads "no data".
             month_days = sorted({i.day for i in inputs() if i.day and i.day.startswith(month_prefix)})
-            aggregate(["--all"], [usage_daily_dir / f"{day}.json" for day in month_days])
+            if month_days:
+                aggregate(_day_args(month_days), [usage_daily_dir / f"{day}.json" for day in month_days])
         else:
-            stale = fresh.stale_days(usage_daily_dir, inputs(), f"{month_prefix}-01", f"{month_prefix}-31")
+            stale = fresh.stale_days(
+                usage_daily_dir, inputs(), f"{month_prefix}-01", f"{month_prefix}-31", pricing_table=pricing_table
+            )
             if stale:
                 aggregate(_day_args(stale), [usage_daily_dir / f"{day}.json" for day in stale])
         day_files = _json_files(usage_daily_dir, _in_month)
@@ -674,28 +843,23 @@ def _build_record(
             month_year, month_m = int(month_prefix[:4]), int(month_prefix[5:7])
         except ValueError:
             raise run.fail(f"ERROR: --month requires YYYY-MM (got '{month_prefix}')")
+        month_length = calendar.monthrange(month_year, month_m)[1]
         if today.year == month_year and today.month == month_m:
             rec.days_observed = today.day
+            rec.current_month = True
             rec.scope_label = today.strftime("%B %Y")
         else:
-            rec.days_observed = calendar.monthrange(month_year, month_m)[1]
+            rec.days_observed = month_length
             rec.scope_label = f"{month_prefix[:4]}-{month_prefix[5:7]}"
         found_any = False
         for day_file in day_files:
             data = _load(day_file, run)
             if data is None:
                 continue
-            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), day_file.stem), inputs())
+            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), day_file.stem), inputs(), pricing_table)
             rec.absorb_day_file(data)
             found_any = True
-        rc_seen: set[str] = set()
-        for rc_file in _json_files(usage_rc_dir, lambda p: p.name.endswith("-tokens.json")):
-            rd = _load(rc_file, run)
-            if rd is None:
-                continue
-            if rd.get("shipped_at", "").startswith(month_prefix):
-                rc_seen.add(rd.get("version", ""))
-        rec.rcs_shipped = len(rc_seen)
+        rec.rcs_shipped = rcs_shipped_between(project_dir, f"{month_prefix}-01", f"{month_prefix}-{month_length:02d}")
         if not found_any:
             raise run.no_data(f"month={scope_value}")
         return rec
@@ -715,7 +879,7 @@ def _build_record(
             if not known_days:
                 raise run.no_data("range (no day-rollup files found)")
             range_start = min(known_days)
-        stale = fresh.stale_days(usage_daily_dir, inputs(), range_start, range_end)
+        stale = fresh.stale_days(usage_daily_dir, inputs(), range_start, range_end, pricing_table=pricing_table)
         if stale:
             aggregate(_day_args(stale), [usage_daily_dir / f"{day}.json" for day in stale])
             all_day_files = _json_files(usage_daily_dir, _is_day_file)
@@ -726,11 +890,14 @@ def _build_record(
             data = _load(day_file, run)
             if data is None:
                 continue
-            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), day_file.stem), inputs())
+            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), day_file.stem), inputs(), pricing_table)
             rec.absorb_day_file(data)
             found_any = True
         if not found_any:
             raise run.no_data(f"range ({range_start} through {range_end})")
+        # The day roll-ups list the RCs worked on each day; RCs shipped come
+        # from the release-state records instead.
+        rec.rcs_shipped = rcs_shipped_between(project_dir, range_start, range_end)
         rec.scope_label = range_label
         try:
             rec.days_observed = (
@@ -819,8 +986,10 @@ def _render_text(
         or rec.total_output_cost != 0
     )
     display_total = rec.total_cost
+    # A projection is only for the month in progress; a finished month (and
+    # every other scope) is compared at its actual total.
     proj_monthly: float | None = None
-    if scope_type == "month" and rec.days_with_activity:
+    if scope_type == "month" and rec.current_month and rec.days_with_activity:
         proj_monthly = display_total / rec.days_with_activity * 30
     daily_avg = display_total / max(rec.days_with_activity, 1) if scope_type == "month" else None
     if scope_type in ("month", "range") and rec.days_with_activity > 0:
@@ -889,7 +1058,7 @@ def _render_text(
         max_credit = float(subs.get("claude_max_programmatic_credit", 0))
         plus_credit = float(subs.get("chatgpt_plus", 0))
         pro2_credit = float(subs.get("chatgpt_pro", 0))
-        # The projection when there is one, else the scope's own total.
+        # The current month's projection, else the scope's own total.
         compare_cost = proj_monthly if proj_monthly is not None else display_total
         lines.append("Subscription comparison:")
         lines.append(
@@ -968,9 +1137,18 @@ def cost_report(
 
     Returns:
         Exit 0 with the report (or a "no data for <scope>" line), or exit 1
-        with an ``ERROR:`` line on stderr for a usage or configuration error.
+        with the ``cost_report.argument_invalid`` or
+        ``cost_report.project_required`` block on stderr for a caller
+        mistake, or an ``ERROR:`` line for a configuration error (a kanban
+        root or project directory that does not exist).
     """
-    run = _Run()
+    if help_source:
+        script = shell_quote(help_source)
+    elif default_kanban_root:
+        script = shell_quote(str(pathlib.Path(default_kanban_root) / "scripts" / _DEFAULT_SCRIPT))
+    else:
+        script = _DEFAULT_SCRIPT
+    run = _Run(script)
     try:
         return _report(
             argv,
@@ -985,6 +1163,26 @@ def cost_report(
         )
     except _Stop as stop:
         return run.result(stop.exit_code)
+
+
+def _project_required(run: _Run, kanban_root: pathlib.Path) -> _Stop:
+    """Record the ``cost_report.project_required`` block; its remedy names a registered project."""
+    names = registered_projects(kanban_root)
+    if names:
+        remedy = f"{run.script} --project {shell_quote(names[0])}"
+    else:
+        remedy = f"{shell_quote(str(kanban_root / 'scripts' / 'create-project.sh'))} --project my-project"
+    block = format_error_contract(
+        "cost_report.project_required",
+        "cost-report.sh: no project specified; pass --project <name> or set PGAI_PROJECT_NAME.",
+        remedy,
+    )
+    # BLOCK-WORTHY (docs/blocking-site-census.md): with no project named
+    # there is no usage tree to read. The "required" segment makes GET /costs
+    # answer 422.
+    # CENSUS-ANCHOR: cost-report-project-required-01
+    run.err.append(block)
+    return _Stop(1)
 
 
 def _report(
@@ -1006,7 +1204,7 @@ def _report(
     if not kanban_root or not pathlib.Path(kanban_root).is_dir():
         raise run.fail(f"ERROR: kanban root not found: {kanban_root}")
     if not args.project:
-        raise run.fail("ERROR: no project specified. Pass --project <name> or set PGAI_PROJECT_NAME.", _USAGE_HINT)
+        raise _project_required(run, pathlib.Path(kanban_root))
     project_dir = pathlib.Path(f"{kanban_root}/projects/{args.project}")
     if not project_dir.is_dir():
         raise run.fail(f"ERROR: project directory not found: {kanban_root}/projects/{args.project}")
@@ -1061,7 +1259,15 @@ def _report(
         return scanned[0]
 
     rec = _build_record(
-        args, project_dir / "usage" / "rc", project_dir / "usage" / "daily", today, _aggregate, run, _inputs
+        args,
+        project_dir / "usage" / "rc",
+        project_dir / "usage" / "daily",
+        today,
+        _aggregate,
+        run,
+        _inputs,
+        project_dir=project_dir,
+        pricing_table=found_pricing,
     )
     if args.csv_mode:
         return TextResult(0, _render_csv(args, args.project, rec), run.result(0).stderr)

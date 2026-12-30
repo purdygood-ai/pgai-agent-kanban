@@ -57,7 +57,8 @@ Functions:
 
     unhalt(ctx, project)
         Remove PROJECT_ROOT/HALT.  Idempotent.  A removal closes the
-        ``halt:project`` block on the blocked ledger (see above).
+        ``halt:project`` block on the blocked ledger (see above) and removes
+        OVERWATCH's recovery marker ``overwatch/resolving.md`` with it.
 
     halt_after(ctx, project, token="rc")
         Write TOKEN to PROJECT_ROOT/HALT-AFTER.  Overwrites any existing sentinel.
@@ -159,7 +160,8 @@ Functions:
         task's open blocked-ledger block with class any.
 
     delete_item(ctx, project, key, force=False, dry_run=False)
-        Delete a task (directory) or intake item (file) identified by key.
+        Delete a task (its folder moves to the project's archive) or intake item
+        (file, removed) identified by key.
         Terminal-state guard: refuses non-terminal items unless force=True.
         Terminal states: "done", "wont-do" and "duplicate", plus the retired
         "superseded", read as "wont-do" (case-insensitive; defined in
@@ -233,9 +235,14 @@ CLI usage (bash delegation shim):
     python3 -m pgai_agent_kanban.ops set_marker    QUEUE_FILE KEY MARKER [IGNORE_CASE]
     python3 -m pgai_agent_kanban.ops remove_marker QUEUE_FILE KEY [IGNORE_CASE]
     python3 -m pgai_agent_kanban.ops render_marker QUEUE_FILE KEY MARKER [IGNORE_CASE]
+    python3 -m pgai_agent_kanban.ops render_ensure_marker QUEUE_FILE KEY MARKER
+    python3 -m pgai_agent_kanban.ops commit_marker QUEUE_FILE KEY MARKER [IGNORE_CASE]
+    python3 -m pgai_agent_kanban.ops commit_ensure_marker QUEUE_FILE KEY MARKER
+    python3 -m pgai_agent_kanban.ops append_queue_lines QUEUE_FILE LINE...
     python3 -m pgai_agent_kanban.ops get_markers   QUEUE_FILE KEY [IGNORE_CASE]
     python3 -m pgai_agent_kanban.ops scan_queue    QUEUE_FILE TASKS_ROOT ID_PATTERN LIMIT RULE...
     python3 -m pgai_agent_kanban.ops unmerged_branch_commits DEV_TREE BRANCH
+    python3 -m pgai_agent_kanban.ops keep_detached_commits WORKTREE BRANCH
 
 Note: the package-level entry point (python3 -m pgai_agent_kanban.ops) is the canonical
 CLI path.  Running this submodule directly via -m pgai_agent_kanban.ops.write runs it as
@@ -274,22 +281,41 @@ For reset_item: 2 WORKING state refusal, ambiguous key, or stale-worktree refusa
     3 not found; 4 mount-pinned path blocks --force cleanup.
 For set_marker/remove_marker: 1 MARKER is not a queue marker, 3 no line for KEY (or no
     QUEUE_FILE), 4 the queue file cannot be read or rewritten.
-render_marker prints the queue file with KEY's lines set to MARKER and writes nothing
-    (the wake commits it through atomic_write.sh): 1 bad MARKER, 3 no line for KEY.
+render_marker prints the queue file with KEY's lines set to MARKER and writes nothing:
+    1 bad MARKER, 3 no line for KEY.
+render_ensure_marker prints the queue file with KEY's line set to MARKER (the line added
+    under ## Queue when absent; a missing file renders a new cache) and writes nothing.
+set_marker, remove_marker and the three verbs below hold <QUEUE_FILE>.lock from their
+    read to their write, so writers changing different entries of one file at the same
+    moment each keep their change.
+commit_marker makes render_marker's change in place, keeping the file's mode (the wake's
+    mark_backlog): 1 bad MARKER, 3 no line for KEY ("Could not update backlog entry for
+    KEY", nothing written), 4 the file cannot be locked, read or written.
+commit_ensure_marker makes render_ensure_marker's change in place (discovery's cache flip):
+    1 bad MARKER, 4 the file cannot be locked, read or written.
+append_queue_lines appends each LINE not already in QUEUE_FILE, byte for byte (pm-agent.sh's
+    PM backlog entry): 1 a missing argument or a LINE holding a line break, 4 I/O error.
 get_markers prints "[M]" for each line for KEY: 3 no line (nothing printed), 4 unreadable.
 scan_queue prints the keys of lines a MARKERS=STATES rule selects (see parse_scan_rule),
     at most LIMIT (0 = all): 1 a bad argument or rule, 4 an unreadable queue file. A
     task whose status.md cannot be read (not valid UTF-8, or an OS error) is left out
     of the keys and named in one stderr line; the scan goes on and still exits 0.
 unmerged_branch_commits prints "COUNT SHORT_TIP" when BRANCH holds commits no other
-    branch, tag, remote-tracking ref or the dev tree's HEAD reaches (COUNT -1: the
+    branch, tag or remote-tracking ref reaches (COUNT -1: the
     branch exists but the count could not be computed -- treat it as work to keep),
     and prints nothing when the branch is absent or holds nothing unique; exit 0
     either way, 1 for a missing argument.
+keep_detached_commits puts the commits only WORKTREE's detached HEAD reaches on BRANCH
+    (or on BRANCH-detached-<short hash> when the two diverged) and prints
+    "BRANCH COUNT SHORT_TIP"; it prints nothing when WORKTREE is on a branch, is
+    not a folder, or its HEAD reaches nothing a ref does not hold. Exit 0 either
+    way; 3 when such commits exist, or git cannot tell, and they were not put on
+    a branch (the reason on stdout); 1 for a missing argument.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import re
@@ -297,13 +323,14 @@ import shlex
 import shutil
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NoReturn
 
 from pgai_agent_kanban import task_status as _task_status
 from pgai_agent_kanban.env import resolve_kanban_root as _resolve_kanban_root
 from pgai_agent_kanban.lib import dev_tree as _dev_tree
-from pgai_agent_kanban.lib.atomic_write import atomic_write
+from pgai_agent_kanban.lib.atomic_write import atomic_write, serialized_update
 from pgai_agent_kanban.lib import branch_prefix as _branch_prefix
 from pgai_agent_kanban.lib import defer_posture as _defer_posture
 from pgai_agent_kanban.lib import ini
@@ -317,14 +344,23 @@ from pgai_agent_kanban.lib.filename_contract import (
     INTAKE_FILENAME_NOT_BARE,
     INTAKE_ROUTES,
     TARGET_MISMATCH,
+    TARGET_NEXT_PATCH,
     TARGET_VERSION_MISMATCH,
     IntakeFilenameRefused,
+    filename_semantics_eligible,
     intake_destination,
+    is_three_part_version,
+    name_version,
+    project_version_semantics,
     renamed_for_target,
     requirements_target,
+    suggest_semver_requirements_name,
+    target_fix,
     target_mismatch_message,
+    target_section_sed,
 )
 from pgai_agent_kanban.lib.ledger_filename_contract import (
+    NUMBER_FIELD as _LEDGER_NUMBER_FIELD,
     build_remedy as _ledger_build_remedy,
     ledger_filename_re as _ledger_filename_re,
     ledger_taken_re as _ledger_taken_re,
@@ -332,6 +368,8 @@ from pgai_agent_kanban.lib.ledger_filename_contract import (
     suggest_valid_name as _ledger_suggest_valid_name,
 )
 from pgai_agent_kanban.lib.md_fields import read_field as _read_md_field
+from pgai_agent_kanban.lib.project_cfg import project_cfg_file
+from pgai_agent_kanban.lib import semver as _semver
 from pgai_agent_kanban.lib.md_fields import set_status_text as _md_set_status_text
 from pgai_agent_kanban.lib.queue_scan import (  # noqa: F401 -- re-exported through pgai_agent_kanban.ops
     CANONICAL_MARKERS,
@@ -379,11 +417,12 @@ from pgai_agent_kanban.ops.errors import (
 )
 from pgai_agent_kanban.ops.resolve import ResolveResult, resolve_item, resolve_project_name
 from pgai_agent_kanban.ops.scheduler_path import read_scheduler_path, shell_env_remedy
+from pgai_agent_kanban.overwatch.block_record import strip_block_record as _strip_block_record
 from pgai_agent_kanban.overwatch.halt_provenance import (
     ORIGIN_CHAIN,
+    append_operator_mark,
     classify_halt,
     installed_script_command,
-    operator_mark_line,
 )
 
 # Blocked-ledger vocabulary (pgai_agent_kanban.metrics.blocked_ledger) the
@@ -456,27 +495,13 @@ def halt(ctx: OpsContext, project: str) -> str:
 def _append_operator_mark(halt_path: Path) -> bool:
     """Append the operator mark to the existing *halt_path*; False when the file is gone.
 
-    Opens without ``O_CREAT`` so a HALT removed meanwhile is never recreated
-    holding only the mark, and writes the line in one ``write`` call.
+    ``halt_provenance.append_operator_mark`` does the write; this wraps its
+    ``OSError`` in the ops error the verb reports.
     """
     try:
-        fd = os.open(halt_path, os.O_WRONLY | os.O_APPEND)
-    except FileNotFoundError:
-        return False
+        return append_operator_mark(halt_path)
     except OSError as exc:
         raise OpsError(f"halt: failed to mark the HALT at {halt_path} as the operator's: {exc}") from exc
-    try:
-        try:
-            ends_open = halt_path.stat().st_size > 0 and not halt_path.read_bytes().endswith(b"\n")
-        except OSError:
-            ends_open = False
-        line = ("\n" if ends_open else "") + operator_mark_line() + "\n"
-        os.write(fd, line.encode("utf-8"))
-    except OSError as exc:
-        raise OpsError(f"halt: failed to mark the HALT at {halt_path} as the operator's: {exc}") from exc
-    finally:
-        os.close(fd)
-    return True
 
 
 def halt_narration(project: str, halt_path: Path | str, outcome: str) -> str:
@@ -503,7 +528,11 @@ def unhalt(ctx: OpsContext, project: str) -> None:
     operator when it has one.  Best-effort -- see "Blocked ledger" in the
     module docstring.  The removal is recorded in the sentinel-writes log
     (op ``unhalt``), so a later chain HALT on the project is never read as
-    this operator's.
+    this operator's.  The removal also removes OVERWATCH's in-progress
+    recovery marker, ``overwatch/resolving.md``, when it is there: the
+    marker describes a recovery of this HALT and must not outlive it (a
+    marker that cannot be removed leaves the command's outcome unchanged).
+    With no HALT, nothing is removed, the marker included.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
@@ -530,6 +559,8 @@ def unhalt(ctx: OpsContext, project: str) -> None:
     except OSError as exc:
         raise OpsError(f"unhalt: failed to remove HALT sentinel at {halt_path}: {exc}") from exc
     record_sentinel_write(ctx.kanban_root, halt_path, "unhalt")
+    with contextlib.suppress(OSError):  # best-effort: absent, or a folder that is not writable
+        (project_root / "overwatch" / "resolving.md").unlink()
 
     if cause == CAUSE_OPERATOR:
         _task_status.stamp_ledger_block_end(
@@ -751,18 +782,40 @@ class CampaignChange:
         return f"undefer: nothing to clear for project {self.project} " f"(no campaign file at {self.campaign_file})"
 
 
+def written_until(until: str) -> tuple[str, str]:
+    """Read a written ``until`` as ``defer.sh`` and ``halt-after.sh`` read it.
+
+    Returns ``(value, version)``. *value* is *until* with the line breaks at
+    its end dropped, as the shell drops them from the value a script reads
+    (``""`` means it names no release). *version* is *value* as ``vX.Y.Z``:
+    one leading ``v`` and then one leading ``V`` are dropped and a single
+    ``v`` is put back, so ``1.2.3``, ``v1.2.3`` and ``V1.2.3`` all give
+    ``v1.2.3``; it is ``""`` when *value* is empty or is not ``vX.Y.Z`` once
+    normalised (ASCII digits, nothing before or after). The caller refuses a
+    non-empty *value* with an empty *version*, naming *value*.
+    """
+    value = until.rstrip("\n")
+    if not value:
+        return "", ""
+    bare = value[1:] if value.startswith("v") else value
+    bare = bare[1:] if bare.startswith("V") else bare
+    version = f"v{bare}"
+    return value, version if _defer_posture.is_well_formed_until(version) else ""
+
+
 def _normalise_defer_until(kanban_root: Path, project: str, until: str) -> str:
     """Return *until* as ``vX.Y.Z``, or refuse it before anything is resolved.
 
-    One leading ``v`` and then one leading ``V`` are dropped and a single
-    ``v`` is put back, so ``1.2.3``, ``v1.2.3`` and ``V1.2.3`` all arm
-    ``v1.2.3``. *project* is the name as typed; it fills the remedy, which
-    names the installed ``defer.sh`` under *kanban_root*.
+    *until* is read by :func:`written_until`, as ``defer.sh`` reads it.
+    *project* is the name as typed; it fills the remedy, which names the
+    installed ``defer.sh`` under *kanban_root*.
 
     Raises:
-        Refused: *until* is empty (``defer.until_required``) or not
-            ``vX.Y.Z`` once normalised (``defer.until_malformed``).
+        Refused: *until* is empty or only line breaks
+            (``defer.until_required``), or not ``vX.Y.Z`` once normalised
+            (``defer.until_malformed``).
     """
+    until, normalised = written_until(until)
     if not until:
         # BLOCK-WORTHY (docs/blocking-site-census.md): a campaign with no
         # target is the malformed-by-omission state the resolver refuses to
@@ -776,10 +829,7 @@ def _normalise_defer_until(kanban_root: Path, project: str, until: str) -> str:
                 f"{installed_script_command(kanban_root, 'defer.sh', '--project', project, '--until', 'v1.2.3')}.",
             )
         )
-    bare = until[1:] if until.startswith("v") else until
-    bare = bare[1:] if bare.startswith("V") else bare
-    normalised = f"v{bare}"
-    if not _defer_posture.is_well_formed_until(normalised):
+    if not normalised:
         # BLOCK-WORTHY (docs/blocking-site-census.md): the invariant the
         # resolver's own read-side refusal enforces, checked at write time
         # so a malformed target never reaches disk.
@@ -1093,7 +1143,7 @@ def set_version_ceiling(
         return CeilingReport(project, cfg_file, tuple(lines), changed=False)
 
     try:
-        before = cfg_file.read_text(encoding="utf-8")
+        before = ini.read_text_as_written(cfg_file)
     except (OSError, UnicodeDecodeError) as exc:
         raise IoError(f"ERROR: cannot read {cfg_file}: {exc}") from exc
     after = before
@@ -1193,8 +1243,9 @@ def set_integration_tests(
     becomes ``integration_tests = <level>`` in place, a missing one is added
     after the section's last key, and a missing ``[testing]`` section is
     appended with the line -- and *show* then reports the new level. Every
-    other byte of the file is kept, and the file is replaced atomically with
-    its permission mode unchanged.
+    other byte of the file is kept, except that a file with no line break at
+    its end gets one, and the file is replaced atomically with its permission
+    mode unchanged.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
@@ -1248,7 +1299,7 @@ def set_integration_tests(
         return IntegrationTestsReport(project, cfg_file, tuple(lines), changed=False)
 
     try:
-        before = cfg_file.read_text(encoding="utf-8")
+        before = ini.read_text_as_written(cfg_file)
     except (OSError, UnicodeDecodeError) as exc:
         raise IoError(f"ERROR: cannot read {cfg_file}: {exc}") from exc
     # ``key = value``, the project.cfg template's own form.
@@ -1397,7 +1448,7 @@ def switch_provider(ctx: OpsContext, provider: str, *, check_scheduler: bool = F
         raise _no_active_key(cfg_file, name)
 
     try:
-        before = cfg_file.read_text(encoding="utf-8")
+        before = ini.read_text_as_written(cfg_file)
     except (OSError, UnicodeDecodeError) as exc:
         raise IoError(f"switch-provider.sh: error: cannot read '{cfg_file}': {exc}") from exc
     try:
@@ -1440,8 +1491,8 @@ def _scheduler_warning(kanban_root: Path, cli: str, cli_path: str) -> str:
 # identifier followed by "-example.md" when it carries one whole, else the
 # fixed example name.  Every suggestion routes back to the same directory.
 _BARE_EXAMPLE_NAMES: dict[str, tuple[re.Pattern[str], str]] = {
-    "bugs": (re.compile(r"BUG-[0-9]{4}(?![0-9])"), "BUG-0001-example.md"),
-    "priority": (re.compile(r"PRIORITY-[0-9]{4}(?![0-9])"), "PRIORITY-0001-example.md"),
+    "bugs": (re.compile(rf"BUG-{_LEDGER_NUMBER_FIELD}(?![0-9])"), "BUG-0001-example.md"),
+    "priority": (re.compile(rf"PRIORITY-{_LEDGER_NUMBER_FIELD}(?![0-9])"), "PRIORITY-0001-example.md"),
     "requirements": (re.compile(r"v[0-9]+(?:\.[0-9]+)*"), "v1.0.0-example.md"),
 }
 
@@ -1528,6 +1579,18 @@ def route_intake_name(project: str, file_path: Path | str, kanban_root: Path | s
 # Machine key: a BUG-* intake name that fails the ledger filename contract.
 INTAKE_BUG_NAME_MALFORMED = "intake.bug_filename_malformed"
 
+# Machine key: a PRIORITY-* intake name that fails the ledger filename contract.
+INTAKE_PRIORITY_NAME_MALFORMED = "intake.priority_filename_malformed"
+
+# Machine key: a requirements intake name discovery's requirements scan skips
+# for the project's version semantics.
+INTAKE_REQUIREMENTS_NAME_MALFORMED = "intake.requirements_filename_malformed"
+
+# Machine keys: a requirements file planned at a version another requirements
+# file (live or archived) already holds, or at or below the last release.
+INTAKE_REQUIREMENTS_VERSION_TAKEN = "intake.requirements_version_taken"
+INTAKE_REQUIREMENTS_VERSION_RELEASED = "intake.requirements_version_released"
+
 # Machine key: a BUG-* draft reporting the same defect as a live bug, or
 # a copy of a closed bug's file.
 INTAKE_BUG_SAME_DEFECT = "intake.same_defect"
@@ -1544,8 +1607,9 @@ _INTAKE_TEMP_PREFIX = ".deposit_intake_tmp_"
 
 # The bug identifier on a draft's title line and **Bug ID:** line:
 # BUG-NNNN, optionally followed by a date and a kebab slug.  Read liberally
-# (any letter case, any spacing); rewritten to the deposited name's stem.
-_BUG_ID_TOKEN = r"BUG-[0-9]{4}(?:-[A-Za-z0-9][A-Za-z0-9-]*)?"
+# (any letter case, any spacing, a number of any width, so e.g. BUG-10000 is
+# read whole); rewritten to the deposited name's stem.
+_BUG_ID_TOKEN = r"BUG-[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9-]*)?"
 _BUG_TITLE_LINE_RE = re.compile(rf"^([ \t]*#[ \t]+){_BUG_ID_TOKEN}", re.MULTILINE | re.IGNORECASE)
 _BUG_ID_LINE_RE = re.compile(
     rf"^([ \t]*\*\*[ \t]*Bug[ \t]+ID[ \t]*:[ \t]*\*\*[ \t]*){_BUG_ID_TOKEN}",
@@ -1553,50 +1617,105 @@ _BUG_ID_LINE_RE = re.compile(
 )
 
 
-def _suggest_bug_name(name: str, bugs_dir: Path) -> str:
-    """Return a contract-valid ``BUG-NNNN-<slug>.md`` near *name*.
+def _refuse_malformed_ledger_name(
+    project: str, src: Path, intake_dir: Path, prefix: str, kanban_root: Path | str
+) -> None:
+    """Refuse a BUG-* or PRIORITY-* staged name that fails the ledger filename contract.
 
-    The shared rule (``ledger_filename_contract.suggest_valid_name``): keeps
-    the name's own four-digit number when it has one (the claim renumbers it
-    if it is taken), otherwise uses the next free number; the slug is the
-    rest of the name lower-cased, with every run of characters outside
-    ``[a-z0-9]`` turned into one hyphen.  Used only to make a refusal's
-    remedy runnable.
-    """
-    return _ledger_suggest_valid_name(name, "BUG", bugs_dir)
+    The contract is ``ledger_filename_re(prefix)`` read case-sensitively
+    (``<PREFIX>-NNNN[-YYYYMMDD]-<slug>.md``, lower-case kebab slug), so an
+    uppercase slug is refused here even though discovery's case-insensitive
+    read of files already filed accepts one; every name discovery's ledger
+    check rejects is refused too.  The message carries the shared contract's
+    own text (``build_remedy``, what discovery prints when it rejects a
+    name); the remedy renames the staged file to a valid name
+    (``suggest_valid_name``: the name's own number kept, or the next free one
+    in *intake_dir*, and a lower-case kebab slug) and re-runs the intake.sh
+    installed under *kanban_root* on it, so it runs as printed from any
+    directory.  Nothing has been claimed or written when this raises.
 
-
-def _refuse_malformed_bug_name(project: str, src: Path, bugs_dir: Path, kanban_root: Path | str) -> None:
-    """Refuse a BUG-* staged name that fails the ledger filename contract.
-
-    The contract is ``ledger_filename_re("BUG")`` read case-sensitively, so
-    an uppercase slug is refused here even though discovery's
-    case-insensitive read of files already filed accepts one.  The message
-    carries the shared contract's own text (``build_remedy``, what discovery
-    prints when it rejects a name); the remedy renames the staged draft to a
-    valid name and re-runs the intake.sh installed under *kanban_root* on
-    it, so it runs as printed from any directory.  Nothing has been claimed
-    or written when this raises.
+    Args:
+        project:     Project name, used to make the remedy runnable.
+        src:         The staged file.
+        intake_dir:  The project's ``bugs/`` or ``priority/`` directory.
+        prefix:      ``"BUG"`` or ``"PRIORITY"``.
+        kanban_root: The resolved kanban root.
 
     Raises:
-        Refused: dual-channel, ``intake.bug_filename_malformed``.
+        Refused: dual-channel, ``intake.bug_filename_malformed`` for a BUG-*
+                 name, ``intake.priority_filename_malformed`` for a
+                 PRIORITY-* name.
     """
     name = src.name
-    if _ledger_filename_re("BUG", ignore_case=False).match(name):
+    if _ledger_filename_re(prefix, ignore_case=False).match(name):
         return
-    reason = _ledger_build_remedy(name, "BUG", bugs_dir)
-    renamed = src.with_name(_suggest_bug_name(name, bugs_dir))
+    reason = _ledger_build_remedy(name, prefix, intake_dir)
+    renamed = src.with_name(_ledger_suggest_valid_name(name, prefix, intake_dir))
     remedy = (
-        "Rename the staged draft to the ledger filename contract, then re-run intake: "
+        "Rename the staged file to the ledger filename contract, then re-run intake: "
+        + shlex.join(["mv", str(src), str(renamed)])
+        + " && "
+        + installed_script_command(kanban_root, "intake.sh", "--project", project, str(renamed))
+    )
+    message = f"intake.sh: refusing {name}: {reason}"
+    if prefix == "PRIORITY":
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
+        # a PRIORITY-* name off the contract is one discovery would reject and
+        # quarantine, so depositing it only defers the refusal. Refused
+        # before any write.
+        # CENSUS-ANCHOR: write-intake-priority-name-malformed-01
+        raise Refused(format_error_contract(INTAKE_PRIORITY_NAME_MALFORMED, message, remedy))
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
+    # a BUG-* name off the contract carries no number the claim can take and
+    # is one discovery would reject. Refused before any claim or write.
+    # CENSUS-ANCHOR: write-intake-bug-name-malformed-01
+    raise Refused(format_error_contract(INTAKE_BUG_NAME_MALFORMED, message, remedy))
+
+
+def _project_version_semantics(ctx: OpsContext, project: str) -> str:
+    """*project*'s ``version_semantics``, resolved as discovery resolves it."""
+    return project_version_semantics(ctx.kanban_root, project_cfg_file(ctx.project_root(project)))
+
+
+def _refuse_malformed_requirements_name(
+    project: str, src: Path, version_semantics: str, kanban_root: Path | str
+) -> None:
+    """Refuse a requirements file whose name discovery's requirements scan would skip.
+
+    The rule is ``lib.filename_contract.filename_semantics_eligible``, the one
+    check discovery's requirements scan (``discovery.eligibility``) runs, for
+    the project's *version_semantics*: on a ``semver`` project the name must
+    be ``vX.Y.Z-<slug>.md``; on a ``label`` (or ``none``) project every
+    ``v<digit>...md`` name passes.  The remedy renames the staged file to the
+    ``vX.Y.Z-<slug>.md`` name nearest it and re-runs the intake.sh installed
+    under *kanban_root*.  Nothing has been written when this raises.
+
+    Raises:
+        Refused: dual-channel, ``intake.requirements_filename_malformed``.
+    """
+    eligible, _reason = filename_semantics_eligible(src.name, version_semantics)
+    if eligible:
+        return
+    renamed = src.with_name(suggest_semver_requirements_name(src.name))
+    remedy = (
+        "Rename the staged file to a dotted-version requirements name, then re-run intake: "
         + shlex.join(["mv", str(src), str(renamed)])
         + " && "
         + installed_script_command(kanban_root, "intake.sh", "--project", project, str(renamed))
     )
     # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
-    # a BUG-* name off the contract carries no number the claim can take and
-    # is one discovery would reject. Refused before any claim or write.
-    # CENSUS-ANCHOR: write-intake-bug-name-malformed-01
-    raise Refused(format_error_contract(INTAKE_BUG_NAME_MALFORMED, f"intake.sh: refusing {name}: {reason}", remedy))
+    # discovery's requirements scan skips this name on every pass, so the
+    # file would never be planned. Refused before any write.
+    # CENSUS-ANCHOR: write-intake-requirements-name-malformed-01
+    raise Refused(
+        format_error_contract(
+            INTAKE_REQUIREMENTS_NAME_MALFORMED,
+            f"intake.sh: refusing {src.name}: project {project} uses {version_semantics} version semantics, "
+            "so a requirements file is named vX.Y.Z-<slug>.md (a dotted version, a hyphen, then a slug); "
+            "discovery would skip this name on every pass. Nothing was written.",
+            remedy,
+        )
+    )
 
 
 def _refuse_same_defect(src: Path, bugs_dir: Path) -> None:
@@ -1659,7 +1778,7 @@ def _refuse_same_defect(src: Path, bugs_dir: Path) -> None:
     raise SameDefectRefused(INTAKE_BUG_SAME_DEFECT, message, remedy, bug.bug_id)
 
 
-def _refuse_target_version_mismatch(project: str, src: Path, kanban_root: Path | str) -> None:
+def _refuse_target_version_mismatch(project: str, src: Path, kanban_root: Path | str, version_semantics: str) -> None:
     """Refuse a requirements file whose ``## Target Version`` names another version than its file name.
 
     The rule is ``lib.filename_contract.requirements_target``, the one
@@ -1668,8 +1787,12 @@ def _refuse_target_version_mismatch(project: str, src: Path, kanban_root: Path |
     for two.  An absent, empty, placeholder, ``auto`` or ``next-patch``
     section, or the same version, is accepted.  The message names both
     versions; the remedy renames the staged file to the version its section
-    names and re-runs the intake.sh installed under *kanban_root*.  Nothing
-    has been written when this raises.
+    names and re-runs the intake.sh installed under *kanban_root*.  A
+    section written as a version without exactly three numbers (``v0.4``)
+    is refused too on a ``semver`` project -- on any other *version_semantics*
+    it is a label and accepted -- and its remedy sets the section to the
+    name's version (``auto`` when the name carries none) instead of a
+    rename.  Nothing has been written when this raises.
 
     Raises:
         Refused: dual-channel, ``requirements.target_version_mismatch``.
@@ -1679,16 +1802,27 @@ def _refuse_target_version_mismatch(project: str, src: Path, kanban_root: Path |
         text = src.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise IoError(f"deposit_intake: cannot read {src}: {exc}") from exc
-    target = requirements_target(src.name, _task_status.section_value(text, "Target Version"))
+    target = requirements_target(src.name, _task_status.section_value(text, "Target Version", closed_fences=True))
     if target.kind != TARGET_MISMATCH:
         return
-    renamed = src.with_name(renamed_for_target(src.name, target))
-    remedy = (
-        "Rename the staged file to the version its ## Target Version names, then re-run intake: "
-        + shlex.join(["mv", str(src), str(renamed)])
-        + " && "
-        + installed_script_command(kanban_root, "intake.sh", "--project", project, str(renamed))
-    )
+    if not is_three_part_version(target.version):
+        if version_semantics.strip().lower() != "semver":
+            return
+        fix = target_fix(target.name_version)
+        remedy = (
+            f"Set the staged file's ## Target Version to {fix}, then re-run intake: "
+            + target_section_sed(str(src), target.version, fix)
+            + " && "
+            + installed_script_command(kanban_root, "intake.sh", "--project", project, str(src))
+        )
+    else:
+        renamed = src.with_name(renamed_for_target(src.name, target))
+        remedy = (
+            "Rename the staged file to the version its ## Target Version names, then re-run intake: "
+            + shlex.join(["mv", str(src), str(renamed)])
+            + " && "
+            + installed_script_command(kanban_root, "intake.sh", "--project", project, str(renamed))
+        )
     # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
     # the file asks for two versions, and planning either one releases the
     # work under a version the operator did not name. Refused before any write.
@@ -1712,7 +1846,7 @@ def _free_intake_name(name: str, category: str, dirs: list[Path]) -> str:
     A ``PRIORITY-NNNN<rest>`` name keeps its ``<rest>`` (optional date and
     slug) and takes the lowest number from the next free one up whose name
     is free; any other name (a requirements file, or a priority name with no
-    four-digit number) keeps its stem and takes the first free ``-2``,
+    ledger number field) keeps its stem and takes the first free ``-2``,
     ``-3``, ... suffix before ``.md``.
     """
 
@@ -1735,7 +1869,14 @@ def _free_intake_name(name: str, category: str, dirs: list[Path]) -> str:
     return f"{stem}-{counter}{dot}{suffix}"
 
 
-def _refuse_archived_name(project: str, src: Path, dest_dir: Path, category: str, kanban_root: Path | str) -> None:
+def _refuse_archived_name(
+    project: str,
+    src: Path,
+    dest_dir: Path,
+    category: str,
+    kanban_root: Path | str,
+    rename_steps: tuple[Path, tuple[str, ...]] | None = None,
+) -> None:
     """Refuse a PRIORITY-* or requirements file whose name an archived item already holds.
 
     The archive mirrors the live project (``archive/<project>/<category>/``),
@@ -1746,7 +1887,10 @@ def _refuse_archived_name(project: str, src: Path, dest_dir: Path, category: str
     409, as for a live target that exists.  The remedy renames the staged file
     to a name neither the live directory nor the archive holds
     (:func:`_free_intake_name`) and re-runs the intake.sh installed under
-    *kanban_root*.  A *dest_dir* not shaped ``<kanban_root>/projects/<project>/<category>``
+    *kanban_root*; *rename_steps*, when given, is the renamed file and the
+    commands that make it instead (a requirements file on a semver project
+    moves to a free version, since the archived item holds its version).  A
+    *dest_dir* not shaped ``<kanban_root>/projects/<project>/<category>``
     has no archive and is never refused here.  Nothing has been written when
     this raises.
 
@@ -1764,10 +1908,14 @@ def _refuse_archived_name(project: str, src: Path, dest_dir: Path, category: str
     archived = archive_dir / src.name
     if not archived.exists():
         return
-    renamed = src.with_name(_free_intake_name(src.name, category, [dest_dir, archive_dir]))
+    if rename_steps is not None:
+        renamed, steps = rename_steps
+    else:
+        renamed = src.with_name(_free_intake_name(src.name, category, [dest_dir, archive_dir]))
+        steps = (shlex.join(["mv", str(src), str(renamed)]),)
     remedy = (
         "Rename the staged file to a name the project and its archive do not hold, then re-run intake: "
-        + shlex.join(["mv", str(src), str(renamed)])
+        + " && ".join(steps)
         + " && "
         + installed_script_command(kanban_root, "intake.sh", "--project", project, str(renamed))
     )
@@ -1783,6 +1931,218 @@ def _refuse_archived_name(project: str, src: Path, dest_dir: Path, category: str
             f"{src.name}, so a live copy could never be archived. Nothing was written.",
             remedy,
         )
+    )
+
+
+# A requirements file name's version slot, as discovery_compute_next_patch
+# counts one taken: vX.Y.Z-<anything>.md or the bare vX.Y.Z.md.
+_REQUIREMENTS_SLOT_RE = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-.*)?\.md$", re.IGNORECASE)
+
+
+def _requirements_version_holders(dirs: list[Path], own_name: str) -> dict[tuple[int, int, int], Path]:
+    """Map each version a requirements file in *dirs* holds to the first file holding it.
+
+    Every ``*.md`` file directly in each directory counts, whatever its
+    ``## Status``; a file named *own_name* is left out (the no-clobber and
+    archived-name checks own that case).  Directories are read in the order
+    given and names in sorted order, so the live directory's holder is named
+    before the archive's.  A missing or unreadable directory holds nothing.
+    """
+    holders: dict[tuple[int, int, int], Path] = {}
+    for directory in dirs:
+        try:
+            names = sorted(entry.name for entry in directory.iterdir() if entry.is_file())
+        except OSError:
+            continue
+        for name in names:
+            m = _REQUIREMENTS_SLOT_RE.match(name)
+            if m is None or name == own_name:
+                continue
+            holders.setdefault((int(m.group(1)), int(m.group(2)), int(m.group(3))), directory / name)
+    return holders
+
+
+def _target_version_sed(path: Path, old: str, new: str) -> str:
+    """A ``sed -i`` command that rewrites *path*'s ``## Target Version`` value *old* to *new*.
+
+    Only a line inside the section (after its heading, before the next
+    ``##`` heading) that is the version alone -- ``v`` optional, any case,
+    surrounding blanks allowed -- is rewritten, so a remedy that renames a
+    file to a new version keeps the section and the name naming one version.
+    """
+    digits = old.lstrip("vV").replace(".", "\\.")
+    script = (
+        "/^##[[:space:]]+Target[[:space:]]+Version/,/^##[[:space:]]/"
+        f" s/^([[:space:]]*)[vV]?{digits}[[:space:]]*$/\\1{new}/"
+    )
+    return shlex.join(["sed", "-i", "-E", script, str(path)])
+
+
+@dataclasses.dataclass(frozen=True)
+class _RequirementsSlot:
+    """Where a staged requirements file's planned version stands, and where it could go instead.
+
+    Attributes:
+        version:       The planned ``vX.Y.Z``.
+        holder:        Another requirements file (live or archived) whose name
+                       carries that version, or ``None``.
+        last_released: The project's last released version, as resolved.
+        released:      ``True`` when the version is at or below it.
+        active_rc:     The project's Active RC ``vX.Y.Z``, or ``""`` when no
+                       RC is open (``none``, absent, not a version, or a
+                       ``release-state.md`` that cannot be read).
+        below_rc:      ``True`` when an RC is open and the version is at or
+                       below it: once that release ships, discovery never
+                       plans the file.
+        free:          The next free patch version above the planned
+                       version, the last release and the Active RC.
+        renamed:       The staged file renamed to ``free``.
+        steps:         The shell commands that make *renamed* from the staged
+                       file: ``mv``, plus a ``sed -i`` rewriting a dotted
+                       ``## Target Version``.
+    """
+
+    version: str
+    holder: Path | None
+    last_released: str
+    released: bool
+    active_rc: str
+    below_rc: bool
+    free: str
+    renamed: Path
+    steps: tuple[str, ...]
+
+
+def _requirements_slot(ctx: OpsContext, project: str, src: Path, dest_dir: Path) -> _RequirementsSlot | None:
+    """The :class:`_RequirementsSlot` of staged requirements file *src*, or ``None`` when it plans no version.
+
+    The planned version is ``lib.filename_contract.requirements_target`` of
+    the name and ``## Target Version``; an ``auto`` / ``next-patch`` file
+    (discovery assigns its slot) plans none.  Holders are the files in
+    *dest_dir* and the project's archive requirements folder
+    (:func:`_requirements_version_holders`); the last release is
+    ``lib.released_version.last_released_version``, the resolver discovery
+    reads (nothing released reads as ``v0.0.0``); the Active RC is the
+    ``## Active RC`` of the project's ``release-state.md``, read with
+    undecodable bytes replaced, and counts only when it is a version.  The
+    free version follows the slot rule ``discovery_compute_next_patch``
+    uses: one patch above the highest of the planned version, the last
+    release and the Active RC, past every held slot.  Versions are compared
+    with ``lib.semver``.
+
+    Raises:
+        IoError: The staged file cannot be read.
+    """
+    # Imported here, not at module level: the archive package imports this
+    # module (queue-line moves), so a module-level import is circular; the
+    # released-version resolver is only needed for a requirements deposit.
+    from pgai_agent_kanban.archive.layout import archive_layout_for_category_dir
+    from pgai_agent_kanban.cm.read_state_field import read_state_field
+    from pgai_agent_kanban.lib.released_version import last_released_version
+
+    try:
+        text = src.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise IoError(f"deposit_intake: cannot read {src}: {exc}") from exc
+    section = _task_status.section_value(text, "Target Version", closed_fences=True)
+    target = requirements_target(src.name, section)
+    if target.kind == TARGET_NEXT_PATCH or not target.version:
+        return None
+    dirs = [dest_dir]
+    layout = archive_layout_for_category_dir(dest_dir, "requirements")
+    if layout is not None:
+        dirs.append(layout.category_dir("requirements"))
+    holders = _requirements_version_holders(dirs, src.name)
+    wanted = _semver.parse(target.version)
+    last_released = last_released_version(ctx.kanban_root, project)
+    released = _semver.parse_version(last_released) or (0, 0, 0)
+    try:
+        rc_value = read_state_field(str(ctx.project_root(project) / "release-state.md"), "Active RC", errors="replace")
+    except OSError:
+        rc_value = "none"
+    active_rc = _semver.parse_version(rc_value)
+    floor = active_rc if active_rc is not None and _semver.gt(active_rc, released) else released
+    major, minor, patch = wanted if _semver.gt(wanted, floor) else floor
+    patch += 1
+    while (major, minor, patch) in holders:
+        patch += 1
+    free = f"v{major}.{minor}.{patch}"
+    rest = src.name.split("-", 1)[1] if name_version(src.name) else src.name
+    renamed = src.with_name(f"{free}-{rest}")
+    steps = [shlex.join(["mv", str(src), str(renamed)])]
+    tokens = section.split()
+    if tokens and _semver.parse_version(tokens[0]) is not None:
+        steps.append(_target_version_sed(renamed, target.version, free))
+    return _RequirementsSlot(
+        version=target.version,
+        holder=holders.get(wanted),
+        last_released=last_released,
+        released=not _semver.gt(wanted, released),
+        active_rc="v" + ".".join(map(str, active_rc)) if active_rc is not None else "",
+        below_rc=active_rc is not None and not _semver.gt(wanted, active_rc),
+        free=free,
+        renamed=renamed,
+        steps=tuple(steps),
+    )
+
+
+def _refuse_requirements_version_taken(
+    ctx: OpsContext, project: str, src: Path, slot: _RequirementsSlot | None
+) -> None:
+    """Refuse a requirements file planned at a version that is taken, already released or being built.
+
+    *slot* is :func:`_requirements_slot`'s answer for *src* (kinds explicit
+    and from-name; an ``auto`` / ``next-patch`` file has none and is not
+    checked).  It is refused when it is at or below the project's last
+    released version, when another file in the project's
+    ``requirements/`` or its archive requirements folder carries the same
+    version in its name, whatever that file's status, or when an RC is open
+    and the version is at or below the Active RC.
+
+    The message names the last release, the holder or the Active RC, in
+    that order; the remedy renames the staged file to the next free patch
+    version above all of them, rewrites a
+    ``## Target Version`` that names the old version, and re-runs the
+    intake.sh installed under the kanban root.  Nothing has been written
+    when this raises.
+
+    Raises:
+        Refused: dual-channel, ``intake.requirements_version_released`` or
+                 ``intake.requirements_version_taken``.
+    """
+    if slot is None or (slot.holder is None and not slot.released and not slot.below_rc):
+        return
+    remedy = (
+        f"Rename the staged file to the next free version {slot.free}, then re-run intake: "
+        + " && ".join(slot.steps)
+        + " && "
+        + installed_script_command(ctx.kanban_root, "intake.sh", "--project", project, str(slot.renamed))
+    )
+    if slot.released:
+        error = INTAKE_REQUIREMENTS_VERSION_RELEASED
+        why = (
+            f"its version {slot.version} is at or below the last release {slot.last_released}, "
+            "so discovery would never plan it"
+        )
+    elif slot.holder is not None:
+        error = INTAKE_REQUIREMENTS_VERSION_TAKEN
+        why = (
+            f"its version {slot.version} is already held by {slot.holder.name} ({slot.holder}), "
+            "and two requirements files at one version means only one of them is ever planned"
+        )
+    else:
+        error = INTAKE_REQUIREMENTS_VERSION_RELEASED
+        why = (
+            f"its version {slot.version} is at or below the Active RC {slot.active_rc}, "
+            "so discovery would never plan it once that release ships"
+        )
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
+    # a second file at a taken version, or one at or below the last release
+    # or the Active RC, is never planned and can be promoted at release close in place of the
+    # file the release was planned from. Refused before any write.
+    # CENSUS-ANCHOR: write-intake-requirements-version-taken-01
+    raise Refused(
+        format_error_contract(error, f"intake.sh: refusing {src.name}: {why}. Nothing was written.", remedy)
     )
 
 
@@ -1834,8 +2194,13 @@ def _deposit_bug(src: Path, bugs_dir: Path) -> Path:
     """
     name = src.name
     original_stem = name[: -len(".md")]
-    number = int(name[len("BUG-") : len("BUG-NNNN")])
-    slug = name[len("BUG-NNNN-") : -len(".md")]
+    # The name passed the ledger filename contract, so it starts with a
+    # number field: four digits, or five or six from BUG-NNNN 10000 up.
+    number_match = _ledger_taken_re("BUG").match(name)
+    if number_match is None:
+        raise OpsError(f"deposit_intake: {name} carries no BUG number")
+    number = int(number_match.group(1))
+    slug = name[number_match.end(1) + 1 : -len(".md")]
     # Imported here, not at module level: lib.bug_filing imports
     # task_status, which imports this package while it initialises.
     from pgai_agent_kanban.lib.bug_filing import import_bug_scanner
@@ -1898,7 +2263,8 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
     """Copy a staged intake file into the correct project intake directory.
 
     Routes purely by the basename of ``file_path`` (case-sensitive prefix
-    match).  It does not validate file contents or check headings; content
+    match), refusing every name discovery's filename checks would reject.
+    It does not validate file contents or check headings; content
     validation is the discovery pipeline's responsibility.  A BUG-* draft's
     body is read only for the same-defect check below, and a requirements
     file's only for its ``## Target Version``.  A BUG-* draft
@@ -1946,14 +2312,42 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
         - The claim's lock (``.claim-NNNN.lock``) is removed on every path
           and the claim is recorded in ``bugs/.bug-claims.log``.
 
+    PRIORITY-* files:
+        - The name must pass the ledger filename contract
+          (``PRIORITY-NNNN[-YYYYMMDD]-<slug>.md``, lower-case kebab slug),
+          the check discovery applies; otherwise it is refused dual-channel
+          (``intake.priority_filename_malformed``) before anything is
+          written.
+
     Requirements files:
+        - The name must pass ``lib.filename_contract.filename_semantics_eligible``
+          for the project's ``version_semantics`` (its workflow type's,
+          ``semver`` when unreadable) -- the one rule discovery's
+          requirements scan applies: ``vX.Y.Z-<slug>.md`` on a ``semver``
+          project, any ``v<digit>...md`` name on a ``label`` one.
+          Otherwise it is refused dual-channel
+          (``intake.requirements_filename_malformed``) before anything is
+          written.
         - A ``vX.Y.Z-<slug>.md`` name carries the target version.  A
           ``## Target Version`` naming a different dotted version is
           refused dual-channel (``requirements.target_version_mismatch``),
           naming both versions, before anything is written
           (``lib.filename_contract.requirements_target``, the rule
-          discovery applies).  An absent, empty or placeholder section,
-          ``auto`` or ``next-patch`` is deposited as written.
+          discovery applies).  On a ``semver`` project a section written as
+          a version without exactly three numbers (``v0.4``) is refused the
+          same way, naming the value.  An absent, empty or placeholder
+          section, ``auto`` or ``next-patch`` is deposited as written.
+        - On a ``semver`` project, a planned version (explicit or from the
+          name; ``auto`` / ``next-patch`` is not checked) at or below the
+          last release, or at or below the Active RC while an RC is open,
+          is refused (``intake.requirements_version_released``), and one
+          another file in ``requirements/`` or the archive requirements
+          folder already carries in its name, whatever its status, is
+          refused (``intake.requirements_version_taken``), all dual-channel
+          and before anything is written; the remedy renames the file to
+          the next free patch version above the last release, the Active
+          RC and every held slot.  Files
+          already in ``requirements/`` are never re-checked.
 
     PRIORITY-* and requirements deposits are no-clobber: a target that
     exists at the pre-check, or appears before placement, is left intact
@@ -1990,10 +2384,12 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
                    missing or not a regular file, or the destination
                    directory does not exist.
         Refused:   If the basename is not a bare file name, does not
-                   match any known intake prefix, is a BUG-* name that
-                   fails the ledger filename contract, or is a requirements
-                   file whose ``## Target Version`` names a different
-                   version than its file name.  Nothing is copied.
+                   match any known intake prefix, is a BUG-* or PRIORITY-*
+                   name that fails the ledger filename contract, or is a
+                   requirements file whose name discovery would skip, whose
+                   ``## Target Version`` names a different version than its
+                   file name, or whose version is taken or already
+                   released.  Nothing is copied.
         SameDefectRefused:
                    If a BUG-* draft reports the same defect as a live bug,
                    or is a copy of a closed bug's file (a Refused; exit
@@ -2029,20 +2425,35 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
 
     # --- BUG-*: contract-checked name, atomically claimed number ---
     if dest_subdir == "bugs":
-        _refuse_malformed_bug_name(project, src, dest_dir, ctx.kanban_root)
+        _refuse_malformed_ledger_name(project, src, dest_dir, "BUG", ctx.kanban_root)
         _refuse_same_defect(src, dest_dir)
         return _deposit_bug(src, dest_dir)
 
-    # --- requirements: the section and the file name name one version ---
+    # --- PRIORITY-*: the ledger filename contract discovery applies ---
+    if dest_subdir == "priority":
+        _refuse_malformed_ledger_name(project, src, dest_dir, "PRIORITY", ctx.kanban_root)
+
+    # --- requirements: a name discovery plans, naming one version ---
+    version_semantics = ""
     if dest_subdir == "requirements":
-        _refuse_target_version_mismatch(project, src, ctx.kanban_root)
+        version_semantics = _project_version_semantics(ctx, project)
+        _refuse_malformed_requirements_name(project, src, version_semantics, ctx.kanban_root)
+        _refuse_target_version_mismatch(project, src, ctx.kanban_root, version_semantics)
 
     target = dest_dir / basename
 
     # --- Guard: no clobber, in the live directory and in the archive ---
     if target.exists():
         raise OpsError(f"deposit_intake: target already exists (no clobber): {target}")
-    _refuse_archived_name(project, src, dest_dir, dest_subdir, ctx.kanban_root)
+    semver_requirements = version_semantics.strip().lower() == "semver"
+    slot = _requirements_slot(ctx, project, src, dest_dir) if semver_requirements else None
+    _refuse_archived_name(
+        project, src, dest_dir, dest_subdir, ctx.kanban_root, (slot.renamed, slot.steps) if slot else None
+    )
+
+    # --- requirements: a version no other file holds, above the last release ---
+    if semver_requirements:
+        _refuse_requirements_version_taken(ctx, project, src, slot)
 
     # --- Atomic copy: mktemp in dest dir → copy → chmod 644 → link → unlink ---
     # Using mktemp in the destination directory guarantees same-filesystem
@@ -2134,7 +2545,12 @@ def close_item(
         way.  Either way ## Blockers is cleared to "none" and ## Needs Human
         to "no", the agent queue marker flips to [x], and the task's open
         block on the blocked ledger is closed, class any (best-effort; see
-        "Blocked ledger" in the module docstring).
+        "Blocked ledger" in the module docstring).  A DONE close also writes
+        the task's finalize record (``logs/finalize.record``), so the wake's
+        sweep accepts the operator's DONE instead of running the completion
+        gate over it; a record that already reads ``final_state=DONE`` is
+        left as it is, so closing a task already closed DONE writes nothing
+        there; a failed write is one stderr warning.
 
     For INTAKE ITEMS (bug/priority/requirement):
         Sets ## Status to ``state`` (one of ``CLOSED_STATES``:
@@ -2215,6 +2631,7 @@ def close_item(
             return task_state
 
         _write_task_terminal_state(status_file, task_state, "close_item", note=note)
+        _write_close_finalize_record(task_dir)
         _close_task_block(ctx, project, result.path.name, _BLOCK_CLASS_ANY, "done")
 
         marker_file = _get_marker_file(ctx.project_root(project), result.item_type, result.path)
@@ -2323,8 +2740,10 @@ def _check_duplicate_pointer(ctx: OpsContext, project: str, key: str, item_path:
 def _close_inbox_entries_for(ctx: OpsContext, project: str, item_path: Path) -> None:
     """Close every open operator-inbox entry whose Source names *item_path*.
 
-    Called when a needs-operator item is closed: its question no longer
-    needs an answer.  The inbox is written only through overwatch.inbox.
+    Called when a needs-operator item is closed, reset or deleted: its
+    question no longer needs an answer.  Entries are matched to the item through its
+    file, so a caller that removes the file calls this first.  The inbox is
+    written only through overwatch.inbox.
     """
     # Imported here: overwatch.inbox imports this package.
     from pgai_agent_kanban.overwatch import inbox as _inbox
@@ -2335,11 +2754,12 @@ def _close_inbox_entries_for(ctx: OpsContext, project: str, item_path: Path) -> 
             if found is not None and found.path.resolve() == item_path.resolve():
                 _inbox.close_entry(ctx, project, entry.entry_id)
     except OpsError as exc:
-        # CONVERT: the item is closed either way; a question left open in
-        # the inbox is clutter the operator can close by hand, not damage.
+        # CONVERT: the item no longer waits on an answer either way; a
+        # question left open in the inbox is clutter the operator can close
+        # by hand, not damage.
         print(
-            f"close_item: WARNING: {item_path.stem} is closed but its open operator-inbox "
-            f"entries were not all closed: {exc}",
+            f"ops: WARNING: {item_path.stem} no longer waits on an operator's answer but its open "
+            f"operator-inbox entries were not all closed: {exc}",
             file=sys.stderr,
         )
 
@@ -2538,7 +2958,9 @@ def set_needs_operator(
     current = _canonical_state(result.state)
     previous = result.state.strip()
     if current != NEEDS_OPERATOR_STATE:
-        _set_sections_or_raise(result.path, {"Status": NEEDS_OPERATOR_STATE}, "set_needs_operator")
+        _set_sections_or_raise(
+            result.path, {"Status": NEEDS_OPERATOR_STATE}, "set_needs_operator", closed_fences=True
+        )
 
     try:
         return _inbox.write_entry(
@@ -2555,7 +2977,7 @@ def set_needs_operator(
         )
     except OpsError:
         if current != NEEDS_OPERATOR_STATE:
-            _set_sections_or_raise(result.path, {"Status": previous}, "set_needs_operator")
+            _set_sections_or_raise(result.path, {"Status": previous}, "set_needs_operator", closed_fences=True)
         raise
 
 
@@ -2577,7 +2999,7 @@ def reopen_needs_operator_item(ctx: OpsContext, project: str, source: str) -> Pa
     found = _intake_item_for_source(ctx, project, source)
     if found is None or _canonical_state(found.state) != NEEDS_OPERATOR_STATE:
         return None
-    _set_sections_or_raise(found.path, {"Status": OPEN_STATE}, "reopen_needs_operator_item")
+    _set_sections_or_raise(found.path, {"Status": OPEN_STATE}, "reopen_needs_operator_item", closed_fences=True)
     set_marker(
         _get_marker_file(ctx.project_root(project), found.item_type, found.path),
         _get_item_key_in_marker(found.item_type, found.path),
@@ -2602,7 +3024,7 @@ def recorded_operator_answers(item_path: Path) -> list[str]:
         text = item_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    return _task_status.section_lines(text, OPERATOR_ANSWERS_HEADING)
+    return _task_status.section_lines(text, OPERATOR_ANSWERS_HEADING, closed_fences=True)
 
 
 def record_operator_answer(
@@ -2633,6 +3055,7 @@ def record_operator_answer(
         {OPERATOR_ANSWERS_HEADING: "\n".join(lines)},
         "record_operator_answer",
         insert_after="Status",
+        closed_fences=True,
     )
     return found.path
 
@@ -2764,7 +3187,7 @@ def ride_along_item(ctx: OpsContext, project: str, key: str, requirement: Path |
         )
 
     try:
-        text = requirement_path.read_text(encoding="utf-8")
+        text = requirement_path.read_text(encoding="utf-8", errors="surrogateescape")
     except OSError as exc:
         raise IoError(f"ride_along_item: cannot read {requirement_path}: {exc}") from exc
     listed = result.path.name in _listed_names(text)
@@ -2781,17 +3204,20 @@ def ride_along_item(ctx: OpsContext, project: str, key: str, requirement: Path |
 
     if not listed:
         line = ride_along_listing_line(result.path)
-        body = _task_status.read_section(text, _RIDE_ALONG_HEADING, end_at_subheading=True)
+        body = _task_status.read_section(text, _RIDE_ALONG_HEADING, end_at_subheading=True, closed_fences=True)
         if body is None:
             new_text = f"{text.rstrip()}\n\n## {_RIDE_ALONG_HEADING}\n\n{line}\n"
         else:
             new_text = _task_status.replace_section(
-                text, _RIDE_ALONG_HEADING, f"{body.strip()}\n{line}" if body.strip() else line
+                text,
+                _RIDE_ALONG_HEADING,
+                f"{body.strip()}\n{line}" if body.strip() else line,
+                closed_fences=True,
             )
         _write_or_raise_io(requirement_path, new_text)
 
     if current != RUNNING_STATE:
-        _set_sections_or_raise(result.path, {"Status": RUNNING_STATE}, "ride_along_item")
+        _set_sections_or_raise(result.path, {"Status": RUNNING_STATE}, "ride_along_item", closed_fences=True)
     set_marker(
         _get_marker_file(project_root, result.item_type, result.path),
         _get_item_key_in_marker(result.item_type, result.path),
@@ -2906,8 +3332,30 @@ def delete_item(
         which reads as "wont-do" (any case; ``lib.terminal_states.is_terminal``).
         Pass ``force=True`` to override the guard unconditionally.
 
-    The guard exists because delete is irreversible: deleting an in-flight
-    task causes data loss with no recovery path.
+    The guard exists because deleting an in-flight item ends its work.
+
+    A task is taken off the board, not destroyed: its folder moves to the
+    project's archive (``archive.apply.archive_deleted_task``, restored with
+    ``archive.sh --restore``), which keeps its queue line marked ``[x]``,
+    and its live queue line is removed. The archived
+    folder is the record that the task was finished, so the tasks that wait
+    on it are released and the release close still counts the items it
+    fixed. A task that was not finished (only with *force*) is retired
+    first: its ``## State`` becomes ``WONT-DO`` (the section is added when
+    absent), so it claims no item as fixed. When the move fails the folder,
+    its state and its queue line stay as they were.
+
+    An intake file is removed; it is not archived. A bug or priority that
+    waited on an operator's answer has its open inbox entries closed first,
+    as ``close_item`` closes them. A requirement whose listed items are
+    ``running`` names them on stderr before it is removed; their status
+    stays as it is.
+
+    A delete that stopped after it moved the task's folder (its queue line
+    is still live) is finished by running it again with the same key: the
+    task is found in the archive, its queue line is removed and the
+    archived task is returned. A key whose task is in the archive and has
+    no live line is refused as one that names nothing.
 
     Deleting a task closes its open block on the blocked ledger with class
     human, reason_code ``delete``; best-effort, and a task with no open
@@ -2936,12 +3384,18 @@ def delete_item(
                    first-match notice.
         Refused:   If the guard rejects deletion (state is not terminal and
                    force is False).
-        IoError:   If the filesystem deletion fails.
+        IoError:   If the task cannot be moved to the archive, or the
+                   intake file cannot be removed.
     """
     try:
         result = resolve_item(ctx, project, key)
     except Ambiguous as exc:
         raise _ambiguous_write_refusal("delete_item", "delete", "nothing was deleted", key, exc) from exc
+    except NotFound:
+        finished = _finish_interrupted_delete(ctx, project, key, dry_run)
+        if finished is None:
+            raise
+        return finished
 
     # --- Terminal-state guard ---
     # Routes through the shared predicate from lib.terminal_states so the
@@ -2964,16 +3418,27 @@ def delete_item(
     marker_file = _get_marker_file(project_root, result.item_type, result.path)
     marker_key = _get_item_key_in_marker(result.item_type, result.path)
 
-    # --- Delete the item ---
-    try:
-        if result.item_type == "task":
-            import shutil as _shutil
+    # --- Archive the task, or remove the intake file ---
+    if result.item_type == "task":
+        _archive_task_for_delete(ctx, project, result)
+    else:
+        if _canonical_state(result.state) == NEEDS_OPERATOR_STATE:
+            _close_inbox_entries_for(ctx, project, result.path)
+        if result.item_type == "requirement":
+            # Imported here, as the other lib readers in this module are.
+            from pgai_agent_kanban.lib.bundle_items import running_items
 
-            _shutil.rmtree(result.path)
-        else:
+            left = [Path(name).stem for name in running_items(result.path)]
+            if left:
+                print(
+                    f"delete_item: {result.path.name} lists {len(left)} item(s) it leaves at running "
+                    f"with no bundle: {', '.join(left)}",
+                    file=sys.stderr,
+                )
+        try:
             result.path.unlink()
-    except OSError as exc:
-        raise IoError(f"delete_item: failed to remove {result.item_type} {result.path}: {exc}") from exc
+        except OSError as exc:
+            raise IoError(f"delete_item: failed to remove {result.item_type} {result.path}: {exc}") from exc
 
     # --- Remove marker line from the queue/backlog file ---
     if result.item_type == "task":
@@ -2984,6 +3449,75 @@ def delete_item(
     else:
         remove_marker(marker_file, marker_key, ignore_case=True)
     return result
+
+
+def _finish_interrupted_delete(ctx: OpsContext, project: str, key: str, dry_run: bool) -> ResolveResult | None:
+    """Remove the queue line a delete left behind when it stopped after moving the task.
+
+    Called when *key* names nothing live. When it names a task in the
+    project's archive and the live queue still holds a line for it, that
+    line is removed (nothing with *dry_run*) and the task's open block on
+    the blocked ledger is closed, as the delete would have done, and the
+    archived task is returned. Anything else returns ``None``, so the
+    caller raises the live search's ``NotFound``: a key that names nothing,
+    or a deleted task whose line is already gone.
+    """
+    try:
+        archived = resolve_item(ctx, project, key, include_archive=True)
+    except OpsError:
+        return None
+    if archived.item_type != "task" or not archived.archived:
+        return None
+    marker_file = _get_marker_file(ctx.project_root(project), "task", archived.path)
+    marker_key = archived.path.name
+    if not queue_markers(marker_file, marker_key):
+        return None
+    if dry_run:
+        return archived
+    remove_marker(marker_file, marker_key)
+    _close_task_block(ctx, project, marker_key, _BLOCK_CLASS_HUMAN, "delete")
+    print(
+        f"delete_item: task {marker_key} is already in the archive at {archived.path}; "
+        f"removed its queue line from {marker_file}",
+        file=sys.stderr,
+    )
+    return archived
+
+
+def _archive_task_for_delete(ctx: OpsContext, project: str, result: ResolveResult) -> None:
+    """Retire an unfinished task, then move its folder to the project's archive.
+
+    The ``## State`` of a task that is not terminal becomes ``WONT-DO``
+    before the move; when the move fails, status.md is written back as it
+    was and ``IoError`` is raised, so the folder is still live and unchanged.
+    """
+    # Imported here: archive.apply imports this module.
+    from pgai_agent_kanban.archive.apply import archive_deleted_task
+    from pgai_agent_kanban.archive.move import ArchiveMoveError
+
+    status_file = result.path / "status.md"
+    original: str | None = None
+    if not _is_terminal_state(result.state):
+        try:
+            original = status_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise IoError(f"delete_item: failed to read {status_file}: {exc}") from exc
+        retired = _task_status.upsert_section(original, "State", "WONT-DO")
+        for heading, value in (("Blockers", "none"), ("Needs Human", "no")):
+            if _task_status.read_section(retired, heading) is not None:
+                retired = _task_status.replace_section(retired, heading, value)
+        _write_or_raise_io(status_file, retired)
+
+    try:
+        archive_deleted_task(project, result.path, kanban_root=ctx.kanban_root)
+    except (ArchiveMoveError, OSError) as exc:
+        if original is not None:
+            with contextlib.suppress(IoError):
+                _write_or_raise_io(status_file, original)
+        cause = getattr(exc, "message", None) or str(exc)
+        raise IoError(
+            f"delete_item: task {result.path.name} was not deleted: moving it to the archive failed: {cause}"
+        ) from exc
 
 
 def _ambiguous_write_refusal(op: str, verb: str, outcome: str, key: str, exc: Ambiguous) -> Ambiguous:
@@ -3032,7 +3566,8 @@ def reset_item(
     """Reset a task or intake item to a re-pickable state.
 
     DESIGN PHILOSOPHY: operator power tool — assumes intent, refuses only
-    filesystem races (WORKING state), warns-and-proceeds on everything else.
+    filesystem races (WORKING state, a stale worktree without force,
+    ambiguous key), warns-and-proceeds on everything else.
     No confirmation prompts; the call is the confirmation.
 
     RESET MEANS AMNESIA for agent tasks:
@@ -3054,7 +3589,12 @@ def reset_item(
           human, reason_code ``reset`` (a human released it); best-effort.
         - Clears artifacts/ (unless keep_artifacts=True) and the task's
           logs/ directory (logs/progress.log survives when the feature
-          branch is kept).
+          branch is kept).  A saved patch of uncommitted work in
+          artifacts/block-evidence/ survives unless discard_branch, and the
+          regenerated status.md names it.  The journal of a plan run that
+          never finished (``.materializing.<hash>`` without its
+          ``.materialized.<hash>``) survives too: the next plan of the
+          version reads it to replace the tickets that run left.
         - Flips the agent queue marker to [ ] in <agent>_backlog.md.
         - Deletes feature/<task-id> branch from the project dev tree (if
           configured in project.cfg) when every commit on it is on another
@@ -3066,10 +3606,19 @@ def reset_item(
 
     For INTAKE ITEMS (bug/priority/requirement):
         - Resets ## Status to "open".
-        - Flips the backlog marker to [ ] in the appropriate backlog file.
+        - For a bug or priority, empties a ``## Fixed In`` that holds a
+          version, in the same write (the heading stays).
+        - For a bug or priority that was ``needs-operator``, closes its open
+          operator-inbox entries, as closing it does (best-effort; a failure
+          is one stderr warning).
+        - For a bug or priority, flips the backlog marker to [ ] in the
+          appropriate backlog file; a requirement's reset touches no queue file.
         - For requirements additionally: clears the PM materializer's
           .materialized.* hash-marker from the PM task's artifacts directory.
         - Warns and proceeds when ## Status is "running" (bundle may be in flight).
+          When a bundle of the version under ``## Active RC`` lists a running
+          bug or priority, one more stderr line names that release and says
+          it goes on and the item stays open when it ships.
 
     Args:
         ctx:            OpsContext carrying the kanban root path.
@@ -3077,16 +3626,21 @@ def reset_item(
         key:            Task folder name, intake file base name, or key prefix.
         keep_artifacts: When True, preserve artifacts/ for agent task resets.
                         Logs are always cleared.  Ignored for intake resets.
-        force:          When True, perform stale-worktree cleanup (git worktree
-                        remove --force, git worktree prune, rm -rf of the on-disk
-                        path if still present, feature-branch deletion) before
-                        proceeding to the normal reset.  Without force, a detected
+        force:          When True, perform stale-worktree cleanup (save the
+                        worktree's uncommitted changes to
+                        artifacts/block-evidence/ unless discard_branch, git
+                        worktree remove --force, git worktree prune, rm -rf of
+                        the on-disk path if still present) before proceeding to
+                        the normal reset, whose own step keeps or deletes the
+                        feature branch.  Without force, a detected
                         stale worktree causes a Refused error and non-zero exit
                         with the removal recipe printed to stderr.
         discard_branch: When True, an agent task's feature branch holding
                         unmerged commits is force-deleted ("discarding N
                         commits at <hash>") instead of kept for the next
-                        dispatch to resume from.  Ignored for intake resets.
+                        dispatch to resume from, and a saved patch of
+                        uncommitted work is deleted with the rest of
+                        artifacts/.  Ignored for intake resets.
 
     Raises:
         OpsError:     If the project root is missing or an argument is invalid.
@@ -3120,20 +3674,35 @@ def reset_item(
             force=force,
             discard_branch=discard_branch,
         )
-    elif result.item_type == "bug":
+    elif result.item_type in ("bug", "priority"):
         _reset_intake_item(
             item_path=result.path,
             current_status=result.state,
             backlog_file=_get_marker_file(project_root, result.item_type, result.path),
             item_key=_get_item_key_in_marker(result.item_type, result.path),
         )
-    elif result.item_type == "priority":
-        _reset_intake_item(
-            item_path=result.path,
-            current_status=result.state,
-            backlog_file=_get_marker_file(project_root, result.item_type, result.path),
-            item_key=_get_item_key_in_marker(result.item_type, result.path),
-        )
+        if _canonical_state(result.state) == NEEDS_OPERATOR_STATE:
+            _close_inbox_entries_for(ctx, project, result.path)
+        if result.state == "running":
+            # The release that bundles the item goes on, and its close moves only running items to done.
+            # Imported here, as the other lib and cm readers above are.
+            from pgai_agent_kanban.cm.read_state_field import read_state_field
+            from pgai_agent_kanban.lib.bundle_items import is_superseded_name, listing_bundles
+
+            try:
+                active = read_state_field(str(ctx.release_state_path(project)), "Active RC", errors="replace")
+            except OSError:
+                active = "none"
+            listing = listing_bundles(ctx.requirements_dir(project)).get(result.path.name, [])
+            if _semver.parse_version(active) is not None and any(
+                bundle.path.name.startswith(f"{active}-") and not is_superseded_name(bundle.path.name)
+                for bundle in listing
+            ):
+                print(
+                    f"  The open release {active} bundles this item and goes on; when {active} ships, "
+                    f"{result.path.stem} stays open.",
+                    file=sys.stderr,
+                )
     elif result.item_type == "requirement":
         pm_task_id = _read_md_field(result.path, "PM Task")
         # Fresh-decompose recipe: set ## Status to 'open' and clear ## PM Task
@@ -3176,18 +3745,22 @@ def _reset_agent_task(
     Refuses if current_state is WORKING.  Then checks for a stale worktree:
     - Without force: prints the detection summary and the exact three-command
       removal recipe to stderr, then raises Refused (exit 2).
-    - With force: performs cleanup (git worktree remove --force, git worktree
-      prune, rm -rf of the on-disk path if still present, feature-branch
-      deletion) narrating each step to stderr.  Raises MountPinned (exit 4)
+    - With force: performs cleanup (puts the commits only the worktree's
+      detached HEAD reaches on the feature branch, or counts them under
+      discard_branch; saves the worktree's uncommitted changes
+      to artifacts/block-evidence/ unless discard_branch, git worktree remove
+      --force, git worktree prune, rm -rf of the on-disk path if still
+      present) narrating each step to stderr; it touches no branch.  Raises MountPinned (exit 4)
       if the path is an active mount target.  On success, falls through to the
       normal amnesia procedure.
     - When no stale state: force and bare behave identically; no worktree
       cleanup narration; normal reset proceeds.
 
     After any stale-worktree handling: regenerates status.md, closes the
-    task's open blocked-ledger block (class human), clears artifacts/ and
-    logs/, flips the queue marker, deletes the feature branch,
-    runs git worktree prune, and appends to the reset log.
+    task's open blocked-ledger block (class human), clears artifacts/ (all
+    but the journal of a plan run that never finished, which the next plan
+    of the version reads) and logs/, flips the queue marker, deletes the
+    feature branch, runs git worktree prune, and appends to the reset log.
 
     A feature branch holding commits no other branch has is kept instead of
     deleted (unless discard_branch): the regenerated status.md then carries
@@ -3213,6 +3786,10 @@ def _reset_agent_task(
         Refused:      If current_state is "WORKING", or if a stale worktree
                       exists and force is False.
         MountPinned:  If force is True and the stale on-disk path is mount-pinned.
+        OpsError:     If force is True and the worktree's uncommitted changes
+                      cannot all be saved, or the commits only its detached
+                      HEAD reaches cannot be put on a branch (nothing is
+                      removed or reset).
         IoError:      If the status.md write or directory-clear fails.
     """
     # --- GUARD: refuse on WORKING (filesystem race) ---
@@ -3233,12 +3810,13 @@ def _reset_agent_task(
         # A prefix pp_branch_prefix refuses reads as none, as an unreadable project.cfg does.
         branch_prefix = ""
     feature_branch = f"{branch_prefix}feature/{task_id}"
-    # Branches the stale-worktree cleanup already deleted or kept; Step 4
-    # does not handle them a second time.
-    handled_branches: dict[str, str] = {}
     if dev_tree is not None and dev_tree.is_dir():
         stale_wt = _detect_stale_worktree(dev_tree, task_id, branch_prefix, project, kanban_root)
-        if stale_wt.registration_exists or stale_wt.path_exists:
+        # A worktree an earlier forced reset renamed and was stopped before it deleted: it was saved.
+        removed_left = (
+            force and stale_wt.worktree_path is not None and os.path.lexists(f"{stale_wt.worktree_path}.removed")
+        )
+        if stale_wt.registration_exists or stale_wt.path_exists or removed_left:
             if not force:
                 # Warn path: print diagnostic + recipe to stderr, then refuse.
                 _warn_stale_worktree(task_id, stale_wt, dev_tree)
@@ -3249,9 +3827,12 @@ def _reset_agent_task(
                 )
             else:
                 # Force path: perform cleanup with narration, then fall through.
-                handled_branches = _cleanup_stale_worktree(
-                    dev_tree, task_id, stale_wt, branch_prefix, discard_branch=discard_branch
-                )
+                # Commits only the worktree's detached HEAD reaches go on the
+                # feature branch first, so the kept-branch test below sees them.
+                if stale_wt.path_exists and stale_wt.worktree_path is not None:
+                    _keep_detached_commits_for_reset(task_id, stale_wt.worktree_path, feature_branch, discard_branch)
+                save_to = None if discard_branch else task_dir / "artifacts" / _BLOCK_EVIDENCE_DIR_NAME
+                _cleanup_stale_worktree(dev_tree, task_id, stale_wt, save_to)
 
     # --- Committed work decides what the reset keeps ---
     # A feature branch holding commits no other branch has is kept unless the
@@ -3260,21 +3841,33 @@ def _reset_agent_task(
     if not discard_branch and dev_tree is not None and dev_tree.is_dir():
         kept_branch = _unmerged_branch_commits(dev_tree, feature_branch)
 
+    # --- A saved patch of uncommitted work is kept like unmerged commits ---
+    # It is the only copy of that work; --discard-branch deletes it with the
+    # rest of artifacts/, and --keep-artifacts keeps everything anyway.
+    artifacts_dir = task_dir / "artifacts"
+    evidence_dir = artifacts_dir / _BLOCK_EVIDENCE_DIR_NAME
+    saved_patch = _saved_patch_files(evidence_dir)
+    keep_patch = bool(saved_patch) and (keep_artifacts or not discard_branch)
+
     # --- Read Participant and Role from README.md ---
     readme = task_dir / "README.md"
     participant = "Claude"
     role = task_id.split("-")[0]
     if readme.is_file():
-        participant_from_readme = _read_md_field(readme, "Owner") or _read_md_field(readme, "Participant")
+        participant_from_readme = _read_md_field(readme, "Owner", skip_code_blocks=False) or _read_md_field(
+            readme, "Participant", skip_code_blocks=False
+        )
         if participant_from_readme:
             participant = participant_from_readme
-        role_from_readme = _read_md_field(readme, "Role")
+        role_from_readme = _read_md_field(readme, "Role", skip_code_blocks=False)
         if role_from_readme:
             role = role_from_readme
 
     # --- Step 1: Regenerate status.md (amnesia guarantee) ---
     status_file = task_dir / "status.md"
     fresh_status = _generate_status_md(task_id, participant, role)
+    if keep_patch:
+        fresh_status = _status_naming_saved_patch(fresh_status, saved_patch)
     if kept_branch is not None:
         # The wake-owned section the worktree stage reads for a task with no
         # Block Record: 'branch' attaches the existing feature branch.
@@ -3286,11 +3879,21 @@ def _reset_agent_task(
     _close_task_block(ctx, project, task_id, _BLOCK_CLASS_HUMAN, "reset")
 
     # --- Step 2: Clear artifacts/ and task logs/ ---
-    artifacts_dir = task_dir / "artifacts"
+    # A saved patch (artifacts/block-evidence/dirty*.patch with its lists and
+    # hashes) survives unless the operator discards it with --discard-branch.
     task_logs_dir = task_dir / "logs"
 
+    # The journal of a plan run that stopped before its receipt is the only
+    # list of the tickets it wrote; the next plan of the version reads it to
+    # replace them, so it survives the reset as well.
     if not keep_artifacts:
-        _clear_directory_contents(artifacts_dir)
+        journals = _unfinished_run_journals(artifacts_dir)
+        if keep_patch:
+            _clear_directory_contents(artifacts_dir, keep=(_BLOCK_EVIDENCE_DIR_NAME, *journals))
+            _clear_directory_contents(evidence_dir, keep=saved_patch)
+        else:
+            _clear_directory_contents(artifacts_dir, keep=journals)
+        _report_saved_patch(saved_patch, kept=keep_patch)
 
     if kept_branch is None:
         _clear_directory_contents(task_logs_dir)
@@ -3310,8 +3913,7 @@ def _reset_agent_task(
     # An unmerged branch is kept here (its tip and count printed) unless the
     # operator passed discard_branch.
     if dev_tree is not None and dev_tree.is_dir():
-        if feature_branch not in handled_branches:
-            _git_delete_feature_branch(dev_tree, feature_branch, branch_prefix, discard_unmerged=discard_branch)
+        _git_delete_feature_branch(dev_tree, feature_branch, branch_prefix, discard_unmerged=discard_branch)
         _git_worktree_prune(dev_tree)
 
     # --- Step 5: Log to ops reset record ---
@@ -3348,6 +3950,11 @@ def _reset_intake_item_status_only(item_path: Path, current_status: str) -> None
     """Reset an intake item's ## Status to 'open' without touching any marker file.
 
     A file with no ## Status section gets one (:func:`_write_intake_status`).
+    A ``## Fixed In`` section that holds a version has its body emptied in
+    the same write, its heading kept: an open item has no release that fixed
+    it, and the release that closes it again stamps its own version there.
+    A file with no value there gets no such section, and every other section
+    is left as it was.
 
     Args:
         item_path:      Path to the intake .md file.
@@ -3367,7 +3974,10 @@ def _reset_intake_item_status_only(item_path: Path, current_status: str) -> None
             file=_sys.stderr,
         )
 
-    _write_intake_status(item_path, {"Status": "open"}, "reset_item")
+    updates = {"Status": "open"}
+    if _read_md_field(item_path, "Fixed In"):
+        updates["Fixed In"] = ""
+    _write_intake_status(item_path, updates, "reset_item")
 
 
 def _write_requirement_reset(item_path: Path, current_status: str) -> None:
@@ -3378,16 +3988,25 @@ def _write_requirement_reset(item_path: Path, current_status: str) -> None:
     mints a new decompose ticket on the next tick.  pm_backlog.md is never
     touched by this function.
 
+    Both bodies are written through the shared section writer
+    (``task_status.replace_section`` inside ``rewrite_status_file``), as
+    :func:`_write_intake_status` writes a bug or priority: only the two
+    section bodies change, an empty section is filled in place without
+    touching the heading after it, and every heading form a bug or priority
+    reset reads (any letter case, extra spaces, a trailing space, an inline
+    ``: value``) is accepted.  A file with no ## Status section gets one
+    holding ``open`` (:func:`_with_status_section`); a file with no
+    ## PM Task section does not gain one.
+
     Args:
         item_path:      Path to the requirement .md file.
         current_status: Current ## Status value (for the running-state warning).
 
-    A file with no ## Status section gets one holding ``open``
-    (:func:`_with_status_section`).
+    A byte that is not UTF-8 in the file is written back as it was
+    (:func:`_rewrite_keeping_bytes`).
 
     Raises:
-        OpsError: If the file cannot be read, or its ## Status heading
-                  carries no value line.
+        OpsError: If the file cannot be read (nothing is written).
         IoError:  If the atomic write fails.
     """
     if current_status == "running":
@@ -3400,40 +4019,18 @@ def _write_requirement_reset(item_path: Path, current_status: str) -> None:
             file=_sys.stderr,
         )
 
-    try:
-        text = item_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise OpsError(f"reset_item: failed to read {item_path}: {exc}") from exc
-
-    if _task_status.read_section(text, "Status") is None:
+    def _transform(text: str) -> str:
         # A requirement filed without the heading reads as open to discovery;
         # the reset writes it so the file says so.
-        new_text, n_status = _with_status_section(text, "open"), 1
-    else:
-        new_text, n_status = re.subn(
-            r"(## Status\n(?:[ \t]*\n)*)([^\n]+)",
-            lambda m: m.group(1) + "open",
-            text,
-            count=1,
-        )
+        text = _with_status_section(text, "open")
+        text = _task_status.replace_section(text, "Status", "open", closed_fences=True)
+        # An absent ## PM Task is left absent: discovery reads it as an
+        # unrecorded requirement, still selectable.
+        if _task_status.read_section(text, "PM Task", closed_fences=True) is not None:
+            text = _task_status.replace_section(text, "PM Task", "none", closed_fences=True)
+        return text
 
-    if n_status == 0:
-        raise OpsError(f"reset_item: no ## Status heading found in {item_path}; left untouched")
-
-    # Clear ## PM Task to 'none' when the field exists.  If the field is
-    # absent, leave the file as-is (discovery handles missing PM Task as
-    # an unrecorded requirement — still selectable).
-    new_text, _ = re.subn(
-        r"(## PM Task\n(?:[ \t]*\n)*)([^\n]+)",
-        lambda m: m.group(1) + "none",
-        new_text,
-        count=1,
-    )
-
-    if not new_text.endswith("\n"):
-        new_text += "\n"
-
-    _write_or_raise_io(item_path, new_text)
+    _rewrite_keeping_bytes(item_path, _transform, {"Status": "open"}, "reset_item")
 
 
 def _reset_requirement_extras(
@@ -3528,7 +4125,12 @@ def _generate_status_md(task_id: str, participant: str, role: str) -> str:
 
 
 def _clear_directory_contents(directory: Path, keep: tuple[str, ...] = ()) -> None:
-    """Remove all contents of directory (files and subdirectories).
+    """Remove all contents of directory (files, links and subdirectories).
+
+    A link is removed itself and never followed, whatever it points at (a
+    folder, a file, or nothing): what it points at is left as it was.  A real
+    subdirectory is removed with everything in it.  An entry that cannot be
+    removed is one stderr warning naming it, and the rest are still cleared.
 
     Idempotent: no error if directory is absent or already empty.
 
@@ -3538,21 +4140,116 @@ def _clear_directory_contents(directory: Path, keep: tuple[str, ...] = ()) -> No
     """
     if not directory.is_dir():
         return
-    import shutil as _shutil
-
     for entry in directory.iterdir():
         if entry.name in keep:
             continue
-        if entry.is_dir():
-            _shutil.rmtree(entry)
-        else:
-            try:
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
                 entry.unlink()
-            except OSError:
-                pass
+        except OSError as exc:
+            print(f"WARNING: could not remove {entry} ({exc}); it is left in place", file=sys.stderr)
+
+
+def _unfinished_run_journals(artifacts_dir: Path) -> tuple[str, ...]:
+    """Names of the plan-run journals in *artifacts_dir* whose run never finished.
+
+    The materializer writes ``.materializing.<plan hash>`` before a plan's first
+    ticket folder and removes it after the receipt ``.materialized.<plan hash>``;
+    a journal with no receipt of the same hash beside it belongs to a run that
+    stopped part way. A journal beside its receipt, and a ``.tmp`` journal still
+    being written, are not listed.
+    """
+    if not artifacts_dir.is_dir():
+        return ()
+    prefix = ".materializing."
+    return tuple(
+        sorted(
+            entry.name
+            for entry in artifacts_dir.iterdir()
+            if entry.name.startswith(prefix)
+            and not entry.name.endswith(".tmp")
+            and entry.is_file()
+            and not (artifacts_dir / f".materialized.{entry.name[len(prefix):]}").exists()
+        )
+    )
 
 
 _PROGRESS_LOG_NAME = "progress.log"
+
+# The folder of a task's artifacts/ where OVERWATCH (and a forced reset) save
+# a worktree's uncommitted changes as a patch.
+_BLOCK_EVIDENCE_DIR_NAME = "block-evidence"
+
+
+def _saved_patch_files(evidence_dir: Path) -> tuple[str, ...]:
+    """Names of the files of every saved patch of uncommitted work in *evidence_dir*, oldest save first.
+
+    A save writes ``dirty.patch``, ``untracked.txt`` and ``dirty.patch.sha256``;
+    a later save into the same folder numbers its files (``dirty-2.patch``,
+    ``untracked-2.txt``, ``dirty-2.patch.sha256``), so the names are matched
+    by pattern.  Empty when the folder is absent or holds none.
+    """
+    import fnmatch as _fnmatch
+
+    from pgai_agent_kanban.overwatch.block_gate import DIRTY_PATCH_NAME, UNTRACKED_LIST_NAME
+
+    patterns = []
+    for name in (DIRTY_PATCH_NAME, UNTRACKED_LIST_NAME):
+        stem, _dot, ext = name.partition(".")
+        patterns.append(f"{stem}*.{ext}*")
+    try:
+        entries = [e for e in evidence_dir.iterdir() if e.is_file() and not e.is_symlink()]
+    except OSError:
+        return ()
+    names = (e.name for e in entries if any(_fnmatch.fnmatchcase(e.name, p) for p in patterns))
+    # Shorter first puts each save before the numbered ones that came after it.
+    return tuple(sorted(names, key=lambda n: (len(n), n)))
+
+
+def _saved_patch_paths(saved: tuple[str, ...]) -> list[str]:
+    """The task-folder-relative path of each patch among *saved* (its lists and hashes left out)."""
+    return [f"artifacts/{_BLOCK_EVIDENCE_DIR_NAME}/{name}" for name in saved if name.endswith(".patch")]
+
+
+def _status_naming_saved_patch(status_text: str, saved: tuple[str, ...]) -> str:
+    """*status_text* with one line under ``## Next Recommended Step`` naming each kept patch."""
+    patches = ", ".join(_saved_patch_paths(saved)) or f"artifacts/{_BLOCK_EVIDENCE_DIR_NAME}/"
+    line = (
+        f"The reset kept the uncommitted work an earlier attempt saved: {patches} (the matching untracked*.txt "
+        f"lists the files it adds). Apply it with git apply in the task worktree, keep what belongs to the task, "
+        f"and commit it.\n"
+    )
+    heading = "## Next Recommended Step\n"
+    at = status_text.find(heading)
+    if at < 0:
+        return status_text + f"\n{heading}{line}"
+    end = status_text.find("\n\n", at + len(heading))
+    end = len(status_text) if end < 0 else end + 1
+    return status_text[:end] + line + status_text[end:]
+
+
+def _report_saved_patch(saved: tuple[str, ...], *, kept: bool) -> None:
+    """Print one stderr line naming the saved patches the reset kept or deleted; nothing when there are none."""
+    import sys as _sys
+
+    patches = _saved_patch_paths(saved)
+    if not patches:
+        return
+    names = ", ".join(patches)
+    if kept:
+        print(
+            f"reset: keeping the saved patch of uncommitted work {names}: no other copy of that work exists. "
+            f"The next session re-applies it; re-run the reset with --discard-branch to delete it.",
+            file=_sys.stderr,
+        )
+    else:
+        print(
+            f"reset: deleting the saved patch of uncommitted work {names} with the rest of artifacts/ "
+            f"(--discard-branch).",
+            file=_sys.stderr,
+        )
 
 
 def _append_progress_log_reset_line(task_logs_dir: Path, feature_branch: str, kept: tuple[int, str]) -> None:
@@ -3635,12 +4332,14 @@ def _commit_count_phrase(count: int) -> str:
 def _unmerged_branch_commits(dev_tree: Path, branch: str) -> tuple[int, str] | None:
     """Return ``(count, short_tip)`` for the commits only *branch* holds, or None.
 
-    A commit counts when no other local branch, no tag, no remote-tracking
-    ref and not the dev tree's own HEAD reaches it: deleting the branch would
-    leave exactly those commits dangling.  This is wider than ``git branch
-    -d``'s merged-into-HEAD test on purpose -- a feature branch already merged
-    into the RC branch while the dev tree is parked elsewhere holds nothing
-    that a delete loses.
+    A commit counts when no other local branch, no tag and no remote-tracking
+    ref reaches it: deleting the branch would leave exactly those commits
+    dangling.  This is wider than ``git branch -d``'s merged-into-HEAD test on
+    purpose -- a feature branch already merged into the RC branch while the
+    dev tree is parked elsewhere holds nothing that a delete loses.  The dev
+    tree's HEAD never counts as a holder: a detached HEAD is a position the
+    next checkout moves, not a ref that keeps commits, and a HEAD on another
+    branch is already covered by that branch.
 
     Returns None when git is not on PATH, the branch does not exist, or every
     commit on it is reachable from elsewhere.  When the branch exists but the
@@ -3669,12 +4368,7 @@ def _unmerged_branch_commits(dev_tree: Path, branch: str) -> tuple[int, str] | N
         return None
     short_tip = tip.stdout.strip()
 
-    # The dev tree's HEAD joins the exclusion set only when it resolves (an
-    # unborn HEAD would make the whole walk fail).
-    has_head = _sp.run([*git, "rev-parse", "--verify", "--quiet", "HEAD"], capture_output=True).returncode == 0
     walk = [*git, "rev-list", "--count", f"refs/heads/{branch}", "--not"]
-    if has_head:
-        walk.append("HEAD")
     walk += [f"--exclude={branch}", "--branches", "--tags", "--remotes"]
     r = _sp.run(walk, capture_output=True, text=True)
     try:
@@ -3686,6 +4380,154 @@ def _unmerged_branch_commits(dev_tree: Path, branch: str) -> tuple[int, str] | N
     return count, short_tip
 
 
+#: Task ID prefixes whose worktree is on a feature branch by design; another
+#: role's worktree (a TESTER's) is detached by design and never gets a branch.
+_FEATURE_BRANCH_ROLES = ("CODER-", "WRITER-")
+
+
+class DetachedCommitsNotKept(OpsError):
+    """Commits only a worktree's detached HEAD reaches could not be put on a branch."""
+
+
+@dataclasses.dataclass(frozen=True)
+class KeptDetachedCommits:
+    """Commits only a worktree's detached HEAD reached, and the branch they were put on.
+
+    ``branch`` is empty when they were discarded (``discard``).
+    """
+
+    branch: str
+    count: int
+    tip: str
+
+    def line(self, worktree: Path | str) -> str:
+        """One line naming the branch, the count and the tip."""
+        if not self.branch:
+            return (
+                f"discarding {_commit_count_phrase(self.count)} at {self.tip} that only the detached HEAD of "
+                f"{worktree} reaches (--discard-branch)"
+            )
+        return (
+            f"{_commit_count_phrase(self.count)} only the detached HEAD of {worktree} reached "
+            f"put on branch {self.branch} at {self.tip}"
+        )
+
+
+def _keep_detached_commits(worktree: Path, branch: str, *, discard: bool = False) -> KeptDetachedCommits | None:
+    """Put the commits only *worktree*'s detached HEAD reaches on the task's branch *branch*.
+
+    A session can commit with its worktree on no branch; removing the
+    worktree, or judging the task by its feature branch alone, then loses
+    those commits. When the worktree's HEAD is detached and reaches commits
+    that no branch, tag or remote-tracking ref holds
+    (:func:`~pgai_agent_kanban.overwatch.worktree_residue.unique_commits`):
+
+    - *branch* absent, or its tip an ancestor of that HEAD: *branch* is
+      created at, or moved forward to, that HEAD;
+    - the two diverged (or *branch* cannot be moved): *branch* stays, and
+      the commits go on ``<branch>-detached-<short hash>``.
+
+    With *discard* nothing is put on a branch; the result counts the
+    commits the caller is about to discard.
+
+    Costs one ``git symbolic-ref`` when the worktree is on a branch and
+    nothing when *worktree* is not a folder; the commit walk runs for a
+    detached HEAD only.
+
+    Returns:
+        None when there is nothing to keep (no worktree, a folder git does
+        not read as a worktree, HEAD on a branch, or every commit HEAD
+        reaches is held by a ref), else what was kept.
+
+    Raises:
+        DetachedCommitsNotKept: such commits exist, or git cannot tell, and
+            they were not put on a branch (no branch name, or git refused).
+    """
+    import subprocess as _sp
+
+    from pgai_agent_kanban.overwatch import worktree_residue as _residue
+
+    if shutil.which("git") is None or worktree.is_symlink() or not worktree.is_dir():
+        return None
+    git = ["git", "-C", str(worktree)]
+    if _sp.run([*git, "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode == 0:
+        return None
+    entries = _residue.list_worktrees(worktree)
+    here = worktree.resolve()
+    if entries is None:
+        top = _sp.run([*git, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != here:
+            return None  # not a worktree git can read (residue of a stopped create): no commit lives in it
+        raise DetachedCommitsNotKept(f"git cannot list the worktrees of {worktree}, so its commits cannot be checked")
+    entry = next((e for e in entries if e.path.resolve() == here), None)
+    if entry is None or entry.branch or not entry.head:
+        return None
+    shas = _residue.unique_commits(worktree, entry)
+    if shas is None:
+        raise DetachedCommitsNotKept(f"git cannot read the commits the detached HEAD of {worktree} reaches")
+    if not shas:
+        return None
+    short = _sp.run([*git, "rev-parse", "--short", entry.head], capture_output=True, text=True).stdout.strip()
+    short = short or entry.head[:12]
+    if discard:
+        return KeptDetachedCommits("", len(shas), short)
+    if not branch:
+        raise DetachedCommitsNotKept(
+            f"{_commit_count_phrase(len(shas))} only the detached HEAD of {worktree} reaches "
+            f"have no branch name to go on"
+        )
+    targets = [f"{branch}-detached-{short}"]
+    current = _sp.run(
+        [*git, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], capture_output=True, text=True
+    )
+    tip = current.stdout.strip()
+    if not tip or _sp.run([*git, "merge-base", "--is-ancestor", tip, entry.head], capture_output=True).returncode == 0:
+        targets.insert(0, branch)
+    for target in targets:
+        if _sp.run([*git, "branch", "-f", target, entry.head], capture_output=True).returncode == 0:
+            return KeptDetachedCommits(target, len(shas), short)
+    raise DetachedCommitsNotKept(
+        f"git refused to put the {_commit_count_phrase(len(shas))} only the detached HEAD of {worktree} reaches "
+        f"on {' or '.join(targets)}"
+    )
+
+
+def _keep_detached_commits_for_reset(task_id: str, wt_path: str, feature_branch: str, discard: bool) -> None:
+    """Before the forced cleanup removes *wt_path*: put the commits only its detached HEAD reaches on a branch.
+
+    Prints one stderr line naming the branch, the count and the tip, or,
+    with *discard* (``--discard-branch``), the number of commits discarded.
+    A worktree on a branch, or a task of a role other than CODER and WRITER
+    (a TESTER's worktree is detached by design), is left as it is.
+
+    Raises:
+        OpsError: ``reset.detached_commits_not_kept`` -- such commits exist,
+            or git cannot tell, and they were not put on a branch. Nothing
+            has been removed.
+    """
+    import sys as _sys
+
+    if not task_id.startswith(_FEATURE_BRANCH_ROLES):
+        return
+    try:
+        kept = _keep_detached_commits(Path(wt_path), feature_branch, discard=discard)
+    except DetachedCommitsNotKept as exc:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): removing the worktree
+        # now would leave commits no ref holds to be garbage-collected.
+        # Raised before the worktree, its registration or the task changes.
+        # CENSUS-ANCHOR: write-reset-detached-commits-not-kept-01
+        raise OpsError(
+            format_error_contract(
+                "reset.detached_commits_not_kept",
+                f"reset: [worktree cleanup] REFUSED for task {task_id!r} — {exc}. Nothing was removed and the "
+                f"task was not reset.",
+                f"git -C {shlex.quote(wt_path)} branch {shlex.quote(feature_branch + '-kept')} HEAD",
+            )
+        ) from exc
+    if kept is not None:
+        print(f"reset: [worktree cleanup] {kept.line(wt_path)}", file=_sys.stderr)
+
+
 def _git_delete_feature_branch(
     dev_tree: Path,
     feature_branch: str,
@@ -3694,8 +4536,8 @@ def _git_delete_feature_branch(
 ) -> str:
     """Delete a feature branch from the dev tree, keeping unmerged work by default.
 
-    A branch whose every commit is reachable from another branch, a tag, a
-    remote-tracking ref or the dev tree's HEAD is deleted: ``-d`` first, then
+    A branch whose every commit is reachable from another branch, a tag or a
+    remote-tracking ref is deleted: ``-d`` first, then
     ``-D`` (nothing is lost either way).  A branch holding commits nothing
     else reaches (:func:`_unmerged_branch_commits`) is kept, and one stderr
     line names its tip and commit count -- unless *discard_unmerged* is set,
@@ -3935,10 +4777,14 @@ def _worktree_base(project: str, kanban_root: Path | None = None) -> str:
        ``pgai_worktree_base`` reads.
        Under either override the base is ``<override>/<project>``, or
        ``<override>`` when *project* is blank.
-    3. ``<temp root>/projects/<project>/worktrees`` -- the per-project
-       default the wake gets from ``PP_project_name``. Here the project is
-       the one the caller names, so the answer does not depend on whether
-       the caller's environment loaded a project config.
+    3. ``<project folder>/worktrees`` -- the per-project default the wake
+       gets from ``PP_project_name``, where ``<project folder>`` is this
+       install's temp folder for the project,
+       :func:`pgai_agent_kanban.lib.temp_root.project_temp_dir`
+       (``<temp root>/projects/<project>``, or ``<project>@<hash>`` when
+       another install's project of the same name owns that one). Here the
+       project is the one the caller names, so the answer does not depend
+       on whether the caller's environment loaded a project config.
     3b. ``<temp root>/worktrees`` when *project* is blank.
 
     <temp root> is :func:`pgai_agent_kanban.lib.temp_root.resolve_temp_root`
@@ -3957,7 +4803,7 @@ def _worktree_base(project: str, kanban_root: Path | None = None) -> str:
         return os.path.join(override, project) if project else override
     temp_root = _temp_root.resolve_temp_root(kanban_root)
     if project:
-        return os.path.join(temp_root, "projects", project, "worktrees")
+        return os.path.join(_temp_root.project_temp_dir(temp_root, project, kanban_root), "worktrees")
     return os.path.join(temp_root, "worktrees")
 
 
@@ -3971,18 +4817,31 @@ def _registered_worktree_path(dev_tree: Path, task_id: str) -> str | None:
 
 
 def _legacy_worktree_path(dev_tree: Path, task_id: str, project: str, kanban_root: Path | None) -> str | None:
-    """``<override>/<task_id>`` when an earlier version put the task's worktree there and *dev_tree* registers it.
+    """Where an earlier version put the task's worktree, when a directory is there and *dev_tree* registers it.
 
-    The layout an override base had before it was separated per project
-    (worktree.sh ``pgai_worktree_legacy_path``); None when there is no
-    override, no *project*, no directory there, or the registration of
-    *task_id* in *dev_tree* names another path -- another project's worktree
-    of the same task id is never answered.
+    The path worktree.sh ``pgai_worktree_legacy_path`` gives: under an
+    override base, ``<override>/<task_id>``, the layout before the base was
+    separated per project; with no override, when this install's project
+    folder is ``<temp root>/projects/<project>@<hash>``,
+    ``<temp root>/projects/<project>/worktrees/<task_id>``, where the task's
+    worktree was made before a second install with a project of the same
+    name got a folder of its own. None when neither applies, there is no
+    *project*, no directory there, or the registration of *task_id* in
+    *dev_tree* names another path -- another project's or another install's
+    worktree of the same task id is never answered.
     """
-    override = _worktree_override_base(kanban_root)
-    if not override or not (project or "").strip():
+    project = (project or "").strip()
+    if not project:
         return None
-    legacy = os.path.join(override, task_id)
+    override = _worktree_override_base(kanban_root)
+    if override:
+        legacy = os.path.join(override, task_id)
+    else:
+        temp_root = _temp_root.resolve_temp_root(kanban_root)
+        plain = os.path.join(temp_root, "projects", project)
+        if _temp_root.project_temp_dir(temp_root, project, kanban_root) == plain:
+            return None
+        legacy = os.path.join(plain, "worktrees", task_id)
     if not os.path.isdir(legacy):
         return None
     registered = _registered_worktree_path(dev_tree, task_id)
@@ -4008,9 +4867,12 @@ def _detect_stale_worktree(
     :func:`_worktree_base` for *project* and *kanban_root* -- the directory
     worktree.sh's ``pgai_worktree_base`` gives the wake for that project
     (``<PGAI_WORKTREE_BASE>/<project>``, else ``<kanban.cfg [paths]
-    worktree_base>/<project>``, else ``<temp root>/projects/<project>/worktrees``).
-    When nothing is there, a worktree an earlier version made at
-    ``<override>/<task_id>`` and *dev_tree* registers is the one found
+    worktree_base>/<project>``, else ``<project folder>/worktrees``, the
+    project folder being ``<temp root>/projects/<project>`` or
+    ``<project>@<hash>``). When nothing is there, a worktree an earlier
+    version made at ``<override>/<task_id>``, or in
+    ``<temp root>/projects/<project>/worktrees`` for an install whose folder
+    is now the ``@`` one, and *dev_tree* registers is the one found
     (:func:`_legacy_worktree_path`).
 
     Registration detection: checks for the presence of the directory
@@ -4099,6 +4961,12 @@ def _warn_stale_worktree(task_id: str, stale: StaleWorktreeInfo, dev_tree: Path 
         found_parts.append(f"on-disk worktree directory ({wt_path})")
     if stale.branch_pinned:
         found_parts.append("feature branch is checked out in the stale worktree")
+    uncommitted = _count_uncommitted_paths(wt_path) if stale.path_exists and stale.worktree_path else None
+    if uncommitted:
+        found_parts.append(
+            f"{_uncommitted_phrase(uncommitted)} in the worktree, which --force saves to "
+            f"artifacts/{_BLOCK_EVIDENCE_DIR_NAME}/ before it removes the worktree"
+        )
     found_desc = "; ".join(found_parts) if found_parts else "stale worktree state"
 
     print(
@@ -4107,7 +4975,7 @@ def _warn_stale_worktree(task_id: str, stale: StaleWorktreeInfo, dev_tree: Path 
         f"  On-disk path: {wt_path}\n"
         f"\n"
         f"  To clear the stale worktree manually, run these three commands:\n"
-        f"    git -C {git_c} worktree remove --force {wt_path}\n"
+        f"    git -C {git_c} worktree remove --force --force {wt_path}\n"
         f"    git -C {git_c} worktree prune\n"
         f"    rm -rf {wt_path}\n"
         f"\n"
@@ -4174,45 +5042,48 @@ def _cleanup_stale_worktree(
     dev_tree: Path,
     task_id: str,
     stale: StaleWorktreeInfo,
-    branch_prefix: str = "",
-    discard_branch: bool = False,
-) -> dict[str, str]:
+    save_to: Path | None,
+) -> None:
     """Perform stale-worktree cleanup when --force is given.
 
-    Executes in order: git worktree remove --force, git worktree prune,
-    rm -rf of the on-disk path (if it still exists after the git remove),
-    and deletion of the worktree-pinned feature branch -- which, like the
-    reset's own feature-branch step, keeps a branch holding unmerged commits
-    unless *discard_branch* is set (:func:`_git_delete_feature_branch`).
-    Narrates each action to stderr before running it.  Raises on
-    unrecoverable failures so the caller's amnesia procedure does not run if
-    cleanup is incomplete.
+    Executes in order: delete a ``<path>.removed`` an earlier stopped run
+    left (its content was saved before it was renamed), save the worktree's
+    uncommitted changes, rename the worktree folder to ``<path>.removed``
+    (git worktree remove --force in place when the rename fails), git
+    worktree prune, rm -rf of the on-disk path (if it still exists after the
+    git remove), and delete ``<path>.removed``.  The rename is one step, so
+    a run stopped at any point leaves either the whole worktree at its path
+    or none there, never a half-deleted worktree a later run would save as
+    deletions.  A ``<path>.removed`` that cannot be deleted is named in one
+    WARNING line and the cleanup goes on; the temp purge removes it later.
+    A folder git no longer reads as a worktree holds files nobody saved:
+    it is renamed beside itself to ``<path>.leftover-<UTC time>`` with
+    nothing in it deleted, and one line names the new place.  Narrates each
+    action to stderr before running it.  Raises on unrecoverable failures so
+    the caller's amnesia procedure does not run if cleanup is incomplete.
+    It deletes no branch: the reset's own Step 4 keeps or deletes the
+    task's one feature branch by its exact name.
 
-    Before rm -rf, probes for an active mount at the path; raises MountPinned
-    if one is found (no partial cleanup).
+    Before anything else, probes for an active mount at the path; raises
+    MountPinned if one is found (no partial cleanup).
 
     Args:
         dev_tree: Absolute path to the git repository.
         task_id:  Task folder basename.
         stale:    Detection snapshot from _detect_stale_worktree.
-        branch_prefix: The project's configured branch_prefix (e.g. "ai_"),
-                  or "" for an unprefixed project. Passed through to the
-                  feature-branch deletion step's already-merged check.
-        discard_branch: When True, a pinned feature branch holding unmerged
-                  commits is force-deleted instead of kept.
-
-    Returns:
-        ``{branch_name: outcome}`` for the feature branch this cleanup
-        handled (outcome as :func:`_git_delete_feature_branch` returns it),
-        or ``{}`` when it identified none -- so the reset's own
-        feature-branch step does not handle the same branch twice.
+        save_to:  The folder the uncommitted changes are saved in
+                  (:func:`_save_uncommitted_changes`), or None to discard
+                  them (``--discard-branch``), one line counting them.
 
     Raises:
         MountPinned: If the on-disk path is an active mount target.
-        OpsError:    If git worktree remove --force fails and the directory
+        OpsError:    If the uncommitted changes cannot all be saved
+                     (``reset.uncommitted_not_saved``; nothing is removed),
+                     if git worktree remove --force fails and the directory
                      still exists, if shutil.rmtree fails, or if the
                      worktree's registration or directory is still present
-                     after the remove, prune and rm -rf
+                     after the remove, prune and rm -rf, or a folder git no
+                     longer reads as a worktree cannot be renamed
                      (``reset.worktree_cleanup_incomplete``).
     """
     import subprocess as _sp
@@ -4238,9 +5109,42 @@ def _cleanup_stale_worktree(
         file=_sys.stderr,
     )
 
+    # --- A worktree an earlier stopped run renamed: it was saved before the rename ---
+    removed = f"{wt_path}.removed" if wt_path is not None else None
+    if removed is not None and os.path.lexists(removed):
+        _delete_removed_worktree(removed)
+
+    # --- Step 0: save what nobody has committed, before anything is removed ---
+    renamed = False
+    if wt_path is not None and stale.path_exists and not os.path.islink(wt_path):
+        readable = _save_uncommitted_changes(task_id, wt_path, save_to)
+        # A killed 'git worktree add' leaves git's own lock on the entry,
+        # which one --force and prune both refuse; lift it on this path
+        # only (a symlink is skipped, so a lock elsewhere is never opened).
+        # An entry that is not locked fails the unlock, which is ignored.
+        _sp.run(["git", "-C", str(dev_tree), "worktree", "unlock", wt_path], capture_output=True)
+        if not readable:
+            # Nothing in it was saved, so nothing in it is deleted.
+            if _move_leftover_aside(wt_path) is None:
+                _require_worktree_gone(dev_tree, task_id, wt_path)
+            renamed = True
+        else:
+            try:
+                os.rename(wt_path, removed)
+                renamed = True
+                print(f"reset: [worktree cleanup] renamed {wt_path} to {removed}", file=_sys.stderr)
+            except OSError as exc:
+                print(
+                    f"reset: [worktree cleanup] could not rename {wt_path} to {removed} ({exc.strerror or exc}); "
+                    f"removing it in place",
+                    file=_sys.stderr,
+                )
+
     # --- Step 1: git worktree remove --force ---
-    if stale.registration_exists or (wt_path is not None and stale.path_exists):
+    if not renamed and (stale.registration_exists or (wt_path is not None and stale.path_exists)):
         if wt_path is not None:
+            if not os.path.islink(wt_path) and not stale.path_exists:
+                _sp.run(["git", "-C", str(dev_tree), "worktree", "unlock", wt_path], capture_output=True)
             print(
                 f"reset: [worktree cleanup] git worktree remove --force {wt_path}",
                 file=_sys.stderr,
@@ -4314,79 +5218,212 @@ def _cleanup_stale_worktree(
                 file=_sys.stderr,
             )
 
+    # --- Step 3a: delete the renamed worktree, saved before the rename ---
+    if renamed and removed is not None and os.path.lexists(removed):
+        _delete_removed_worktree(removed)
+
     # --- Step 3b: the worktree and its registration are really gone ---
     # A removal git refused, or one aimed at a path the registration does not
     # name, leaves the registration behind; the cleanup is then not done.
     _require_worktree_gone(dev_tree, task_id, wt_path)
 
-    # --- Step 4: delete the worktree-pinned feature branch ---
-    # Try to identify the feature branch name from the stale detection snapshot:
-    # first from the branch_pinned HEAD ref (most reliable), then by scanning
-    # git branch --list for any branch that contains the task_id.
-    # _git_delete_feature_branch is idempotent and warns-and-proceeds when the
-    # branch does not exist, so we attempt deletion even when the name is inferred.
-    feature_branch_name: str | None = None
-    if stale.branch_pinned and stale.registration_exists:
-        # Read HEAD from registration to extract the exact branch name.
-        head_file = dev_tree / ".git" / "worktrees" / task_id / "HEAD"
-        if head_file.is_file():
-            try:
-                head_content = head_file.read_text(encoding="utf-8").strip()
-                # Format: "ref: refs/heads/<branch_name>"
-                prefix = "ref: refs/heads/"
-                if head_content.startswith(prefix):
-                    feature_branch_name = head_content[len(prefix) :]
-            except OSError:
-                pass
-
-    if feature_branch_name is None:
-        # Fall back: scan git branch --list for any branch containing task_id.
-        # If nothing is found, skip branch deletion (normal reset Step 4 handles it).
-        r2 = _sp.run(
-            ["git", "-C", str(dev_tree), "branch", "--list", f"*{task_id}"],
-            capture_output=True,
-            text=True,
-        )
-        if r2.returncode == 0:
-            candidates = [line.strip().lstrip("* ").strip() for line in r2.stdout.splitlines() if line.strip()]
-            # Prefer the one that ends with /feature/<task_id> or similar.
-            for c in candidates:
-                if task_id in c:
-                    feature_branch_name = c
-                    break
-
-    handled: dict[str, str] = {}
-    if feature_branch_name:
-        print(
-            f"reset: [worktree cleanup] deleting pinned feature branch" f" {feature_branch_name!r}",
-            file=_sys.stderr,
-        )
-        outcome = _git_delete_feature_branch(
-            dev_tree, feature_branch_name, branch_prefix, discard_unmerged=discard_branch
-        )
-        handled[feature_branch_name] = outcome
-        if outcome == "kept":
-            print(
-                f"reset: [worktree cleanup] feature branch kept (unmerged commits)",
-                file=_sys.stderr,
-            )
-        elif outcome == "deleted":
-            print(
-                f"reset: [worktree cleanup] feature branch deleted",
-                file=_sys.stderr,
-            )
-    else:
-        print(
-            f"reset: [worktree cleanup] feature branch not identified;"
-            f" skipping branch deletion (will be handled by normal reset Step 4)",
-            file=_sys.stderr,
-        )
-
     print(
         f"reset: [worktree cleanup] stale worktree cleanup complete for task {task_id!r}",
         file=_sys.stderr,
     )
-    return handled
+
+
+def _delete_folder_tree(path: str) -> bool:
+    """Delete the folder *path* with everything in it; True when nothing is left there.
+
+    Each folder in it, itself included, that lacks read, write or search
+    permission for its owner gets them first, so a package cache made
+    read-only on purpose is deleted too.  Only folders change mode, never a
+    file (a file can be a hard link into a cache outside the folder), and a
+    link is deleted, never followed.  What still cannot be deleted (a file
+    of another user) is left and the answer is False; never raises.
+    """
+    import stat as _stat
+
+    def owner_rwx(folder: str) -> None:
+        try:
+            mode = os.lstat(folder).st_mode
+            if _stat.S_ISDIR(mode) and mode & 0o700 != 0o700:
+                os.chmod(folder, _stat.S_IMODE(mode) | 0o700)
+        except OSError:
+            pass  # not ours to change: the delete below leaves it, and the answer says so
+
+    if not os.path.islink(path):
+        owner_rwx(path)
+        for top, folders, _files in os.walk(path):
+            for name in folders:
+                owner_rwx(os.path.join(top, name))
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    return not os.path.lexists(path)
+
+
+def _delete_removed_worktree(removed: str) -> None:
+    """Delete *removed*, a worktree folder the forced cleanup renamed after saving it; one WARNING when it stays."""
+    import sys as _sys
+
+    if _delete_folder_tree(removed):
+        print(f"reset: [worktree cleanup] deleted {removed}", file=_sys.stderr)
+        return
+    # Not a stop: what it held was saved before the rename, and the temp
+    # purge removes it by its age; the reset goes on.
+    print(
+        f"reset: [worktree cleanup] WARNING: {removed} could not be deleted completely; "
+        f"its content was saved before it was renamed, and cleanup.sh removes it once it is old",
+        file=_sys.stderr,
+    )
+
+
+def _move_leftover_aside(wt_path: str) -> str | None:
+    """Rename *wt_path* beside itself to ``<path>.leftover-<UTC time>`` and name the new place; None when it fails.
+
+    The time is ``YYYYMMDDTHHMMSSZ``; ``-2``, ``-3`` ... are added when that
+    name is taken.  Nothing in the folder changes.  The temp purge removes
+    the renamed folder by the worktree age rule.
+    """
+    import datetime as _dt
+    import sys as _sys
+
+    stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    target, number = f"{wt_path}.leftover-{stamp}", 1
+    while os.path.lexists(target):
+        number += 1
+        target = f"{wt_path}.leftover-{stamp}-{number}"
+    try:
+        os.rename(wt_path, target)
+    except OSError as exc:
+        print(
+            f"reset: [worktree cleanup] could not move {wt_path} aside to {target}: {exc.strerror or exc}",
+            file=_sys.stderr,
+        )
+        return None
+    print(
+        f"reset: [worktree cleanup] moved {wt_path}, which git does not read as a worktree, aside to {target} "
+        f"with nothing in it deleted",
+        file=_sys.stderr,
+    )
+    return target
+
+
+def _uncommitted_phrase(count: int) -> str:
+    """"1 uncommitted path" or "N uncommitted paths"."""
+    return f"{count} uncommitted path" if count == 1 else f"{count} uncommitted paths"
+
+
+def _count_uncommitted_paths(wt_path: str) -> int | None:
+    """The number of uncommitted paths the forced cleanup would save from *wt_path*, or None when unreadable."""
+    from pgai_agent_kanban.overwatch import block_gate as _block_gate
+
+    if os.path.islink(wt_path) or not os.path.isdir(wt_path):
+        return None
+    try:
+        changes = _block_gate.read_uncommitted_changes(Path(wt_path))
+    except _block_gate.GateTriageError:
+        return None
+    return 0 if changes is None else changes.paths
+
+
+def _save_uncommitted_changes(task_id: str, wt_path: str, save_to: Path | None) -> bool:
+    """Save *wt_path*'s uncommitted changes in *save_to* before the forced cleanup removes the worktree.
+
+    Writes the three files OVERWATCH writes for a dirty worktree
+    (``dirty.patch``, ``untracked.txt``, ``dirty.patch.sha256``; a name
+    already taken is numbered) and prints the path count and the patch.
+    Reads what the completion gate counts as uncommitted: ignored files and
+    an untracked virtual environment (only its installed packages, in a
+    folder git tracks a file in) are not saved, and a worktree whose
+    creation stopped half way (no index) holds nothing to save.  With
+    *save_to* None (``--discard-branch``) nothing is written and one line
+    counts the paths discarded.  A folder git does not read as a worktree
+    (its registration is gone) is named in one line and False is returned:
+    the cleanup then moves it aside whole, deleting nothing in it.
+
+    Returns:
+        True when git reads *wt_path* as a worktree (its changes are saved,
+        discarded, or there are none), False when it does not.
+
+    Raises:
+        OpsError: ``reset.uncommitted_not_saved`` -- an untracked file is
+            over the save limit or unreadable, a folder is a git repository
+            of its own, git cannot read the changes, or they cannot be
+            written.  Nothing has been removed.
+    """
+    import datetime as _dt
+    import sys as _sys
+
+    from pgai_agent_kanban.overwatch import block_gate as _block_gate
+
+    worktree = Path(wt_path)
+    try:
+        changes = _block_gate.read_uncommitted_changes(worktree)
+    except _block_gate.NotAWorktree:
+        print(
+            f"reset: [worktree cleanup] git does not read {wt_path} as a worktree (its registration is gone); "
+            f"its files are not saved",
+            file=_sys.stderr,
+        )
+        return False
+    except _block_gate.GateTriageError as exc:
+        _refuse_unsaved_uncommitted(task_id, wt_path, str(exc), f"git -C {shlex.quote(wt_path)} status")
+    if changes is None:
+        return True
+    if save_to is None:
+        print(
+            f"reset: [worktree cleanup] discarding {_uncommitted_phrase(changes.paths)} in {wt_path} "
+            f"(--discard-branch)",
+            file=_sys.stderr,
+        )
+        return True
+    if changes.skipped:
+        files = [os.path.join(wt_path, rel) for rel in changes.skipped]
+        _refuse_unsaved_uncommitted(
+            task_id,
+            wt_path,
+            f"{', '.join(files)} cannot be saved (over the "
+            f"{_block_gate.UNTRACKED_FILE_LIMIT}-byte limit, unreadable, or a git repository of its own); "
+            f"move it out of the worktree, "
+            f"or re-run the reset with --discard-branch to delete every uncommitted change",
+            " && ".join(f'mv -- {shlex.quote(f)} "$HOME"/' for f in files),
+        )
+    try:
+        snap = _block_gate.write_uncommitted_changes(changes, save_to, now=_dt.datetime.now(_dt.UTC))
+    except OSError as exc:
+        artifacts = save_to.parent
+        _refuse_unsaved_uncommitted(
+            task_id,
+            wt_path,
+            f"they cannot be written to {save_to}: {exc}",
+            f"chmod u+w -- {shlex.quote(str(artifacts))} && mkdir -p -- {shlex.quote(str(save_to))} "
+            f"&& chmod u+w -- {shlex.quote(str(save_to))}",
+        )
+    print(
+        f"reset: [worktree cleanup] saved {_uncommitted_phrase(changes.paths)} from {wt_path} to {snap.patch}",
+        file=_sys.stderr,
+    )
+    return True
+
+
+def _refuse_unsaved_uncommitted(task_id: str, wt_path: str, reason: str, remedy: str) -> NoReturn:
+    """Refuse the forced reset of *task_id*: the uncommitted changes in *wt_path* cannot all be saved."""
+    # BLOCK-WORTHY (docs/blocking-site-census.md): removing the worktree now
+    # would destroy uncommitted work no other copy holds. Raised before the
+    # worktree, its registration or the task changes.
+    # CENSUS-ANCHOR: write-reset-uncommitted-not-saved-01
+    raise OpsError(
+        format_error_contract(
+            "reset.uncommitted_not_saved",
+            f"reset: [worktree cleanup] REFUSED for task {task_id!r} — the uncommitted changes in {wt_path} "
+            f"were not saved: {reason}. Nothing was removed and the task was not reset.",
+            remedy,
+        )
+    )
 
 
 def _registered_worktree_path(dev_tree: Path, task_id: str) -> str | None:
@@ -4429,7 +5466,7 @@ def _require_worktree_gone(dev_tree: Path, task_id: str, wt_path: str | None) ->
     if on_disk:
         left.append(f"on-disk directory {wt_path}")
     git_c = shlex.quote(str(dev_tree))
-    remedy = f"git -C {git_c} worktree remove --force {shlex.quote(target)} && " if target else ""
+    remedy = f"git -C {git_c} worktree remove --force --force {shlex.quote(target)} && " if target else ""
     remedy += f"git -C {git_c} worktree prune"
     if on_disk:
         remedy += f" && rm -rf {shlex.quote(str(wt_path))}"
@@ -4494,6 +5531,50 @@ def _append_reset_log(kanban_root: Path, task_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+# What a close writes as a task's finalize record. Fixed content, with no pid or
+# clock, so a repeated close and the REST and CLI closes leave identical bytes.
+_CLOSE_FINALIZE_RECORD = "final_state=DONE\nfinalized_by=close\n"
+
+
+def _write_close_finalize_record(task_dir: Path) -> None:
+    """Write ``<task_dir>/logs/finalize.record`` for a task the operator closed DONE.
+
+    The record is the wake's evidence that a DONE needs no completion gate;
+    the wake reads only whether the file exists.  Without it the next wake's
+    sweep would gate an operator's close as if an agent had claimed it and
+    could turn it back to BLOCKED.  The wake removes the record again before
+    it dispatches the task, so a later agent DONE is still gated.
+
+    When it is written: a DONE close of a task with no record, or whose record
+    names another final state.  The content is fixed (``final_state=DONE`` and
+    ``finalized_by=close``): unlike the wake's own record
+    (``task_finalize_record_write`` in wake_reconcile_sweeps.sh) it carries no
+    pid and no time, so the same close from close.sh and from the REST route
+    leaves the same bytes.
+
+    When it is not written: the record already reads ``final_state=DONE``
+    (a repeated close, or a DONE the wake's finalize already recorded), so a
+    second close of a task closed DONE writes nothing here.  A write that
+    fails is one stderr warning; the close stands.
+    """
+    record = task_dir / "logs" / "finalize.record"
+    try:
+        current = record.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        current = ""
+    if "final_state=DONE" in current.splitlines():
+        return
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(record, _CLOSE_FINALIZE_RECORD)
+    except OSError as exc:
+        print(
+            f"close_item: WARNING: finalize record {record} not written ({exc}); "
+            "the next wake runs the completion gate over this DONE",
+            file=sys.stderr,
+        )
+
+
 def _write_task_terminal_state(status_file: Path, state: str, op: str, *, note: str = "") -> None:
     """Write STATE to ## State, clear ## Blockers and ## Needs Human atomically.
 
@@ -4501,8 +5582,14 @@ def _write_task_terminal_state(status_file: Path, state: str, op: str, *, note: 
     read and rewritten through ``pgai_agent_kanban.task_status`` — the one
     status.md implementation — in a single atomic write; ## Blockers and
     ## Needs Human are reset only when present, a non-empty *note* is written
-    to ## Close Note (created directly after ## State when absent), and every
-    other section is preserved byte-for-byte.
+    to ## Close Note (created directly after ## State when absent), the
+    ``## Block Record`` is removed (a task that ends keeps no record of a
+    block that is over), and every other section is preserved byte-for-byte,
+    a byte that is not UTF-8 and a CRLF line end included
+    (:func:`_rewrite_keeping_bytes`). The note itself is written as valid
+    UTF-8: a sequence in it that is not becomes U+FFFD. When every section already holds what would be written
+    -- a second close of a closed task -- nothing is written, so the file
+    keeps its time and inode.
 
     Args:
         status_file: Path to the task's status.md.
@@ -4514,22 +5601,24 @@ def _write_task_terminal_state(status_file: Path, state: str, op: str, *, note: 
         OpsError: If status.md cannot be read or has no ## State heading.
         IoError:  If the atomic write fails.
     """
-    try:
-        text = status_file.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise OpsError(f"{op}: failed to read {status_file}: {exc}") from exc
-
-    if _task_status.read_section(text, "State") is None:
-        raise OpsError(f"{op}: no ## State heading found in {status_file}; left untouched")
-
     updates = {"State": state}
-    for heading, value in (("Blockers", "none"), ("Needs Human", "no")):
-        if _task_status.read_section(text, heading) is not None:
-            updates[heading] = value
     if note:
-        updates["Close Note"] = note
+        updates["Close Note"] = _task_status.valid_utf8_text(note)
 
-    _set_sections_or_raise(status_file, updates, op, insert_after="State" if note else None)
+    def _transform(text: str) -> str:
+        if _task_status.read_section(text, "State") is None:
+            raise OpsError(f"{op}: no ## State heading found in {status_file}; left untouched")
+        text = _task_status.replace_section(text, "State", state)
+        for heading, value in (("Blockers", "none"), ("Needs Human", "no")):
+            if _task_status.read_section(text, heading) is not None:
+                text = _task_status.replace_section(text, heading, value)
+        if note:
+            text = _task_status.replace_section(text, "Close Note", updates["Close Note"], insert_after="State")
+        return _strip_block_record(text)
+
+    text, new_text = _transformed_keeping_bytes(status_file, _transform, updates, op)
+    if new_text != text:
+        _write_or_raise_io(status_file, new_text)
 
 
 def _write_intake_close(item_path: Path, state: str, note: str) -> None:
@@ -4563,10 +5652,10 @@ def _with_status_section(text: str, value: str) -> str:
     ``# `` heading line (the file title), else at the start
     (``md_fields.set_status_text``).
     """
-    if _task_status.read_section(text, "Status") is not None:
+    if _task_status.read_section(text, "Status", closed_fences=True) is not None:
         return text
-    if _task_status.read_section(text, "Title") is not None:
-        return _task_status.replace_section(text, "Status", value, insert_after="Title")
+    if _task_status.read_section(text, "Title", closed_fences=True) is not None:
+        return _task_status.replace_section(text, "Status", value, insert_after="Title", closed_fences=True)
     return _md_set_status_text(text, value)
 
 
@@ -4577,23 +5666,72 @@ def _write_intake_status(item_path: Path, updates: dict[str, str], op: str) -> N
     (:func:`_with_status_section`), so an item filed without the heading can
     still be closed or reset; a file that has it is written exactly as
     :func:`_set_sections_or_raise` writes it. Any other absent section in
-    *updates* is created directly after ## Status.
+    *updates* is created directly after ## Status. A byte that is not UTF-8
+    in the file is written back as it was (:func:`_rewrite_keeping_bytes`);
+    a body in *updates* is written as valid UTF-8, a sequence in it that is
+    not becoming U+FFFD.
 
     Raises:
         OpsError: If the file cannot be read (naming *op*).
         IoError:  If the atomic write fails.
     """
+    bodies = {heading: _task_status.valid_utf8_text(body) for heading, body in updates.items()}
 
     def _transform(text: str) -> str:
-        text = _with_status_section(text, updates["Status"])
-        for heading, body in updates.items():
-            text = _task_status.replace_section(text, heading, body, insert_after="Status")
+        text = _with_status_section(text, bodies["Status"])
+        for heading, body in bodies.items():
+            text = _task_status.replace_section(text, heading, body, insert_after="Status", closed_fences=True)
         return text
 
+    _rewrite_keeping_bytes(item_path, _transform, bodies, op)
+
+
+def _rewrite_keeping_bytes(target: Path, transform: Callable[[str], str], updates: dict[str, str], op: str) -> None:
+    """Rewrite *target* as ``transform(text)`` in one atomic write, keeping bytes that are not UTF-8.
+
+    The writer of an intake file or a task's status.md that an operator or
+    a task may have written by hand: the file is read with
+    ``surrogateescape`` and written back with it (:func:`_write_or_raise_io`),
+    so a byte that is not UTF-8 -- a curly quote pasted from another
+    program -- stays exactly as it was instead of stopping the reset, the
+    close or the recovery of a canceled release. The text written ends with
+    a newline, and keeps the file's line ends, as the status writer's does. *updates* names the sections
+    the change writes, for the refusal of one that is absent.
+
+    Raises:
+        OpsError: The file cannot be read, or *transform* finds no heading
+            it needs (naming *op*); nothing is written.
+        IoError:  The atomic write fails; *target* is untouched.
+    """
+    _old_text, new_text = _transformed_keeping_bytes(target, transform, updates, op)
+    _write_or_raise_io(target, new_text)
+
+
+def _transformed_keeping_bytes(
+    target: Path, transform: Callable[[str], str], updates: dict[str, str], op: str
+) -> tuple[str, str]:
+    """Read *target* as :func:`_rewrite_keeping_bytes` does; return ``(text read, text to write)``.
+
+    Nothing is written. The file is read without translating its line ends:
+    *transform* sees it with LF line ends, and the text to write is
+    ``transform(text)``, ending with a newline, with each line the change
+    kept on the line end the file gave it and each line it added or changed
+    on the file's usual one (``task_status.with_line_ends_of``). Both texts
+    returned carry the file's own line ends, so equal texts mean the write
+    would change nothing. The refusals are :func:`_rewrite_keeping_bytes`'s.
+    """
     try:
-        _task_status.rewrite_status_file(item_path, _transform)
+        with open(target, encoding="utf-8", errors="surrogateescape", newline="") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        raise OpsError(f"{op}: failed to read {target}: {exc}") from exc
+    try:
+        new_text = transform(_task_status.with_lf_line_ends(raw))
     except _task_status.TaskStatusError as exc:
-        _raise_for_task_status_error(exc, item_path, updates, op)
+        _raise_for_task_status_error(exc, target, updates, op)
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    return raw, _task_status.with_line_ends_of(raw, new_text)
 
 
 def _set_sections_or_raise(
@@ -4602,15 +5740,18 @@ def _set_sections_or_raise(
     op: str,
     *,
     insert_after: str | None = None,
+    closed_fences: bool = False,
 ) -> None:
     """Call ``task_status.set_sections``, mapping its refusals onto ops errors.
 
     A failed write becomes ``IoError`` (as every writer in this module
     reports one); a missing heading or unreadable file becomes ``OpsError``
-    naming *op*.
+    naming *op*. *closed_fences* is ``set_sections``'s: on for a bug,
+    priority or requirement file, whose code samples are never written
+    into; off, the default, for a task's status.md.
     """
     try:
-        _task_status.set_sections(target, updates, insert_after=insert_after)
+        _task_status.set_sections(target, updates, insert_after=insert_after, closed_fences=closed_fences)
     except _task_status.TaskStatusError as exc:
         _raise_for_task_status_error(exc, target, updates, op)
 
@@ -4638,17 +5779,18 @@ def _write_or_raise_io(target: Path, content: str) -> None:
     The write itself is the shared ``atomic_write`` (same-directory temp
     file, fsync, ``os.replace``); this wrapper maps its ``OSError`` onto the
     ops layer's ``IoError`` so every writer in this module fails the same
-    way.
+    way. Text read with ``surrogateescape`` is written back byte for byte,
+    so a byte that is not UTF-8 in a rewritten file stays as it was.
 
     Args:
         target:  Destination path.
-        content: UTF-8 string to write.
+        content: The new text, written as UTF-8.
 
     Raises:
         IoError: If the temp-file create, write, or rename step fails.
     """
     try:
-        atomic_write(target, content, prefix=".write_tmp_")
+        atomic_write(target, content, prefix=".write_tmp_", errors="surrogateescape")
     except OSError as exc:
         raise IoError(f"_atomic_write: failed writing {target}: {exc}") from exc
 
@@ -4768,15 +5910,124 @@ def _marker_entry_re(item_key: str, ignore_case: bool) -> re.Pattern[str]:
 def _read_queue_text(queue_file: Path, op: str) -> str | None:
     """Return *queue_file*'s text, None when it does not exist.
 
+    A byte that is not UTF-8 is read as a lone surrogate
+    (``surrogateescape``), so a queue writer puts it back as it was.
+
     Raises:
         IoError: The file exists but cannot be read.
     """
     if not queue_file.is_file():
         return None
     try:
-        return queue_file.read_text(encoding="utf-8")
+        return queue_file.read_text(encoding="utf-8", errors="surrogateescape")
     except OSError as exc:
         raise IoError(f"{op}: cannot read queue file {queue_file}: {exc}") from exc
+
+
+#: The program name a queue write in this module records in the queue lock.
+_QUEUE_LOCK_HOLDER = "pgai_agent_kanban.ops.write"
+
+
+def queue_lock_path(queue_file: Path | str) -> Path:
+    """Return the lock file every read-change-write of *queue_file* holds: ``<queue file>.lock``."""
+    return Path(f"{os.fspath(queue_file)}.lock")
+
+
+@contextlib.contextmanager
+def queue_update(queue_file: Path | str, *, holder: str, op: str, task: str = "none") -> Iterator[None]:
+    """Hold *queue_file*'s lock from the read to the write of one change to it.
+
+    ``serialized_update`` on :func:`queue_lock_path`: the call waits while
+    another writer holds the lock, and the lock file exists only while it is
+    held, so two writers changing different entries of one queue file each
+    keep their change. The lock is not re-entrant: a holder never calls
+    another queue writer on the same file inside the block.
+
+    Raises:
+        IoError: The lock file could not be created, opened or locked; the
+                 queue file is untouched.
+    """
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(serialized_update(queue_lock_path(queue_file), holder=holder, op=op, task=task))
+        except OSError as exc:
+            raise IoError(f"{op}: cannot lock queue file {queue_file} ({queue_lock_path(queue_file)}): {exc}") from exc
+        yield
+
+
+def _new_file_mode() -> int:
+    """Return the mode a plain ``>`` redirection gives a new file under the current umask."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def commit_queue_text(path: Path, text: str | None, new_text: str, op: str) -> None:
+    """Write *new_text* over *path* atomically, keeping its permission bits.
+
+    The commit half of a queue read-change-write, for a caller holding
+    :func:`queue_update` since it read *text* (``None`` when the file did
+    not exist). Nothing is written when *new_text* equals *text*. A file
+    that does not exist yet is created with the mode a shell redirection
+    would give it (the umask default), not ``mkstemp``'s 0600. Text read
+    with ``surrogateescape`` (:func:`_read_queue_text`) is written back with
+    it, so a byte that is not UTF-8 in the file stays as it was.
+
+    Raises:
+        IoError: The write failed; *path* is untouched.
+    """
+    if new_text == text:
+        return
+    try:
+        atomic_write(path, new_text, prefix=".write_tmp_", errors="surrogateescape", preserve_mode=True)
+        if text is None:
+            os.chmod(path, _new_file_mode())
+    except OSError as exc:
+        raise IoError(f"{op}: failed writing queue file {path}: {exc}") from exc
+
+
+def _rewrite_queue(
+    path: Path,
+    op: str,
+    change: Callable[[str | None], str | None],
+    *,
+    keep_mode: bool = False,
+) -> bool:
+    """Rewrite *path* as ``change(current text)``, holding the queue lock for a write.
+
+    *change* gets the file's text (``None`` when it does not exist) and
+    returns the new text, or ``None`` when the file holds nothing to change.
+    It is first applied to an unlocked read: a result of ``None``, or text
+    equal to what was read, is a read alone and returns at once, taking no
+    lock and touching nothing beside the file. Otherwise the read and
+    *change* are made again holding :func:`queue_update`, so a write
+    another holder made in between is kept, and the result is written in
+    the same hold. No lock is taken when the file's directory is missing:
+    the write's own failure reports it.
+
+    Returns:
+        False when *change* returned ``None``; True otherwise.
+
+    Raises:
+        IoError: The file cannot be locked, read or written.
+    """
+    text = _read_queue_text(path, op)
+    new_text = change(text)
+    if new_text is None:
+        return False
+    if new_text == text:
+        return True
+    lock = queue_update(path, holder=_QUEUE_LOCK_HOLDER, op=op)
+    with lock if path.parent.is_dir() else contextlib.nullcontext():
+        text = _read_queue_text(path, op)
+        new_text = change(text)
+        if new_text is None:
+            return False
+        if keep_mode:
+            commit_queue_text(path, text, new_text, op)
+        elif new_text != text:
+            _write_or_raise_io(path, new_text)
+    return True
 
 
 def set_marker(
@@ -4785,13 +6036,15 @@ def set_marker(
     marker: str,
     *,
     ignore_case: bool = False,
+    keep_mode: bool = False,
 ) -> bool:
     """Rewrite the marker of every queue line for *item_key* to *marker*.
 
     Matches ``<ws>-<ws>[<anything>]<ws><item_key>`` followed by whitespace or
     end of line; the "[]" alias and any stale bracket content are accepted.
     Only the bracket content changes.  The file is rewritten atomically, and
-    only when its bytes would change.
+    only when its bytes would change; that write's read and rename are made
+    holding the queue lock (:func:`queue_update`).
 
     Args:
         queue_file:  Path to the queue or backlog .md file.
@@ -4799,6 +6052,9 @@ def set_marker(
                      name, or intake file stem).
         marker:      One of CANONICAL_MARKERS; "" is read as " ".
         ignore_case: Match *item_key* case-insensitively (intake backlogs).
+        keep_mode:   Keep the file's permission bits (the wake's marker
+                     write); otherwise the rewritten file has the shared
+                     atomic writer's mode.
 
     Returns:
         True when at least one line for *item_key* exists (whether or not
@@ -4810,16 +6066,14 @@ def set_marker(
         IoError:  The file exists but cannot be read or rewritten.
     """
     target = _canonical_marker(marker)
-    path = Path(queue_file)
-    text = _read_queue_text(path, "set_marker")
-    if text is None:
-        return False
-    new_text, count = replace_marker(text, item_key, target, ignore_case=ignore_case)
-    if count == 0:
-        return False
-    if new_text != text:
-        _write_or_raise_io(path, new_text)
-    return True
+
+    def _change(text: str | None) -> str | None:
+        if text is None:
+            return None
+        new_text, count = replace_marker(text, item_key, target, ignore_case=ignore_case)
+        return new_text if count else None
+
+    return _rewrite_queue(Path(queue_file), "set_marker", _change, keep_mode=keep_mode)
 
 
 def replace_marker(
@@ -4889,6 +6143,23 @@ def ensure_marker(text: str | None, item_key: str, marker: str) -> str:
     return text + suffix + f"\n## Queue\n\n{entry}\n"
 
 
+def write_ensure_marker(queue_file: Path | str, item_key: str, marker: str) -> None:
+    """Give *item_key*'s line in *queue_file* the marker *marker*, adding the line if needed.
+
+    :func:`ensure_marker` committed in one locked read-change-write
+    (:func:`queue_update`): discovery's backlog-cache flip. A missing file
+    becomes a new cache; its directory must exist. The file keeps its
+    permission bits and is not rewritten when its bytes would not change.
+
+    Raises:
+        OpsError: *marker* is not a queue marker.
+        IoError:  The file cannot be locked, read or written.
+    """
+    _rewrite_queue(
+        Path(queue_file), "write_ensure_marker", lambda text: ensure_marker(text, item_key, marker), keep_mode=True
+    )
+
+
 def _append_queue_entry(text: str, entry: str) -> str:
     """Return *text* with *entry* on its own line at the end of ``## Queue``.
 
@@ -4944,7 +6215,8 @@ def remove_marker(
     """Delete every queue line for *item_key*, newline included.
 
     Uses the same entry match as set_marker.  The file is rewritten
-    atomically when a line was removed.
+    atomically when a line was removed, holding the queue lock
+    (:func:`queue_update`) from the read to the write.
 
     Args:
         queue_file:  Path to the queue or backlog .md file.
@@ -4958,17 +6230,16 @@ def remove_marker(
     Raises:
         IoError: The file exists but cannot be read or rewritten.
     """
-    path = Path(queue_file)
-    text = _read_queue_text(path, "remove_marker")
-    if text is None:
-        return False
     entry_re = _marker_entry_re(item_key, ignore_case)
     line_re = re.compile(entry_re.pattern + r"[^\n]*\n?", entry_re.flags)
-    new_text, count = line_re.subn("", text)
-    if count == 0:
-        return False
-    _write_or_raise_io(path, new_text)
-    return True
+
+    def _change(text: str | None) -> str | None:
+        if text is None:
+            return None
+        new_text, count = line_re.subn("", text)
+        return new_text if count else None
+
+    return _rewrite_queue(Path(queue_file), "remove_marker", _change)
 
 
 def queue_entries(
@@ -5007,7 +6278,8 @@ def append_queue_lines(queue_file: Path | str, lines: list[str] | tuple[str, ...
     again, so re-running a move that was interrupted after this write
     leaves one copy.  A missing file is created holding just the appended
     lines; its directory must exist.  The file is rewritten atomically,
-    and only when at least one line is appended.  Markers are written as
+    and only when at least one line is appended, holding the queue lock
+    (:func:`queue_update`) from the read to the write.  Markers are written as
     given — this is how a line moves between queue files with its marker
     unchanged.
 
@@ -5027,19 +6299,26 @@ def append_queue_lines(queue_file: Path | str, lines: list[str] | tuple[str, ...
     for line in lines:
         if "\n" in line or "\r" in line:
             raise OpsError(f"append_queue_lines: a queue line must be one line, got {line!r}")
-    text = _read_queue_text(path, "append_queue_lines") or ""
-    present = set(text.splitlines())
-    new_lines = []
-    for line in lines:
-        if line not in present:
-            new_lines.append(line)
-            present.add(line)
-    if not new_lines:
-        return 0
-    if text and not text.endswith("\n"):
-        text += "\n"
-    _write_or_raise_io(path, text + "".join(f"{line}\n" for line in new_lines))
-    return len(new_lines)
+    appended = 0
+
+    def _change(current: str | None) -> str | None:
+        nonlocal appended
+        text = current or ""
+        present = set(text.splitlines())
+        new_lines = []
+        for line in lines:
+            if line not in present:
+                new_lines.append(line)
+                present.add(line)
+        appended = len(new_lines)
+        if not new_lines:
+            return current
+        if text and not text.endswith("\n"):
+            text += "\n"
+        return text + "".join(f"{line}\n" for line in new_lines)
+
+    _rewrite_queue(path, "append_queue_lines", _change)
+    return appended
 
 
 # ---------------------------------------------------------------------------
@@ -5091,9 +6370,13 @@ CLI_VERBS: tuple[str, ...] = (
     "remove_marker",
     "render_marker",
     "render_ensure_marker",
+    "commit_marker",
+    "commit_ensure_marker",
+    "append_queue_lines",
     "get_markers",
     "scan_queue",
     "unmerged_branch_commits",
+    "keep_detached_commits",
 )
 
 
@@ -5121,9 +6404,13 @@ def _cli_main(argv: list[str] | None = None) -> int:
         python3 -m pgai_agent_kanban.ops remove_marker QUEUE_FILE KEY [IGNORE_CASE]
         python3 -m pgai_agent_kanban.ops render_marker QUEUE_FILE KEY MARKER [IGNORE_CASE]
         python3 -m pgai_agent_kanban.ops render_ensure_marker QUEUE_FILE KEY MARKER
+        python3 -m pgai_agent_kanban.ops commit_marker QUEUE_FILE KEY MARKER [IGNORE_CASE]
+        python3 -m pgai_agent_kanban.ops commit_ensure_marker QUEUE_FILE KEY MARKER
+        python3 -m pgai_agent_kanban.ops append_queue_lines QUEUE_FILE LINE...
         python3 -m pgai_agent_kanban.ops get_markers   QUEUE_FILE KEY [IGNORE_CASE]
         python3 -m pgai_agent_kanban.ops scan_queue    QUEUE_FILE TASKS_ROOT ID_PATTERN LIMIT RULE...
         python3 -m pgai_agent_kanban.ops unmerged_branch_commits DEV_TREE BRANCH
+        python3 -m pgai_agent_kanban.ops keep_detached_commits WORKTREE BRANCH
 
     IGNORE_CASE, like the other trailing flags, is "1" to enable.
 
@@ -5384,6 +6671,44 @@ def _cli_main(argv: list[str] | None = None) -> int:
             text = _read_queue_text(Path(rest[0]), "render_ensure_marker")
             sys.stdout.write(ensure_marker(text, rest[1], rest[2]))
 
+        elif verb == "commit_marker":
+            # The wake's mark_backlog: render_marker's change made in one
+            # locked read-change-write, keeping the queue file's mode. The
+            # "no line" message is the wake writer's own.
+            if len(rest) < 3:
+                print(
+                    "write commit_marker: QUEUE_FILE, KEY and MARKER arguments are required",
+                    file=sys.stderr,
+                )
+                return 1
+            queue_file, key, marker = Path(rest[0]), rest[1], rest[2]
+            ignore_case = len(rest) > 3 and rest[3] == "1"
+            if not set_marker(queue_file, key, marker, ignore_case=ignore_case, keep_mode=True):
+                print(f"Could not update backlog entry for {key}", file=sys.stderr)
+                return 3
+
+        elif verb == "commit_ensure_marker":
+            # Discovery's backlog-cache flip: render_ensure_marker's change
+            # made in one locked read-change-write (write_ensure_marker).
+            if len(rest) < 3:
+                print(
+                    "write commit_ensure_marker: QUEUE_FILE, KEY and MARKER arguments are required",
+                    file=sys.stderr,
+                )
+                return 1
+            write_ensure_marker(Path(rest[0]), rest[1], rest[2])
+
+        elif verb == "append_queue_lines":
+            # Append whole queue lines (each skipped when already present)
+            # holding the queue lock: pm-agent.sh's PM backlog entry.
+            if len(rest) < 2:
+                print(
+                    "write append_queue_lines: QUEUE_FILE and at least one LINE argument are required",
+                    file=sys.stderr,
+                )
+                return 1
+            append_queue_lines(Path(rest[0]), rest[1:])
+
         elif verb == "get_markers":
             if len(rest) < 2:
                 print(
@@ -5416,6 +6741,20 @@ def _cli_main(argv: list[str] | None = None) -> int:
             if unique is not None:
                 print(f"{unique[0]} {unique[1]}")
 
+        elif verb == "keep_detached_commits":
+            # The wake's gate, teardown and create put the commits only a
+            # worktree's detached HEAD reaches on the task's branch first.
+            if len(rest) != 2:
+                print("write keep_detached_commits: WORKTREE and BRANCH arguments are required", file=sys.stderr)
+                return 1
+            try:
+                kept = _keep_detached_commits(Path(rest[0]), rest[1])
+            except DetachedCommitsNotKept as exc:
+                print(str(exc))
+                return 3
+            if kept is not None:
+                print(f"{kept.branch} {kept.count} {kept.tip}")
+
         else:
             print(
                 f"write: unknown verb {verb!r}\n"
@@ -5424,17 +6763,20 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 " deposit_intake,"
                 " close_item, set_needs_operator, wontdo_item, delete_item, reset_item,"
                 " set_marker, remove_marker, render_marker, render_ensure_marker,"
-                " get_markers, scan_queue, unmerged_branch_commits",
+                " commit_marker, commit_ensure_marker, append_queue_lines,"
+                " get_markers, scan_queue, unmerged_branch_commits, keep_detached_commits",
                 file=sys.stderr,
             )
             return 1
 
     except OpsError as exc:
-        # The message goes to stderr; the exit code comes from the one shared
-        # table (ops.errors.cli_exit_code) the operator API's ops adapter also
-        # uses: Ambiguous/Refused 2, NotFound 3, MountPinned/IoError 4, an
-        # intake no-clobber 3, any other OpsError 1.
-        print(exc, file=sys.stderr)
+        # The message goes to stderr -- a dual-channel block through the
+        # shared emitter, so it is recorded for the ambient project; the exit
+        # code comes from the one shared table (ops.errors.cli_exit_code) the
+        # operator API's ops adapter also uses: Ambiguous/Refused 2, NotFound
+        # 3, MountPinned/IoError 4, an intake no-clobber 3, any other
+        # OpsError 1.
+        _print_ops_error(exc)
         return cli_exit_code(exc)
 
     return 0
@@ -5457,11 +6799,7 @@ def _cli_campaign(verb: str, rest: list[str]) -> int:
     try:
         change = defer(ctx, rest[1], rest[2]) if verb == "defer" else undefer(ctx, rest[1])
     except OpsError as exc:
-        contract = parse_error_contract(str(exc))
-        if contract is None:
-            print(exc, file=sys.stderr)
-        else:
-            emit_error_contract(contract["error"], contract["message"], contract["remedy"])
+        _print_refusal(exc)
         return 1
     print(change.narration)
     return 0
@@ -5472,13 +6810,50 @@ def _print_refusal(exc: OpsError) -> None:
 
     A refusal carrying the dual-channel block goes through the shared
     emitter, so it is recorded for the ambient project exactly as the bash
-    emitter records it; any other refusal is printed as is.
+    emitter records it; any other refusal is printed as is. The project
+    resolver's own refusals (``names_no_project``) are recorded for no
+    project: no project resolved, and the ambient name -- the one the
+    command was given, or an unrelated inherited one -- is the name that
+    failed, as the bash resolver clears it for its own two refusals.
     """
     contract = parse_error_contract(str(exc))
     if contract is None:
         print(exc, file=sys.stderr)
-    else:
+        return
+    with _ambient_project_cleared(getattr(exc, "names_no_project", False)):
         emit_error_contract(contract["error"], contract["message"], contract["remedy"])
+
+
+@contextlib.contextmanager
+def _ambient_project_cleared(clear: bool) -> Iterator[None]:
+    """Run the body with ``PGAI_PROJECT_NAME`` unset when *clear*, then restore it."""
+    saved = os.environ.pop("PGAI_PROJECT_NAME", None) if clear else None
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.environ["PGAI_PROJECT_NAME"] = saved
+
+
+def _print_ops_error(exc: OpsError) -> None:
+    """Print an OpsError that reached the CLI's final handler, recording a refusal.
+
+    When the error's text is exactly one dual-channel block -- the shape
+    ``format_error_contract`` builds, as ``close.invalid_state`` and
+    ``close.duplicate_pointer_missing`` are -- it is printed through
+    :func:`_print_refusal`, so the shared emitter records it for the ambient
+    project (``PGAI_PROJECT_NAME``) like every other dual-channel CLI
+    refusal. Re-emitting reproduces the text byte for byte, so stderr is
+    unchanged. Any other text -- plain prose, or a block with text around it
+    that re-emitting would drop -- is printed as is and records nothing.
+    """
+    text = str(exc)
+    contract = parse_error_contract(text)
+    if contract is not None and all(contract.values()):
+        if format_error_contract(contract["error"], contract["message"], contract["remedy"]) == text:
+            _print_refusal(exc)
+            return
+    print(exc, file=sys.stderr)
 
 
 def _cli_set_needs_operator(rest: list[str]) -> int:

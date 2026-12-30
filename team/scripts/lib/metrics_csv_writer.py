@@ -454,6 +454,10 @@ def append_rc_row(
                 )
                 if file_size == 0:
                     writer.writeheader()
+                elif not existing_text.endswith("\n"):
+                    # A last row left without its line break (a hand edit)
+                    # stays a row of its own rather than taking the new one.
+                    fh.write("\n")
 
                 # ------------- Append data row -------------------------------
                 writer.writerow(row_dict)

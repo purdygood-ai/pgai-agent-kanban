@@ -13,9 +13,8 @@
 # task's logs/dispatch.jsonl ledger (dispatch_record_* in
 # overwatch_protocol.sh). This check resolves the task's most recent
 # dispatch from that ledger, extracts that span of the batch log, and
-# matches the signatures against its last 50 lines (for an agent's own
-# agent_unclassified block, against the provider's error lines among them;
-# see below). A BLOCKED task with no
+# matches the signatures against the provider's own error lines among its
+# last 50 lines (see below). A BLOCKED task with no
 # ledger (never dispatched by a wake, or dispatched before the ledger
 # existed) or whose recorded batch log is gone is narrated as skipped —
 # never an error, never a handled case, and never a reason to stop the
@@ -23,19 +22,24 @@
 #
 # Transient signatures: the transient class of the provider-error signature
 # table (config/provider-error-signatures.txt), read through
-# provider_signatures.sh. A tail is transient only when that is its class; a
-# billing or refusal signature in the same tail outranks it, so such a task is
-# never requeued here.
+# provider_signatures.sh. What is classed is the provider's own error lines
+# in the tail, by the wake's rule and selector (agent_block_provider_lines,
+# wake_agent_block_scan.sh); the agent's own text in the span is never
+# classed, in either direction. Those lines are transient only when that is
+# their class: a billing or refusal provider line beside a 5xx outranks it,
+# so such a task is never requeued here, while a refusal or billing word in
+# the agent's text ("403 Forbidden", "quota exceeded") never stops a
+# transient provider line requeuing it.
 #
 # A block its agent wrote itself (## Block Record reason_code
-# agent_unclassified) is classed on the provider's own error lines only, by
-# the wake's rule and selector (agent_block_provider_lines,
-# wake_agent_block_scan.sh): the whole tail must class transient AND the
-# provider lines alone must class transient. The tail ends with the agent's
-# own final reply, which can name a file rate_limit.sh or say "500 chars";
-# prose like that requeues nothing, and the agent's ## Blockers, Needs Human
-# and Block Record are left exactly as written. A task with no Block Record,
-# or any other reason code, is classed on the whole tail as above.
+# agent_unclassified) is requeued only through a transient provider line.
+# The tail ends with the agent's own final reply, which can name a file
+# rate_limit.sh or say "500 chars"; prose like that requeues nothing, and the
+# agent's ## Blockers, Needs Human and Block Record are left exactly as
+# written. A span holding no provider error line at all, under a block with
+# no Block Record or any other reason code (one the wake or OVERWATCH wrote,
+# not the agent), is classed on the whole tail instead: no agent reply
+# competes with a provider line there.
 #
 # This module reads and writes the SAME durable ## Transient Retry
 # record that wake_common.sh's handle_working_after_exit owns (see
@@ -73,7 +77,12 @@
 #      live is refused as the same defect and filed no second time.
 #   2. Log action via overwatch_log_action.
 #   3. Escalate the task's Needs Human to yes (also when the bug was
-#      already filed); its state is left BLOCKED.
+#      already filed); its state is left BLOCKED. A task already escalated
+#      -- Block Record reason_code transient_api_error and a ## Blocked
+#      Reason saying the retry cap or ceiling was reached, in the wake's
+#      wording or this check's -- is left unchanged and narrated "already
+#      escalated", so later sweeps stamp no new last_blocked_at for the
+#      runaway detector to count.
 #
 # Worktree cleanup (requeue path only, inside the locked fix):
 #   The requeue runs under overwatch_halt_first_fix, holding the project's
@@ -274,30 +283,35 @@ _ctae_matches_transient_signature() {
 # _ctae_span_classes_transient <status_file> <text>
 # Class a BLOCKED task's span by the module header's rule. Returns:
 #   0 -- transient: requeue (or bug-file at the ceiling)
-#   1 -- no transient class (none, or a billing/refusal signature outranks it)
+#   1 -- no transient class (none, or a billing/refusal provider line
+#        outranks it)
 #   2 -- the signature table cannot be read (its error contract is on stderr)
 #   3 -- the task's Block Record reason_code is agent_unclassified and the
 #        transient match is only in the agent's own prose: no provider error
 #        line (agent_block_provider_lines) classes transient
-# The Block Record is read only once the whole span classes transient, so a
-# span without a transient signature costs no record read.
+# The provider's own error lines decide whenever the span has any. The whole
+# span is classed only when no provider line classes transient: to tell a
+# prose-only agent_unclassified match (3) from no match (1), and for a block
+# with no provider line at all that its agent did not write.
 # ---------------------------------------------------------------------------
 _ctae_span_classes_transient() {
     local status_file="$1" text="${2:-}"
-    local rc=0
+    local lines rc=0
+    lines="$(agent_block_provider_lines "${text}")"
+    if [[ -n "${lines}" ]]; then
+        _ctae_matches_transient_signature "${lines}" || rc=$?
+        (( rc == 1 )) || return "${rc}"
+    fi
+
+    rc=0
     _ctae_matches_transient_signature "${text}" || rc=$?
     (( rc == 0 )) || return "${rc}"
 
     local code=""
     code="$(block_record_field "${status_file}" reason_code "")" || code=""
-    [[ "${code}" == "agent_unclassified" ]] || return 0
-
-    _ctae_matches_transient_signature "$(agent_block_provider_lines "${text}")" || rc=$?
-    case "${rc}" in
-        0) return 0 ;;
-        2) return 2 ;;
-        *) return 3 ;;
-    esac
+    [[ "${code}" == "agent_unclassified" ]] && return 3
+    [[ -n "${lines}" ]] && return 1
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -317,6 +331,28 @@ _ctae_read_requeue_count() {
     else
         echo "0"
     fi
+}
+
+# ---------------------------------------------------------------------------
+# _ctae_already_escalated <status_file>
+# Return 0 when the task is already parked at the ceiling and says so: its
+# Block Record reason_code is transient_api_error and its ## Blocked Reason
+# says the retry cap or retry ceiling was reached -- in the wake's wording
+# ("retry cap 3 reached", wake_lifecycle.sh) or this check's own ("retry
+# ceiling reached (3/3, ..."). Matched case-insensitively, tolerant of the
+# spacing and of a number between the noun and "reached". Return 1
+# otherwise: a task at the ceiling that does not say so yet is escalated.
+# ---------------------------------------------------------------------------
+_ctae_already_escalated() {
+    local status_file="$1"
+    local code=""
+    code="$(block_record_field "${status_file}" reason_code "")" || code=""
+    [[ "${code}" == "transient_api_error" ]] || return 1
+
+    local reason
+    reason="$(_ctae_extract_field "${status_file}" "Blocked Reason")"
+    reason="${reason,,}"
+    [[ "${reason}" =~ retry[[:space:]]+(cap|ceiling)([[:space:]]+[0-9]+)?[[:space:]]+reached ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -366,6 +402,8 @@ _ctae_file_bug() {
 
     overwatch_deposit_bug check-transient-api-error "${project_name}" \
         "$(_ctae_bug_slug "${kind}" "${task_id}")" "${title}" <<EOF
+**Severity:** medium
+
 ## Status
 open
 
@@ -858,8 +896,8 @@ overwatch_check_transient_api_error() {
             continue
         fi
 
-        # Check for transient signature (an agent_unclassified block: on the
-        # provider's own error lines only; see the module header).
+        # Check for transient signature (on the provider's own error lines;
+        # see the module header).
         local class_rc=0
         _ctae_span_classes_transient "${task_status}" "${log_tail}" || class_rc=$?
         if (( class_rc == 3 )); then
@@ -931,6 +969,15 @@ overwatch_check_transient_api_error() {
             || true
 
             echo "check-transient-api-error: ${task_id}: ${outcome}" >&2
+
+            # A task already parked at the ceiling, and saying so, is left
+            # exactly as found: escalating it again would stamp a fresh
+            # last_blocked_at on every sweep, which the runaway detector
+            # reads as a new block of the same task and reason.
+            if _ctae_already_escalated "${task_status}"; then
+                echo "check-transient-api-error: ${task_id}: already escalated (## Blocked Reason says the retry ceiling was reached); status.md left unchanged" >&2
+                continue
+            fi
 
             # Escalate Needs Human=yes so exactly-at-cap is never
             # left in limbo — consistent with wake_common.sh's

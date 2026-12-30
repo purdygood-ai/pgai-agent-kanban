@@ -18,7 +18,11 @@
 #
 # Canonical shape — the one regex every id-accepting site validates against
 # before an id is joined onto a directory path:
-#   ^(CLAUDE-)?[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$
+#   ^(CLAUDE-)?[A-Z]+-[0-9]{8}-([0-9]{3}|[1-9][0-9]{3,5})-[a-z0-9-]+$
+# The sequence field is the number written as %03d: exactly three digits
+# (zero-padded) below 1000, four to six digits with no leading zero from
+# 1000 to 999999 — CODER-YYYYMMDD-999-slug is followed by
+# CODER-YYYYMMDD-1000-slug, while -0999- and -01- are outside the shape.
 # The optional CLAUDE- participant prefix is the legacy form older task
 # folders still carry; it is admitted so those ids keep parsing, and it is
 # the only optional part. Anything else — '..', a path separator, a dot, an
@@ -65,12 +69,17 @@
 # Python's re module read identically, so a bash caller and a python3
 # heredoc validate against the same literal instead of each carrying a
 # copy. This function is the single source of that pattern; every validator
-# calls it rather than restating the regex.
+# calls it rather than restating the regex. Python readers share the same
+# literal as TASK_ID_PATTERN in pgai_agent_kanban/lib/task_id_shape.py.
+#
+# The sequence field accepts the number written as %03d: three digits
+# (zero-padded) below 1000, four to six digits with no leading zero from
+# 1000 to 999999, so a day past sequence 999 keeps producing canonical ids.
 #
 # Output: the pattern (stdout). Exit: always 0.
 # ---------------------------------------------------------------------------
 kanban_task_id_pattern() {
-    printf '%s\n' '^(CLAUDE-)?[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$'
+    printf '%s\n' '^(CLAUDE-)?[A-Z]+-[0-9]{8}-([0-9]{3}|[1-9][0-9]{3,5})-[a-z0-9-]+$'
 }
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,10 @@ row); it classifies as ``escalate``.
 Every row carries a ``decision`` (:class:`RowDecision`): what resolves the
 block once triage itself has nothing (more) to do — one of ``DECISION_VERBS``
 (an existing operator write) used at most ``budget`` times on one task, then
-an operator-inbox question. ``escalate`` is never a decision and never a row
+an operator-inbox question. The decision's optional ``cases`` give that
+question and its answer per Block Record evidence value: the first case whose
+``key=value`` the record's evidence carries replaces them
+(:meth:`RowDecision.texts_for`). ``escalate`` is never a decision and never a row
 action; it is only the classifier's verdict that triage takes no step, which
 :mod:`pgai_agent_kanban.overwatch.decide` turns into the row's decision.
 
@@ -233,7 +236,10 @@ _ROW_REQUIRED_KEYS = frozenset({"action", "max_attempts", "cooldown_s", "backoff
 #: action passes it to _validate_step as an accepted key.
 _DECISION_KEY = "decision"
 _DECISION_REQUIRED_KEYS = frozenset({"inbox", "answer"})
-_DECISION_OPTIONAL_KEYS = frozenset({"verb", "budget"})
+_DECISION_OPTIONAL_KEYS = frozenset({"verb", "budget", "cases"})
+_CASE_KEYS = frozenset({"inbox", "answer"})
+#: A case key: an evidence key (an identifier), ``=``, and the value it names.
+_CASE_KEY_RE = re.compile(r"^\s*([A-Za-z0-9_][A-Za-z0-9_.-]*)\s*=\s*(\S+)\s*$")
 #: Uses of a decision verb on one task when the row names no ``budget``.
 DEFAULT_DECISION_BUDGET = 1
 _ROW_OPTIONAL_KEYS = frozenset({"params", "cooldown_before_first", "otherwise", "decision"})
@@ -300,6 +306,18 @@ class Step:
 
 
 @dataclasses.dataclass(frozen=True)
+class DecisionCase:
+    """The question and answer a decision asks when the Block Record's
+    evidence carries ``key=value`` (key normalised, value matched without
+    regard to case)."""
+
+    key: str
+    value: str
+    inbox: str
+    answer: str
+
+
+@dataclasses.dataclass(frozen=True)
 class RowDecision:
     """What resolves a block once triage has no step (left) to take.
 
@@ -311,12 +329,26 @@ class RowDecision:
                 adds the runnable return-to-BACKLOG and close commands).
         verb    one of DECISION_VERBS, tried first; None for inbox only.
         budget  times the verb may be used on one task (0 without a verb).
+        cases   per-evidence questions, in table order (see :meth:`texts_for`).
     """
 
     inbox: str
     answer: str
     verb: str | None = None
     budget: int = 0
+    cases: tuple[DecisionCase, ...] = ()
+
+    def texts_for(self, evidence: Mapping[str, str]) -> tuple[str, str]:
+        """The ``(inbox, answer)`` templates for a record with *evidence*.
+
+        *evidence* is the record's parsed evidence (``parse_evidence``). The
+        first case whose key the evidence carries with the case's value wins;
+        with none, the decision's own question and answer.
+        """
+        for case in self.cases:
+            if evidence.get(case.key, "").strip().lower() == case.value:
+                return case.inbox, case.answer
+        return self.inbox, self.answer
 
 
 @dataclasses.dataclass(frozen=True)
@@ -544,7 +576,45 @@ def _validate_backoff(where: str, raw: Any, cooldown_s: int, problems: list) -> 
     return Backoff(factor=factor, cap_s=cap_s)
 
 
-_DECISION_SHAPE = "{inbox: QUESTION, answer: TEXT} or {verb: NAME, budget: N, inbox: QUESTION, answer: TEXT}"
+_DECISION_SHAPE = (
+    "{inbox: QUESTION, answer: TEXT} or {verb: NAME, budget: N, inbox: QUESTION, answer: TEXT}, "
+    "either with optional cases: {KEY=VALUE: {inbox: QUESTION, answer: TEXT}}"
+)
+
+
+def _validate_cases(where: str, raw: Any, problems: list) -> tuple[DecisionCase, ...] | None:
+    """Validate a decision's ``cases``; None (with problems recorded) when any case is unusable."""
+    where = f"{where} cases"
+    if not isinstance(raw, dict) or not raw:
+        problems.append(f"{where}: must be a non-empty mapping {{KEY=VALUE: {{inbox: QUESTION, answer: TEXT}}}}")
+        return None
+    cases: list[DecisionCase] = []
+    ok = True
+    for case_key, body in raw.items():
+        match = _CASE_KEY_RE.match(case_key) if isinstance(case_key, str) else None
+        if match is None:
+            problems.append(f"{where}: case key {case_key!r} must be KEY=VALUE, e.g. signature=auth")
+            ok = False
+            continue
+        if not isinstance(body, dict) or set(body) != _CASE_KEYS:
+            shown = sorted(body) if isinstance(body, dict) else type(body).__name__
+            problems.append(f"{where} {case_key!r}: must be exactly {{inbox: QUESTION, answer: TEXT}}, got {shown}")
+            ok = False
+            continue
+        texts = {key: body[key] for key in _CASE_KEYS}
+        if any(not isinstance(value, str) or not value.strip() for value in texts.values()):
+            problems.append(f"{where} {case_key!r}: inbox and answer must be non-empty text")
+            ok = False
+            continue
+        cases.append(
+            DecisionCase(
+                key=re.sub(r"[-.\s]+", "_", match.group(1)).lower(),
+                value=match.group(2).lower(),
+                inbox=" ".join(texts["inbox"].split()),
+                answer=" ".join(texts["answer"].split()),
+            )
+        )
+    return tuple(cases) if ok else None
 
 
 def _validate_decision(where: str, raw: Any, problems: list) -> RowDecision | None:
@@ -586,10 +656,11 @@ def _validate_decision(where: str, raw: Any, problems: list) -> RowDecision | No
             problems.append(f"{where}: budget is only for a decision that names a verb")
         elif not _is_whole(budget) or budget < 1:
             problems.append(f"{where}: budget {budget!r} must be a whole number of at least 1")
-    if missing or set(texts) != _DECISION_REQUIRED_KEYS:
+    cases = _validate_cases(where, raw["cases"], problems) if "cases" in raw else ()
+    if missing or set(texts) != _DECISION_REQUIRED_KEYS or cases is None:
         return None
     if "verb" not in raw:
-        return RowDecision(inbox=texts["inbox"], answer=texts["answer"])
+        return RowDecision(inbox=texts["inbox"], answer=texts["answer"], cases=cases)
     if verb not in DECISION_VERBS or ("budget" in raw and (not _is_whole(budget) or budget < 1)):
         return None
     return RowDecision(
@@ -597,6 +668,7 @@ def _validate_decision(where: str, raw: Any, problems: list) -> RowDecision | No
         answer=texts["answer"],
         verb=verb,
         budget=budget if "budget" in raw else DEFAULT_DECISION_BUDGET,
+        cases=cases,
     )
 
 

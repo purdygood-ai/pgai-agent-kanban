@@ -83,13 +83,16 @@ class WakeEntry(NamedTuple):
 
 
 def _parse_timestamp(ts_str: str) -> datetime | None:
-    """Parse an ISO 8601 timestamp string (``Z`` or ``+HH:MM`` suffix) into
-    a timezone-aware datetime; a value with no offset stays naive.
+    """Parse an ISO 8601 timestamp string into a timezone-aware datetime.
+
+    A ``Z`` or ``+HH:MM`` suffix is honoured; a value with no offset is read
+    as UTC, like every other timestamp reader in the package, so it compares
+    with the aware window cutoff.
 
     Returns None when the string cannot be parsed so callers can skip
     malformed lines gracefully.
     """
-    return try_parse_iso(ts_str, naive_as_utc=False)
+    return try_parse_iso(ts_str)
 
 
 def parse_log_file(path: pathlib.Path, cutoff: datetime | None) -> list[WakeEntry]:

@@ -27,7 +27,10 @@
 # FLAGS:
 #   --rc <version>         Report for a specific RC (e.g. v0.24.12).
 #                          Reads projects/<project>/metrics/rc/<version>.json.
-#                          On-demand aggregation is invoked when the file is missing.
+#                          On-demand aggregation is invoked when the file is missing
+#                          and a task of that version has a tokens.json or the project
+#                          has release-state/<version>.json; a version with neither
+#                          writes nothing and exits 2.
 #   --day <YYYY-MM-DD>     Report for a specific UTC day.
 #                          Reads projects/<project>/metrics/day/<date>.json.
 #                          On-demand aggregation is invoked when the file is missing,
@@ -80,7 +83,8 @@
 # ON-DEMAND AGGREGATION:
 #   When --rc or --day is requested and the corresponding rollup file is missing,
 #   metrics-report.sh attempts to invoke metrics_aggregator.py to build it on
-#   demand before reporting. A --day rollup older than the newest task
+#   demand before reporting; a missing --rc rollup is built only for a version
+#   some task tokens.json or release-state/<version>.json names. A --day rollup older than the newest task
 #   tokens.json timestamped on that day, or one still counting a task whose
 #   tokens.json has since been re-stamped onto another day, is rebuilt the
 #   same way. Only the
@@ -296,6 +300,17 @@ if [[ ! -d "$KANBAN_ROOT" ]]; then
     exit 1
 fi
 
+# --- The python3 check, on its own ahead of the report: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never a report that no roll-up was found. ---
+if ! pp_python_check pgai_agent_kanban.metrics; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the report runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and nothing was read or written.
+    # CENSUS-ANCHOR: metrics-report-python-too-old-01
+    exit 1
+fi
+
 # ===========================================================================
 # MODE: reliability  --  print reliability streaks (text) or reliability.json
 # ===========================================================================
@@ -427,8 +442,16 @@ if [[ "$MODE" == "rc" ]]; then
     RC_VERSION="$(_normalise_rc "$RC_VERSION")"
     RC_FILE="${METRICS_RC_DIR}/${RC_VERSION}.json"
 
+    # A missing rollup is built only for a release something records: a task
+    # tokens.json attributed to it, or its release-state/<version>.json. A
+    # version nothing names (a typo) saves no empty rollup. When the count
+    # cannot be read, the rollup is built as before.
     if [[ ! -f "$RC_FILE" ]]; then
-        _invoke_aggregator "--rc" "$RC_VERSION"
+        if [[ -f "${PROJECT_DIR}/release-state/${RC_VERSION}.json" ]] \
+            || [[ "$(pp_run_ops pgai_agent_kanban.metrics.rollup_freshness inputs \
+                    --tasks-dir "${PROJECT_DIR}/tasks" --rc "$RC_VERSION" 2>/dev/null)" != "0" ]]; then
+            _invoke_aggregator "--rc" "$RC_VERSION"
+        fi
     fi
 
     if [[ ! -f "$RC_FILE" ]]; then

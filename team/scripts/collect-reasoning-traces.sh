@@ -26,7 +26,8 @@
 # Exit codes:
 #   0   Success (zero matching traces is not an error; an empty bundle is emitted).
 #   1   Configuration error (missing agent-type, invalid --last value, unknown
-#       --project name, or missing required environment).
+#       --project name, a --project with no value or an empty one, or missing
+#       required environment).
 #
 # Path resolution:
 #   Scans the per-project task-notes folders:
@@ -83,7 +84,8 @@ _show_help() {
     echo "Exit codes:"
     echo "  0   Success (zero matching traces is not an error; an empty bundle is emitted)."
     echo "  1   Configuration error (missing agent-type, invalid --last value, unknown"
-    echo "      --project name, or missing required environment)."
+    echo "      --project name, a --project with no value or an empty one, or missing"
+    echo "      required environment)."
     exit 0
 }
 
@@ -115,18 +117,23 @@ while [[ $_i -lt ${#_args[@]} ]]; do
             fi
             _i=$(( _next + 1 ))
             ;;
-        --project)
-            _next=$(( _i + 1 ))
-            if [[ $_next -ge ${#_args[@]} ]]; then
-                echo "ERROR: --project requires a project name argument" >&2
-                print_usage_and_exit 1 "$_USAGE_TEXT"
+        --project | --project=*)
+            if [[ "$arg" == --project=* ]]; then
+                PROJECT_FILTER="${arg#--project=}"
+                _i=$(( _i + 1 ))
+            else
+                PROJECT_FILTER="${_args[$(( _i + 1 ))]:-}"
+                _i=$(( _i + 2 ))
             fi
-            PROJECT_FILTER="${_args[$_next]}"
-            _i=$(( _next + 1 ))
-            ;;
-        --project=*)
-            PROJECT_FILTER="${arg#--project=}"
-            _i=$(( _i + 1 ))
+            if [[ -z "$PROJECT_FILTER" || "$PROJECT_FILTER" == --* ]]; then
+                source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/error_contract.sh"
+                # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would collect every project
+                PGAI_PROJECT_NAME="" pgai_emit_error_contract "collect_reasoning_traces.project_needs_value" \
+                    "collect-reasoning-traces.sh: --project needs a value (see collect-reasoning-traces.sh --help)" \
+                    "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+                # CENSUS-ANCHOR: collect-reasoning-traces-project-needs-value-01
+                exit 1
+            fi
             ;;
         --*)
             echo "ERROR: Unknown flag: ${arg}" >&2

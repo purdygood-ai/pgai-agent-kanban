@@ -26,12 +26,12 @@ Run bare, it walks every registered project and prints one line each, carrying t
 | `RUNNING` | A task is WORKING, or a task that reached DONE or WONT-DO still has its agent session running (the line says when the wake stops it). The line names the task, its state, and how many whole minutes it has held that state — so a lane that keeps picking work up and putting it down again does not read as healthy just because something is technically running. | Nowhere, unless the minute count is implausible. Then "Chain seems slow." |
 | `IDLE` | Nothing is WORKING and nothing is BLOCKED. This covers a project disabled in `projects.cfg`, a project holding only queued work, and a project with no non-terminal tasks at all; the line names which. | "Where did my work go?", if you expected something to be moving. |
 | `BLOCKED` | A task named an obstacle and stopped. The line names the task, and its remedy half is the `task-status.sh` command that returns the task to `BACKLOG` once the obstacle is resolved. | That task's `status.md`. |
-| `HALTED` | A project-scoped `HALT` file, the fleet-wide one at the kanban root, the operator stop file or a provider usage-limit pause is holding the whole project. | "Where did my work go?", the HALT flow. |
+| `HALTED` | A project-scoped `HALT` file, the fleet-wide one at the kanban root, the operator stop file, a provider usage-limit pause, a missing dev tree, an unusable temp root or a `kanban.cfg` setting or `secrets` file every wake refuses to start on is holding the whole project. A missing dev tree holds that project alone; an unusable temp root or a refused setting holds every project. The line names each cause and prints its fix. | "Where did my work go?", the HALT flow. |
 | `STUCK-LOCK` | Nothing is WORKING or BLOCKED, work is queued, and the project's own lock is stale or carries no provenance record, so nothing can pick the work up. The remedy half is the `release-locks.sh --release` command to run. | Run the printed command as printed; it already carries `--force` when the release needs it. |
 
 `IDLE` and a healthy `RUNNING` are ordinary operation. `BLOCKED`, `HALTED` and `STUCK-LOCK` want you, and each names the file, task or lock behind it.
 
-**One scope note that applies to every flow below.** `HALTED` names every halt holding the lane: a project-scoped `HALT` file at `projects/<name>/HALT`, the fleet-wide `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT`, or both, each with the unhalt command for its scope (`unhalt.sh --project <name>` or `unhalt-global.sh`), and beside them the operator stop file (with its `rm -f` remedy) or a provider usage-limit pause (with the time it ends) when either is stopping dispatch. So `HALTED` on some projects and not others means a per-project halt, while `HALTED` everywhere, naming the root `HALT`, means the fleet-wide flag is set. To check the fleet-wide flag directly:
+**One scope note that applies to every flow below.** `HALTED` names every halt holding the lane: a project-scoped `HALT` file at `projects/<name>/HALT`, the fleet-wide `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT`, or both, each with the unhalt command for its scope (`unhalt.sh --project <name>` or `unhalt-global.sh`), and beside them the operator stop file (with its `rm -f` remedy), a provider usage-limit pause (with the time it ends), an unusable temp root (with the `[paths] tmp_root` fix in `kanban.cfg`), a `kanban.cfg` setting or `secrets` file every wake refuses to start on (with the refusal's own remedy) or a missing dev tree (with the `project.cfg` edit or `git clone` that restores it) when any of them is stopping dispatch. So `HALTED` on some projects and not others means a per-project halt or a missing dev tree, while `HALTED` everywhere means the fleet-wide flag, the stop file, a provider pause, an unusable temp root or a refused setting; the line's own text says which. To check the fleet-wide flag directly:
 
 ```bash
 ls "$PGAI_AGENT_KANBAN_ROOT_PATH/HALT" 2>/dev/null
@@ -58,7 +58,7 @@ One command, one line per project, and it separates the four cases immediately:
 - **Every lane `RUNNING`, minute counts plausible.** The chain is working. What you are calling slow is heavy work, and the rest of this section is about why each tick takes longer than it should.
 - **Lanes `RUNNING` but the minute counts keep climbing past anything the task should need.** This is the throttling and overload signature: the agents are alive and being denied cycles. Go to step 2.
 - **Any lane `HALTED` or `BLOCKED`.** The chain is not slow, it is stopped, and the line names the file or task holding it. Leave this section and read "Where did my work go?" or "RC will not ship."
-- **Every lane `IDLE`.** Nothing is queued, cron is not firing at all, or the fleet-wide `HALT` is set — the scope caveat above separates those. Skip to step 4.
+- **Every lane `IDLE`.** Nothing is queued, or cron is not firing at all; a `HALT` file, the fleet-wide one included, reads `HALTED`, never `IDLE`. Skip to step 4.
 
 Add `--details` for a project whose verdict you do not believe. A lock with an implausible age, or a queue tail whose raw markers disagree with the tasks' real states, explains a stalled lane faster than any log will.
 
@@ -102,7 +102,7 @@ If a non-kanban process is hot, address it directly. If the disk is full, run th
 
 Only after the hosting and OS layers are clean should you look at the chain itself. Step 1 already ruled out the halted and blocked cases, so what is left here is cron and cost.
 
-1. Open the dashboard and check the metrics window. In tmux: `Ctrl-B 6`. Read the most recent RC's `wall_time`. A long wall time means an individual task ran long, not that the chain is stuck — the system is working as designed, just on heavy work.
+1. Open the dashboard and check window 7, `rc-metrics`. In tmux: `Ctrl-b 7`. Read the most recent RC's `wall_time`. A long wall time means an individual task ran long, not that the chain is stuck — the system is working as designed, just on heavy work.
 2. Verify cron is actually firing:
 
    ```bash
@@ -159,11 +159,11 @@ That is a preview. Read it, then run again with `--apply` to delete.
 If the underlying state is healthy but the tmux session itself has accumulated render glitches or is wedged on a stale read, recycle it.
 
 ```bash
-tmux kill-session -t kanban
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/dashboard/kill.sh"
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/dashboard/create.sh"
 ```
 
-Substitute your actual session name if you renamed it from the default. The dashboard re-scans on first paint, so the first load after recycle may still be slow until the cache is warm.
+Both scripts resolve the session name themselves: `--session`, then `PGAI_DASHBOARD_SESSION_NAME`, then `kanban.cfg` `[dashboard] session_name`, then `pgai-kanban-dashboard`. The dashboard re-scans on first paint, so the first load after recycle may still be slow until the cache is warm.
 
 ## RC will not ship
 
@@ -177,7 +177,7 @@ An RC that sits open past its expected ship time is signaling one of four things
 
 The verdict word routes you directly:
 
-- **`HALTED`** — a project-scoped `HALT` file, the fleet-wide one, the operator stop file or a provider usage-limit pause is holding this project, and the line names it with its remedy. For a `HALT`, jump to step 4; you can skip steps 2 and 3 entirely.
+- **`HALTED`** — a project-scoped `HALT` file, the fleet-wide one, the operator stop file, a provider usage-limit pause, a missing dev tree, an unusable temp root or a `kanban.cfg` setting or `secrets` file every wake refuses to start on is holding this project, and the line names it with its remedy. For a `HALT`, jump to step 4; you can skip steps 2 and 3 entirely. For a missing dev tree, an unusable temp root or a refused setting, run the command the line prints.
 - **`BLOCKED`** — a task named an obstacle and stopped, and the remedy half of the line names that task. If it is a CM task, go to step 3 and read its `status.md`. If it is a CODER, WRITER or TESTER task, the RC is not stuck on release mechanics at all — it is stuck on the work, and the named task tells you on what.
 - **`RUNNING`** — the chain is still working the RC. Check the minute count before concluding anything is wrong; an RC that is merely long is not an RC that will not ship.
 - **`IDLE`** — nothing is WORKING and nothing is BLOCKED, yet an RC is open. That is the case step 2 and step 5 exist for: TESTER has already spoken, or CM's push is failing silently.
@@ -186,13 +186,13 @@ The `--details` pane also prints the Active RC and every pending requirements bu
 
 ### 2. Check TESTER's recommendation
 
-The most common reason an RC does not ship is that TESTER ran and recommended against shipping. Find the most recent TESTER task for the project and read its report:
+TESTER's report decides how the release ships, and under `ship_posture = matrix` whether it ships at all. Find the most recent TESTER task for the project and read its report:
 
 ```bash
 ls -t "$PGAI_AGENT_KANBAN_ROOT_PATH"/projects/*/tasks/TESTER-*/artifacts/report.md 2>/dev/null | head -1
 ```
 
-Open the file and look at the `## Recommendation` field. If it is `BLOCK` or `SHIP-WITH-SERIOUS-CONCERNS`, the chain is doing exactly what it should: declining to ship a degraded build. Read the report's findings, address them on the source branch, and let the chain re-run TESTER on the next cycle.
+Open the file and look at the `## Recommendation` field. TESTER gives one of three: `PASS`, `SHIP-WITH-CONCERNS` or `SHIP-WITH-SERIOUS-CONCERNS`. Under `ship_posture = always`, the shipped value, a `SHIP-WITH-SERIOUS-CONCERNS` report still ships: the release goes out with Status `NON-FUNCTIONAL` and the reason under the notes' `## Known Issues`. Under `ship_posture = matrix`, serious concerns with a large fix (trigger 3) or systemic risk high (trigger 2) halt the release; read the report's findings, address them on the source branch, and let the chain re-run TESTER on the next cycle. The full policy is in [`docs/OPERATIONS.md`, "Ship posture — shipping through a ship-policy stop"](OPERATIONS.md#ship-posture--shipping-through-a-ship-policy-stop).
 
 ### 3. Check the most recent CM task
 
@@ -339,7 +339,7 @@ Three different scenarios all look like "my work has vanished": the chain is pau
 Read the verdicts against the three scenarios:
 
 - **`HALTED` on one or more projects.** That project's chain is paused, not lost. Go to the HALT flow immediately below; the verdict line already names the file holding the project and the trigger recorded in it.
-- **`IDLE` everywhere, with tasks you know exist.** Nothing is being pulled. Per the scope caveat in "Start here," this is also how a fleet-wide `HALT` looks, so check that file first; if it is absent, the crontab probably did not survive a restart, and the restart flow is yours.
+- **`IDLE` everywhere, with tasks you know exist.** Nothing is being pulled. A `HALT` file, the fleet-wide one included, reads `HALTED` rather than `IDLE` (the scope note in "Start here"), so a halt is not the cause: the crontab probably did not survive a restart, and the restart flow is yours.
 - **`RUNNING` or `BLOCKED`, with the work visibly progressing or stopped on a named obstacle.** The chain has your work and is acting on it. The thing that vanished is almost certainly an edit you made in the wrong tree — go to the manual-edit flow.
 
 Run this before you `rm` anything. The most expensive mistake available in this section is deleting a `HALT` file that was carrying a real signal, and the verdict line names the trigger before you touch it.
@@ -542,7 +542,7 @@ verbose_mode = true
 verbose_agents = pm,coder,writer,tester,cm
 ```
 
-- `verbose_mode` — master switch for that project. When `true`, agents listed in `verbose_agents` emit extra diagnostic output (expanded INI reads, queue scans, git operations) to their debug log on every wake. Default is `false`.
+- `verbose_mode` — master switch for that project. When `true`, agents listed in `verbose_agents` emit extra diagnostic output (expanded INI reads, queue scans, git operations) to their debug log on every wake. Default is `false`. Only `true` turns it on: any other word (`True`, `yes`, `on`) is refused with an error that names the value, the file and a `sed` line that writes `false`, printed once per wake batch on stderr and in the batch log, and reads as `false`.
 - `verbose_agents` — comma-separated list of agent roles that emit debug logs when `verbose_mode = true`. Allowed values are `pm`, `coder`, `writer`, `tester`, `cm`. Default is all five. Narrow the list to silence agents you do not care about — for example, `verbose_agents = coder,writer` keeps the debug stream focused while you investigate a CODER issue.
 
 Both keys live under `[debug]`. If the section or either key is absent, the default is "off" for that project — no debug output regardless of what other projects have configured.

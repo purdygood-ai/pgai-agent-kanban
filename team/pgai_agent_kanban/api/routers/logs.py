@@ -9,11 +9,13 @@ Kinds and their required params:
 
   wake       (param: agent)           → <kanban_root>/logs/cron-<agent>.log
   cm         (no params)              → <kanban_root>/logs/cron-cm.log
-  agent      (params: project, agent) → <kanban_root>/projects/<project>/logs/agents/<agent>.log
+  agent      (params: project, agent) → the newest wake batch log the agent wrote for the project,
+                                        <kanban_root>/logs/agents/<agent>-batch-<YYYYMMDD>-<HHMMSS>-<project>.log
+                                        (newest by the stamp in its name)
   debug      (params: project, agent) → <kanban_root>/projects/<project>/logs/debug/<agent>.log
   overwatch  (param: project)         → <kanban_root>/projects/<project>/logs/overwatch/sweep.log
                                         when project == "global":
-                                        <kanban_root>/logs/overwatch.log
+                                        <kanban_root>/logs/cron-overwatch-sweep.log
   api-server (no params)              → <temp_root>/api/api-server.log
 
 Query parameters:
@@ -35,14 +37,17 @@ HTTP status:
          exists on disk — file-not-found is not a 404, it is a 200 with exit_code 1).
   422  : validation failure — missing required param, traversal detected,
          invalid agent value, or invalid tail value.
-  404  : unknown kind (returned as a JSON object, not a detail string).
+  404  : unknown kind (returned as a JSON object, not a detail string:
+         {"error": "unknown log kind", "kind": <kind>, "warnings": [...]}).
 
 Path confinement invariant:
 
   Every path reaching the filesystem is FULLY CONSTRUCTED from trusted components
   (kanban_root from app config, a literal kind-specific sub-path, and validated
   whitelist-checked param values).  No user-supplied string is concatenated into
-  a path without first being checked against a whitelist.  Traversal attempts in
+  a path without first being checked against a whitelist.  The ``agent`` kind's
+  batch log is chosen by listing <kanban_root>/logs/agents/ and matching the
+  exact name pattern built from the validated values, never from a client path.  Traversal attempts in
   agent or project params (e.g. ``../../etc/passwd``, ``..%2F..``) return 422
   BEFORE any filesystem open() is attempted.
 
@@ -60,6 +65,7 @@ Project validation:
 from __future__ import annotations
 
 import pathlib
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -277,12 +283,29 @@ def _resolve_cm_path(kanban_root: pathlib.Path) -> pathlib.Path:
     return kanban_root / "logs" / "cron-cm.log"
 
 
-def _resolve_agent_path(kanban_root: pathlib.Path, project: str, agent: str) -> pathlib.Path:
-    """Resolve the per-project agent log path.
+def _agent_batch_log_name(project: str, agent: str, stamp: str = "<YYYYMMDD>-<HHMMSS>") -> str:
+    """The wake batch log name *agent* writes for *project* (``lib/wake_bootstrap.sh``)."""
+    return f"{agent}-batch-{stamp}-{project}.log"
 
-    Path: <kanban_root>/projects/<project>/logs/agents/<agent>.log
+
+def _resolve_agent_path(kanban_root: pathlib.Path, project: str, agent: str) -> pathlib.Path | None:
+    """Resolve the newest wake batch log *agent* wrote for *project*.
+
+    Path: <kanban_root>/logs/agents/<agent>-batch-<YYYYMMDD>-<HHMMSS>-<project>.log,
+    newest by the stamp in its name.  The match is exact on the agent prefix,
+    the two stamp fields and the ``-<project>.log`` suffix, so project ``app``
+    never matches a log of project ``my-app``.  Returns None when no such
+    file exists (or the directory cannot be listed).
     """
-    return kanban_root / "projects" / project / "logs" / "agents" / f"{agent}.log"
+    pattern = re.compile(rf"{re.escape(agent)}-batch-(\d{{8}})-(\d{{6}})-{re.escape(project)}\.log")
+    try:
+        names = [entry.name for entry in (kanban_root / "logs" / "agents").iterdir() if entry.is_file()]
+    except OSError:
+        return None
+    stamped = [(m.group(1) + m.group(2), name) for name in names if (m := pattern.fullmatch(name))]
+    if not stamped:
+        return None
+    return kanban_root / "logs" / "agents" / max(stamped)[1]
 
 
 def _resolve_debug_path(kanban_root: pathlib.Path, project: str, agent: str) -> pathlib.Path:
@@ -296,11 +319,12 @@ def _resolve_debug_path(kanban_root: pathlib.Path, project: str, agent: str) -> 
 def _resolve_overwatch_path(kanban_root: pathlib.Path, project: str) -> pathlib.Path:
     """Resolve the overwatch sweep log path.
 
-    When project == "global": <kanban_root>/logs/overwatch.log
+    When project == "global": <kanban_root>/logs/cron-overwatch-sweep.log, the
+    log the OVERWATCH sweep's cron line appends to.
     Otherwise: <kanban_root>/projects/<project>/logs/overwatch/sweep.log
     """
     if project == _GLOBAL_SENTINEL:
-        return kanban_root / "logs" / "overwatch.log"
+        return kanban_root / "logs" / "cron-overwatch-sweep.log"
     return kanban_root / "projects" / project / "logs" / "overwatch" / "sweep.log"
 
 
@@ -380,7 +404,7 @@ def get_log_tail(
     # -----------------------------------------------------------------------
     if kind not in _KNOWN_KINDS:
         return JSONResponse(
-            content={"error": "unknown log kind", "kind": kind},
+            content={"error": "unknown log kind", "kind": kind, "warnings": warnings},
             status_code=404,
         )
 
@@ -395,7 +419,8 @@ def get_log_tail(
     # -----------------------------------------------------------------------
     kanban_root: pathlib.Path = request.app.state.api_cfg.kanban_root
 
-    log_path: pathlib.Path
+    log_path: pathlib.Path | None
+    missing_name = ""
 
     if kind == "wake":
         # Required: agent
@@ -427,6 +452,7 @@ def get_log_tail(
         registered = _read_registered_projects(kanban_root)
         project_val = _validate_project_param(project, registered, allow_global=False)
         log_path = _resolve_agent_path(kanban_root, project_val, agent_val)
+        missing_name = _agent_batch_log_name(project_val, agent_val)
 
     elif kind == "debug":
         # Required: project, agent
@@ -482,7 +508,10 @@ def get_log_tail(
     # Step 4: Read the file — the ONLY filesystem access in this handler.
     # The path was fully constructed from trusted components above.
     # -----------------------------------------------------------------------
-    exit_code, stdout, stderr = _tail_file(log_path, tail_n)
+    if log_path is None:
+        exit_code, stdout, stderr = 1, "", f"Log file not found: {missing_name}"
+    else:
+        exit_code, stdout, stderr = _tail_file(log_path, tail_n)
 
     return JSONResponse(
         content={

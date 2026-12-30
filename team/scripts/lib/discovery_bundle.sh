@@ -14,11 +14,13 @@
 #
 # Public entry point
 # -------------------
-#   discovery_scan_stale_requirements <project_name>
+#   discovery_scan_stale_requirements <project_name> [--registered NAME...]
 #       For each *.md file in requirements/, emits one TSV line
 #       (filename, target_version, current_live, cross_project_hint) for
 #       every stale, orphaned, non-bundle file found. Always returns 0
-#       (empty output when nothing is stale). Called directly by
+#       (empty output when nothing is stale). --registered hands it the
+#       project registry a caller already read, so a caller scanning every
+#       project reads projects.cfg once. Called directly by
 #       team/scripts/dashboard/attention.sh and
 #       team/scripts/list-stale-requirements.sh — neither of which sources
 #       this file directly; both source team/scripts/lib/discovery.sh, which
@@ -39,7 +41,7 @@
 #     pp_requirements_dir, pp_project_root, pp_last_released_version.
 #   team/scripts/lib/projects.sh — projects_cfg_list (optional; cross-project
 #     hints are skipped silently when this function is not available).
-#   team/scripts/lib/discovery_state.sh — _disc_read_bundle_field (used for
+#   team/scripts/lib/discovery_state.sh — _disc_read_status_word (used for
 #     the ## Status: done retirement check).
 
 # Guard against double-sourcing.
@@ -123,16 +125,27 @@ is_requirements_bundle_file() {
 #
 # Arguments:
 #   $1 — project_name (required)
+#   --registered NAME... — optional: the registered project names, as the
+#        caller already read them from projects.cfg; the hint check uses
+#        them instead of reading the registry itself (a caller scanning
+#        every project reads it once, not once per project).
 #
 # Requires: semver_lte (from lib/semver.sh), pp_requirements_dir,
 #           pp_project_root, projects_cfg_list (from lib/projects.sh, if
-#           already loaded by the caller). If projects_cfg_list is not
-#           available, cross-project hints are skipped silently.
+#           already loaded by the caller, and only when --registered is not
+#           given). If neither is available, cross-project hints are
+#           skipped silently.
 #
 # Returns 0 always (empty output when no stale files found).
 # ---------------------------------------------------------------------------
 discovery_scan_stale_requirements() {
     local project_name="${1:-}"
+    local registered_given=false
+    local -a registered_names=()
+    if [[ "${2:-}" == "--registered" ]]; then
+        registered_given=true
+        registered_names=("${@:3}")
+    fi
     project_name="$(pp_require_project_context "${project_name:-}")" || return 1
 
     local requirements_dir release_notes_dir dev_release_notes_dir
@@ -169,7 +182,13 @@ discovery_scan_stale_requirements() {
     # projects_cfg_list may not be available if projects.sh was not sourced;
     # in that case we silently skip the hint check.
     local all_project_names=()
-    if declare -F projects_cfg_list >/dev/null 2>&1; then
+    if [[ "$registered_given" == "true" ]]; then
+        local _pn
+        for _pn in ${registered_names[@]+"${registered_names[@]}"}; do
+            [[ -z "$_pn" || "$_pn" == "$project_name" ]] && continue
+            all_project_names+=("$_pn")
+        done
+    elif declare -F projects_cfg_list >/dev/null 2>&1; then
         while IFS= read -r _pn; do
             [[ -z "$_pn" || "$_pn" == "$project_name" ]] && continue
             all_project_names+=("$_pn")
@@ -197,15 +216,15 @@ discovery_scan_stale_requirements() {
             continue
         fi
 
-        # Honor ## Status: done as authoritative retirement signal.
-        # A requirements file that declares ## Status: done was explicitly marked
-        # shipped by the operator.  Skip it unconditionally, before the (more
+        # Honor ## Status: done as authoritative retirement signal (its first
+        # word, so 'done (shipped)' counts).  A requirements file that
+        # declares ## Status: done was explicitly marked shipped by the
+        # operator.  Skip it unconditionally, before the (more
         # expensive) release-notes lookup.  This mirrors the done-suppression
         # already used in the bundle pickup path (~line 523) and the discovery
         # bundle path (~line 1612).
         local _req_status
-        _req_status="$(_disc_read_bundle_field "$req_file" "Status" 2>/dev/null || echo "open")"
-        _req_status="${_req_status,,}"  # lowercase
+        _req_status="$(_disc_read_status_word "$req_file")"
         if [[ "$_req_status" == "done" ]]; then
             continue
         fi

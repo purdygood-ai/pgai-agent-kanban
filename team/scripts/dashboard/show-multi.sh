@@ -16,23 +16,33 @@
 # Layout (--mode header; queues and progress print one block per project
 # in their own panes):
 #   framework: v0.21.0    13:42:31 EDT    HALT: off
-#   (HALT GLOBAL / HALT PROJECT while halted; HALT-AFTER GLOBAL <event> /
-#   HALT-AFTER PROJECT while draining and nothing is halted; HALT: unknown
+#   (HALT GLOBAL / HALT PROJECT while halted; HALT-AFTER PROJECT while a
+#   project is draining and nothing is halted; HALT: unknown
 #   when unreadable; followed by "STOP file: <path>" while the wake stop
 #   file exists)
 #
 #   ═══ pgai-agent-kanban (priority 1) ═══
 #     RC: v0.21.0    Last Released: v0.20.0    HALT(local): off
-#   (HALT(local): YES while halted, HALT-AFTER <event> while draining,
-#   unknown when unreadable)
+#   (HALT(local): YES while halted -- YES, HALT-AFTER <event> when a
+#   HALT-AFTER is pending beside the HALT --, HALT-AFTER <event> while
+#   draining, unknown when unreadable)
 #
 #   ═══ video-editor (priority 2) ═══
 #     RC: none    Last Released: none    HALT(local): off
 #
 #   Next cron firings: pm: in 6 min   coder: in 1 min
+#   (with pseudocron.cfg as the schedule and the bundled scheduler not
+#   running: "Next cron firings: bundled scheduler not running; start it
+#   with <the command that starts it> ...")
 #
 # When projects.cfg has a single entry, show-multi.sh delegates to the
 # single-project show-header.sh (legacy single-project layout).
+#
+# When projects.cfg registers no project (or is missing) and
+# PGAI_PROJECT_NAME is unset, every mode prints "(no projects registered)"
+# and exits 0; the header prints its framework line first (and any stop
+# file) and a "Register one:" line after. With PGAI_PROJECT_NAME set, each
+# mode runs the single-project script for that project instead.
 #
 # Shared gather: with two or more registered projects the three modes read
 # one main-window snapshot (lib/snapshot.sh, beside the other dashboard
@@ -228,18 +238,28 @@ while IFS= read -r line; do
   PROJECTS+=("$line")
 done < <(KANBAN_ROOT="$KANBAN_ROOT" projects_cfg_list 2>/dev/null || true)
 
-# --- Fallback: if projects.cfg is empty or missing, use single-project mode ---
+# --- Fallback: if projects.cfg is empty or missing ---
+# With PGAI_PROJECT_NAME set: single-project legacy mode -- call the
+# per-project script with no --project flag (it reads PGAI_PROJECT_NAME),
+# preserving the single-project layout. With it unset there is no project
+# to render yet (a fresh install before its first create-project.sh): every
+# mode prints the no-projects state and exits 0 -- it shows no counts, so
+# nothing that was not read. The header still prints the framework line
+# (version, time, fleet HALT state, any stop file) below.
+NO_PROJECTS=false
 if [[ ${#PROJECTS[@]} -eq 0 ]]; then
-  # Single-project legacy mode — call the per-project script with no --project
-  # flag, preserving the existing single-project layout. In queues mode that
-  # reads PGAI_PROJECT_NAME's project; with it unset, show-queues.sh refuses
-  # (show_queues.no_project, exit 1, nothing on stdout) and exec passes the
-  # refusal and its exit status straight through -- the pane never shows
-  # counts that were not read.
+  if [[ -n "${PGAI_PROJECT_NAME:-}" ]]; then
+    case "$MODE" in
+      header)   exec "${SCRIPT_DIR}/show-header.sh" "${PASSTHRU[@]}" ;;
+      queues)   exec "${SCRIPT_DIR}/show-queues.sh" "${PASSTHRU[@]}" ;;
+      progress) exec "${SCRIPT_DIR}/show-progress.sh" "${PASSTHRU[@]}" ;;
+      *) echo "show-multi.sh: unknown mode '$MODE'" >&2; exit 1 ;;
+    esac
+  fi
+  NO_PROJECTS=true
   case "$MODE" in
-    header)   exec "${SCRIPT_DIR}/show-header.sh" "${PASSTHRU[@]}" ;;
-    queues)   exec "${SCRIPT_DIR}/show-queues.sh" "${PASSTHRU[@]}" ;;
-    progress) exec "${SCRIPT_DIR}/show-progress.sh" "${PASSTHRU[@]}" ;;
+    header) ;;
+    queues|progress) echo "(no projects registered)"; exit 0 ;;
     *) echo "show-multi.sh: unknown mode '$MODE'" >&2; exit 1 ;;
   esac
 fi
@@ -328,7 +348,8 @@ main_window_snapshot_load() {
   return 0
 }
 
-if [[ "$MODE" == "header" || "$MODE" == "queues" || "$MODE" == "progress" ]] \
+if [[ "$NO_PROJECTS" != "true" ]] \
+  && [[ "$MODE" == "header" || "$MODE" == "queues" || "$MODE" == "progress" ]] \
   && main_window_shared_wanted && main_window_snapshot_load; then
   MAIN_WINDOW_SHARED=true
 fi
@@ -349,14 +370,15 @@ case "$MODE" in
     # Fleet halt state from the status bar's own reader (dashboard_halt_rows,
     # the same status_line facts call over the same project list). A halt
     # wins over a drain: GLOBAL when the kanban-root HALT exists, PROJECT
-    # when only projects' HALT files do; then HALT-AFTER GLOBAL <event> for
-    # a draining kanban-root HALT-AFTER, HALT-AFTER PROJECT for a draining
-    # project; none otherwise. A facts call that failed reads "unknown" and
-    # the header says "HALT: unknown", never "HALT: off". The shared
-    # snapshot carries the same rows.
+    # when only projects' HALT files do; then HALT-AFTER PROJECT for a
+    # draining project; none otherwise. A project's halted row comes before
+    # its draining one and keeps it halted; the drain beside it is kept to
+    # name too. A facts call that failed reads "unknown" and the header says
+    # "HALT: unknown", never "HALT: off". The shared snapshot carries the
+    # same rows.
     HALT_SUMMARY="none"
     _halt_global_drain=""
-    declare -A _HALT_LOCAL_STATE=() _HALT_LOCAL_EVENT=()
+    declare -A _HALT_LOCAL_STATE=() _HALT_LOCAL_EVENT=() _HALT_LOCAL_DRAIN=()
     while IFS=$'\t' read -r _halt_state _halt_scope _halt_described; do
       case "$_halt_state" in
         unknown)
@@ -371,15 +393,14 @@ case "$MODE" in
           fi
           ;;
         draining)
-          if [[ "$_halt_scope" == "GLOBAL" ]]; then
-            _halt_global_drain="HALT-AFTER GLOBAL${_halt_described:+ ${_halt_described}}"
-          elif [[ -z "$_halt_global_drain" ]]; then
-            _halt_global_drain="HALT-AFTER PROJECT"
-          fi
+          _halt_global_drain="HALT-AFTER PROJECT"
           ;;
       esac
       if [[ -n "$_halt_scope" && "$_halt_scope" != "GLOBAL" ]]; then
-        _HALT_LOCAL_STATE["$_halt_scope"]="$_halt_state"
+        [[ "$_halt_state" == "draining" ]] && _HALT_LOCAL_DRAIN["$_halt_scope"]=1
+        if [[ "${_HALT_LOCAL_STATE[$_halt_scope]:-}" != "halted" ]]; then
+          _HALT_LOCAL_STATE["$_halt_scope"]="$_halt_state"
+        fi
         _HALT_LOCAL_EVENT["$_halt_scope"]="$_halt_described"
       fi
     done < <(
@@ -419,6 +440,14 @@ case "$MODE" in
       "$HALT_GLOBAL_STR" "$STOP_FILE_STR"
     echo ""
 
+    # No project registered yet: the framework line above, then how to
+    # register the first one.
+    if [[ "$NO_PROJECTS" == "true" ]]; then
+      echo "(no projects registered)"
+      echo "Register one: scripts/create-project.sh --project <name>"
+      exit 0
+    fi
+
     # Per-project section
     for proj in "${PROJECTS[@]}"; do
       if [[ "$MAIN_WINDOW_SHARED" == "true" ]]; then
@@ -435,8 +464,10 @@ case "$MODE" in
         LAST_RELEASED="${MW_PROJECT[$proj|LAST_RELEASED]:-none}"
       else
         RELEASE_STATE="${KANBAN_ROOT}/projects/${proj}/release-state.md"
-        # A vX.Y.Z version; anything else (missing, empty, malformed) reads "none".
-        ACTIVE_RC="$(release_state_active_rc "$RELEASE_STATE" none)"
+        # A vX.Y.Z version; a missing file, an empty value or "none" reads
+        # "none", and a file that could not be read or a value that is not a
+        # version reads "unknown".
+        ACTIVE_RC="$(release_state_active_rc "$RELEASE_STATE" none unknown)"
 
         # Resolve last-released via the canonical helper (pp_last_released_version).
         # Map the v0.0.0 sentinel to "none" to preserve the "no releases yet" UX.
@@ -451,6 +482,9 @@ case "$MODE" in
       # Per-project HALT (separate from global), from the same rows.
       if [[ "$HALT_SUMMARY" == "unknown" ]]; then
         HALT_LOCAL_STR="${C_HALT}HALT(local): unknown${RESET}"
+      elif [[ "${_HALT_LOCAL_STATE[$proj]:-}" == "halted" && -n "${_HALT_LOCAL_DRAIN[$proj]:-}" ]]; then
+        _halt_local_event="${_HALT_LOCAL_EVENT[$proj]:-}"
+        HALT_LOCAL_STR="${C_HALT}HALT(local): YES, HALT-AFTER${_halt_local_event:+ ${_halt_local_event}}${RESET}"
       elif [[ "${_HALT_LOCAL_STATE[$proj]:-}" == "halted" ]]; then
         HALT_LOCAL_STR="${C_HALT}HALT(local): YES${RESET}"
       elif [[ "${_HALT_LOCAL_STATE[$proj]:-}" == "draining" ]]; then
@@ -467,7 +501,10 @@ case "$MODE" in
 
     # Cron firings (global, rendered once at the bottom)
     CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "${KANBAN_ROOT}/pm-agent/lib/cron_parser.py")"
-    if [[ -n "$CRONTAB_TEXT" ]]; then
+    if dashboard_schedule_stopped_notice "$CRONTAB_TEXT"; then
+      # A pseudocron schedule the bundled scheduler is not running: no firing to show.
+      printf '%sNext cron firings:%s %s%s%s\n' "$C_HEADER" "$RESET" "$C_DRAIN" "$DASHBOARD_SCHEDULE_STOPPED_NOTICE" "$RESET"
+    elif [[ -n "$CRONTAB_TEXT" ]]; then
       # cron_parser.py is resolved from the live-install anchor only.
       # The dev tree is DATA to the live runtime; executing python code under
       # PGAI_DEV_TREE_PATH is prohibited for live-runtime scripts.

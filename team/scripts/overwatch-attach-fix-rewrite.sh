@@ -14,9 +14,11 @@
 # (_run_lane_a) finds the blamed bug carrying an attributed rewrite and
 # runs steps (b)-(e) on its next firing instead of declining.
 #
-# All validation and the fail-loud preconditions (missing bug file, no
-# existing '## Fix' section, empty forbidden_approach, empty
-# ground_truth_refs) live in fix_rewrite.py. This wrapper carries no
+# All validation and the fail-loud preconditions (missing bug file, empty or
+# blank forbidden_approach or correct_direction, no ground_truth_refs or a
+# blank one) live in fix_rewrite.py; a bug
+# with no '## Fix' section is accepted, and the appended block then leaves
+# out its two pointers to that section. This wrapper carries no
 # business logic: it delegates to the shared pp_run_ops helper (which
 # resolves a correct, cwd-independent PYTHONPATH) and forwards every
 # argument unchanged.

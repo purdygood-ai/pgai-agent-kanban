@@ -31,6 +31,20 @@ The chain writers (CHAIN_WRITERS):
                           reason names the counter
     zero-progress-cap     reserved for a zero-progress-cap HALT writer
 
+The release (``cm-release``) and the runaway stop (``overwatch-runaway``)
+also write the error they stopped on as comment lines, the dual-channel
+error contract with each line behind ``# ``::
+
+    # error:   <stable error key>
+    # message: <what stopped and why>
+    # remedy:  <what to do next>
+
+:func:`halt_error` reads those three back for the readers that show a HALT
+(``why.sh``, ``verdict-report.sh``, ``GET /verdicts``). A comment line that
+follows a field and is not itself a ``# <key>:`` line continues that field
+(a message or remedy that ran over several lines), and the field's lines are
+joined to one line.
+
 Bash writers print the lines themselves; Python writers call
 :func:`provenance_lines`. A Python writer that ends its body with a
 ``# Resume:`` line builds the command with :func:`unhalt_command` (project
@@ -53,8 +67,12 @@ new file: ``ops.write.halt`` appends one line to the existing HALT::
 (:func:`operator_mark_line`). The chain's own lines stay for the readers that
 display them, but the mark makes the HALT the operator's: a decision wake
 never clears it, and an OVERWATCH repair whose HALT it is leaves it in place
-when the repair ends. :func:`has_operator_mark` is the one test for it; the
-bash side (``overwatch_protocol.sh``) matches the same key.
+when the repair ends. An OVERWATCH repair whose HALT was touched or edited
+while it ran appends the same line when it keeps that HALT, so no later
+sweep removes it. :func:`append_operator_mark` is the one writer of the
+line, :func:`has_operator_mark` the one test for it; the bash side
+(``overwatch_protocol.sh``) matches the same key and appends through the
+``mark-operator`` command below.
 
 Classification
 --------------
@@ -95,6 +113,7 @@ Public API
     WRITER_OVERWATCH_RUNAWAY, WRITER_ZERO_PROGRESS_CAP, CHAIN_WRITERS
     provenance_lines(writer, reason, trigger=None) -> list[str]
     operator_mark_line(at=None) -> str
+    append_operator_mark(halt_path) -> bool
     has_operator_mark(text) -> bool
     installed_script_command(kanban_root, script, *args) -> str
     halt_command(kanban_root, project) -> str
@@ -102,16 +121,22 @@ Public API
     unhalt_command(kanban_root, project) -> str
     unhalt_global_command(kanban_root) -> str
     trigger_number(text) -> str | None
+    halt_error(text) -> HaltError
     classify_halt(halt_path, *, kanban_root=None) -> HaltProvenance
 
-Command line (reads only)::
+Command line::
 
     python3 -m pgai_agent_kanban.overwatch.halt_provenance classify HALT_PATH \\
         [--kanban-root DIR] [--json]
+    python3 -m pgai_agent_kanban.overwatch.halt_provenance mark-operator HALT_PATH
 
-Prints ``origin<TAB>writer<TAB>reason<TAB>trigger<TAB>source`` (``-`` for a
-field with no value), or the full result as JSON with ``--json``, and exits
-0. Exit 2 is a usage error.
+``classify`` reads only: it prints
+``origin<TAB>writer<TAB>reason<TAB>trigger<TAB>source`` (``-`` for a field
+with no value), or the full result as JSON with ``--json``, and exits 0.
+``mark-operator`` appends the operator mark to an existing HALT
+(:func:`append_operator_mark`) and exits 0, or exits 1 with a line on stderr
+when the file is gone or cannot be written; it never creates a HALT. Exit 2
+is a usage error.
 """
 
 from __future__ import annotations
@@ -155,9 +180,12 @@ __all__ = [
     "WRITER_OVERWATCH_REPAIR",
     "WRITER_OVERWATCH_RUNAWAY",
     "WRITER_ZERO_PROGRESS_CAP",
+    "HaltError",
     "HaltProvenance",
+    "append_operator_mark",
     "classify_halt",
     "halt_command",
+    "halt_error",
     "halt_global_command",
     "has_operator_mark",
     "installed_script_command",
@@ -231,6 +259,16 @@ _TRIGGER_NUMBER_RE = re.compile(r"\btrigger[ \t_-]*#?(\d+[a-z]?)(?![A-Za-z0-9])"
 
 _NO_VALUE = frozenset({"", "-", "none", "n/a"})
 
+#: The error-contract fields a chain HALT carries as comment lines (see "The provenance block").
+_ERROR_FIELDS = ("error", "message", "remedy")
+
+# A comment line of a HALT body, the text after its ``#`` captured.
+_COMMENT_LINE_RE = re.compile(r"^[ \t]*#(.*)$")
+# The text of a ``# <key>: <value>`` comment line: a key word, then a colon
+# at the end or before a blank, so ``https://...`` and ``a: b`` with a blank
+# in the key do not start a field.
+_COMMENT_KEY_RE = re.compile(r"^[ \t]*([A-Za-z][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$")
+
 
 @dataclasses.dataclass(frozen=True)
 class HaltProvenance:
@@ -272,6 +310,49 @@ class HaltProvenance:
         data = dataclasses.asdict(self)
         data["is_chain"] = self.is_chain
         return data
+
+
+@dataclasses.dataclass(frozen=True)
+class HaltError:
+    """The error a HALT body carries in its ``# error:``, ``# message:`` and ``# remedy:`` lines.
+
+    Each field is one line (a field written over several lines is joined),
+    or None when the body has no such line or it holds nothing.
+    """
+
+    error: str | None = None
+    message: str | None = None
+    remedy: str | None = None
+
+
+def halt_error(text: str) -> HaltError:
+    """The error key, message and remedy the HALT body *text* carries.
+
+    Reads the ``# error:``, ``# message:`` and ``# remedy:`` comment lines a
+    chain writer puts in its HALT (the first of each wins), liberal in
+    spacing, key case and line endings. A comment line after a field that is
+    not a ``# <key>:`` line itself continues the field; a line that is not a
+    comment, or any other key, ends it. A field's lines are joined to one
+    line. Parses *text* only: the caller has already read the file.
+    """
+    found: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        comment = _COMMENT_LINE_RE.match(line)
+        if comment is None:
+            current = None
+            continue
+        keyed = _COMMENT_KEY_RE.match(comment.group(1))
+        if keyed is None:
+            if current is not None:
+                current.append(comment.group(1))
+            continue
+        key = keyed.group(1).lower()
+        current = None
+        if key in _ERROR_FIELDS and key not in found:
+            current = found[key] = [keyed.group(2) or ""]
+    values = {key: one_line(" ".join(parts)) or None for key, parts in found.items()}
+    return HaltError(**values)
 
 
 def _normalize_writer(value: str) -> str:
@@ -342,6 +423,36 @@ def operator_mark_line(at: datetime.datetime | None = None) -> str:
     moment = (at or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
     stamp = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
     return f"# {OPERATOR_MARK_KEY}: held by the operator since {stamp}; only the operator removes this HALT"
+
+
+def append_operator_mark(halt_path: str | os.PathLike[str]) -> bool:
+    """Append :func:`operator_mark_line` to the existing HALT at *halt_path*.
+
+    Opens without ``O_CREAT``, so a HALT removed meanwhile is never recreated
+    holding only the mark, and writes the line in one ``write`` call, after a
+    newline when the file does not end with one.
+
+    Returns:
+        True when the mark was appended; False when *halt_path* does not exist.
+
+    Raises:
+        OSError: the file exists but cannot be opened or written.
+    """
+    path = Path(halt_path)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            ends_open = path.stat().st_size > 0 and not path.read_bytes().endswith(b"\n")
+        except OSError:
+            ends_open = False
+        line = ("\n" if ends_open else "") + operator_mark_line() + "\n"
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
 
 
 def has_operator_mark(text: str) -> bool:
@@ -594,9 +705,11 @@ def _field(value: str | None) -> str:
 
 
 def main(argv: list | None = None) -> int:
-    """Run the CLI: ``classify HALT_PATH`` prints the HALT's provenance.
+    """Run the CLI: ``classify HALT_PATH`` prints the HALT's provenance;
+    ``mark-operator HALT_PATH`` makes an existing HALT the operator's.
 
-    Exit codes: 0 answered (including ``absent``); 2 usage error.
+    Exit codes: 0 answered (including ``absent``) or marked; 1 nothing to
+    mark (no file) or the mark could not be written; 2 usage error.
     """
     parser = argparse.ArgumentParser(
         prog="python3 -m pgai_agent_kanban.overwatch.halt_provenance",
@@ -614,7 +727,23 @@ def main(argv: list | None = None) -> int:
         help="the kanban root whose logs/ holds the sentinel-writes log (default: derived from the HALT's directory)",
     )
     classify_p.add_argument("--json", action="store_true", help="print the full result as one JSON object")
+    mark_p = sub.add_parser(
+        "mark-operator",
+        help="Append the '# halt-operator:' line to an existing HALT file (never creates one).",
+    )
+    mark_p.add_argument("halt_path", help="the HALT file, e.g. $PGAI_AGENT_KANBAN_ROOT_PATH/projects/demo/HALT")
     args = parser.parse_args(argv)
+
+    if args.command == "mark-operator":
+        try:
+            marked = append_operator_mark(args.halt_path)
+        except OSError as exc:
+            print(f"halt_provenance: cannot mark {args.halt_path} as the operator's: {exc}", file=sys.stderr)
+            return 1
+        if not marked:
+            print(f"halt_provenance: no HALT at {args.halt_path}; nothing to mark", file=sys.stderr)
+            return 1
+        return 0
 
     result = classify_halt(args.halt_path, kanban_root=args.kanban_root)
     if args.json:

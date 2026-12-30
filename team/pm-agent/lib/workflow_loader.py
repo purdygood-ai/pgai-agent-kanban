@@ -3,8 +3,9 @@
 Workflow YAML files define a complete pipeline: what inputs a workflow expects,
 which agents participate, what steps run in order, and what output is produced.
 
-Each workflow type is a plugin directory under ``team/workflows/<type>/``
-containing at minimum ``workflow.cfg`` and ``workflow.sh``.  A type that needs
+Each workflow type is a plugin directory under ``team/workflows/<type>/`` in a
+source checkout -- ``workflows/<type>/`` on an installed root, which install.sh
+copies there -- containing at minimum ``workflow.cfg`` and ``workflow.sh``.  A type that needs
 PM decomposition richness beyond the simple wf_agents roster carries an
 optional ``pipeline.yaml`` inside that directory.  Types without a
 ``pipeline.yaml`` use the simple path (roster from ``wf_agents``) — the same
@@ -12,8 +13,9 @@ behavior ``testing-only`` runs, now the documented default for custom types.
 
 File search order for load_workflow (first match wins):
   1. $KANBAN_ROOT/workflows/<name>.yaml              (project-local flat override)
-  2. $KANBAN_ROOT/team/workflows/<name>/pipeline.yaml  (plugin directory — canonical)
-  3. $KANBAN_ROOT/team/workflows/<name>.yaml          (legacy flat path — backward compat)
+  2. $KANBAN_ROOT/workflows/<name>/pipeline.yaml     (plugin directory — installed root)
+  3. $KANBAN_ROOT/team/workflows/<name>/pipeline.yaml  (plugin directory — source checkout)
+  4. $KANBAN_ROOT/team/workflows/<name>.yaml          (legacy flat path — backward compat)
 
 Public API
 ----------
@@ -124,8 +126,9 @@ def _find_workflow_file(name: str, root: Path) -> tuple:
 
     Search order (first match wins):
       1. $KANBAN_ROOT/workflows/<name>.yaml          (project-local flat override)
-      2. $KANBAN_ROOT/team/workflows/<name>/pipeline.yaml  (plugin directory — canonical)
-      3. $KANBAN_ROOT/team/workflows/<name>.yaml     (legacy flat path — backward compat)
+      2. $KANBAN_ROOT/workflows/<name>/pipeline.yaml (plugin directory — installed root)
+      3. $KANBAN_ROOT/team/workflows/<name>/pipeline.yaml  (plugin directory — source checkout)
+      4. $KANBAN_ROOT/team/workflows/<name>.yaml     (legacy flat path — backward compat)
 
     The second return value is the workflow name the caller should validate the
     YAML ``name`` field against.  For the plugin-directory form the directory
@@ -138,6 +141,7 @@ def _find_workflow_file(name: str, root: Path) -> tuple:
     # expected_name is None when it equals the argument `name` (covers flat forms).
     candidates = [
         (root / "workflows" / f"{name}.yaml", name),
+        (root / "workflows" / name / "pipeline.yaml", name),
         (root / "team" / "workflows" / name / "pipeline.yaml", name),
         (root / "team" / "workflows" / f"{name}.yaml", name),
     ]
@@ -404,8 +408,9 @@ def load_workflow(workflow_name: str, kanban_root=None) -> WorkflowDefinition:
     Full search order (first match wins):
 
       1. $KANBAN_ROOT/workflows/<name>.yaml          (project-local flat override)
-      2. $KANBAN_ROOT/team/workflows/<name>/pipeline.yaml  (plugin directory — canonical)
-      3. $KANBAN_ROOT/team/workflows/<name>.yaml     (legacy flat path — backward compat)
+      2. $KANBAN_ROOT/workflows/<name>/pipeline.yaml (plugin directory — installed root)
+      3. $KANBAN_ROOT/team/workflows/<name>/pipeline.yaml  (plugin directory — source checkout)
+      4. $KANBAN_ROOT/team/workflows/<name>.yaml     (legacy flat path — backward compat)
 
     Validates structure and returns a parsed WorkflowDefinition.
     Raises WorkflowError with a descriptive message on any validation failure.
@@ -481,7 +486,8 @@ def list_workflows(kanban_root=None) -> list:
     """Return names of all available workflow types.
 
     Collects workflow names from:
-      - $KANBAN_ROOT/team/workflows/<type>/pipeline.yaml  (plugin directory — canonical)
+      - $KANBAN_ROOT/workflows/<type>/pipeline.yaml       (plugin directory — installed root)
+      - $KANBAN_ROOT/team/workflows/<type>/pipeline.yaml  (plugin directory — source checkout)
       - $KANBAN_ROOT/team/workflows/*.yaml                (legacy flat paths)
       - $KANBAN_ROOT/workflows/*.yaml                     (project-local flat overrides)
 
@@ -516,11 +522,13 @@ def list_workflows(kanban_root=None) -> list:
             if stem and not stem.startswith("."):
                 names.add(stem)
 
-    # Plugin directories: each subdirectory of team/workflows/ that contains a
-    # pipeline.yaml is a workflow type whose name is the directory name.
-    team_wf_dir = root / "team" / "workflows"
-    if team_wf_dir.is_dir():
-        for subdir in team_wf_dir.iterdir():
+    # Plugin directories: each subdirectory of workflows/ (installed root) or
+    # team/workflows/ (source checkout) that contains a pipeline.yaml is a
+    # workflow type whose name is the directory name.
+    for plugin_dir in flat_dirs:
+        if not plugin_dir.is_dir():
+            continue
+        for subdir in plugin_dir.iterdir():
             if subdir.is_dir() and (subdir / "pipeline.yaml").is_file():
                 names.add(subdir.name)
 

@@ -5,10 +5,10 @@
 # Provides:
 #   pgai_worktree_base                               — resolve the worktree base dir (SOT)
 #   pgai_worktree_path <task_id>                     — resolve the per-task worktree path
-#   pgai_worktree_legacy_path <task_id>              — the path an override base gave before it was per project
+#   pgai_worktree_legacy_path <task_id>              — where an earlier version put the task's worktree
 #   pgai_worktree_existing_path <task_id> [dev_tree] — the task's worktree as it is on disk (either layout)
 #   pgai_worktree_path_strictly_inside <path> <base> — canonicalised inside-base predicate
-#   create_task_worktree <task_id> <rc_branch> <feature_branch> [dev_tree] [resume]
+#   create_task_worktree <task_id> <rc_branch> <feature_branch> [dev_tree] [resume] [task_dir]
 #   create_detached_worktree <task_id> <ref> [dev_tree]
 #   teardown_task_worktree <task_id> [dev_tree]          — also removes the worktree's code-graph cache
 #
@@ -22,9 +22,10 @@
 #
 # Recursive-delete guard
 # ----------------------
-# The only recursive delete in this file is the orphaned-residue removal in
-# create_task_worktree (a directory at the task's worktree path that git
-# does not recognise as a worktree). It runs only when
+# The only recursive delete in this file is the leftover removal,
+# _wt_clear_leftover, which the pre-clean of both create functions and
+# teardown_task_worktree run on a directory at the task's worktree path that
+# git does not have registered as a worktree. It runs only when
 # pgai_worktree_path_strictly_inside says the candidate path is a strict
 # descendant of the worktree base — both paths canonicalised first
 # (realpath: symlinks resolved, '.' and '..' collapsed), then compared —
@@ -51,6 +52,9 @@
 #      never share a worktree; <override> itself with no project context.
 #   3. Default: per-project subtree when PP_project_name is set:
 #        $(pgai_temp_dir)/projects/<PP_project_name>/worktrees
+#      (projects/<PP_project_name>@<hash>/worktrees when another install's
+#      project of the same name owns projects/<PP_project_name>; temp.sh's
+#      pgai_project_temp_path_into names the folder)
 #      PP_project_name is exported by pp_load_config (the existing PP project-
 #      resolution path); the function reads it from the environment.
 #   3b. Fallback when PP_project_name is unset: $(pgai_temp_dir)/worktrees
@@ -59,8 +63,10 @@
 # The per-task path is always:
 #   $(pgai_worktree_base)/<task_id>
 #
-# A worktree an earlier version made under an override at <override>/<task_id>
-# (pgai_worktree_legacy_path) is still found for teardown and by reset.sh:
+# A worktree an earlier version made under an override at <override>/<task_id>,
+# or in projects/<name>/worktrees for an install whose folder is now
+# projects/<name>@<hash> (pgai_worktree_legacy_path), is still found for
+# teardown and by reset.sh:
 # pgai_worktree_existing_path answers it when the per-project path does not
 # exist and the dev tree has it registered.
 #
@@ -102,23 +108,48 @@
 #     as a strict descendant of the canonicalised worktree base; a refusal
 #     is dual-channel (worktree.residue.outside-base), deletes nothing, and
 #     exits non-zero.
+#   - A leftover that cannot be deleted never stays in the way: its folders
+#     get write permission back (folders only, never a file; links are not
+#     followed) and what still cannot be deleted is moved beside itself, to
+#     <path>.leftover-<UTC time>, with one stderr line naming the new place
+#     (_wt_clear_leftover, _wt_move_aside).
+#   - create_task_worktree, given the task's folder: before a registered
+#     worktree at the task's path is replaced, its uncommitted changes are
+#     saved under <task_dir>/artifacts/block-evidence/
+#     (wake_worktree_save_uncommitted); when they cannot all be saved the
+#     worktree is moved aside whole, and when it cannot be moved either the
+#     create is refused with nothing removed.
 #   - create_task_worktree: exits non-zero + stderr on missing RC branch.
 #   - create_task_worktree: exits non-zero + stderr if worktree path cannot be created.
 #   - create_task_worktree: git stderr from 'worktree add' flows to caller's stderr
 #     (not suppressed) so diagnostics appear in the wake log.
+#   - create_task_worktree and create_detached_worktree: a worktree git made
+#     is kept when the repository's post-checkout hook fails; one stderr line
+#     names the hook and git's exit status (git_worktree_add, git_checkout.sh).
+#     A worktree git could not make still fails the create.
 #   - teardown_task_worktree: idempotent (safe to call when worktree already gone).
 #   - teardown_task_worktree: uses 'git worktree remove'; logs ERROR and returns 1
-#     on failure (no silent rm -rf fallback). Logs "torn down" ONLY after verifying
-#     the directory is gone and git registration pruned.
+#     on failure, except that a folder git removed the registration of but
+#     could not delete is cleared as a leftover (_wt_clear_leftover). Logs
+#     "torn down" ONLY after verifying the directory is gone and git
+#     registration pruned.
 #   - teardown_task_worktree: never deletes the git feature branch.
 #   - teardown_task_worktree: once the worktree is gone, removes its
 #     code-graph root cache (best-effort; a failure never changes the return
 #     code). A worktree whose removal failed keeps its cache.
 #   - No top-level side effects when sourced (only function definitions +
 #     include guard + one _WORKTREE_SH_DIR capture through the function-only
-#     path_builtins.sh + conditional sourcing of the two function-only
-#     sibling libs, temp.sh and error_contract.sh;
-#     pp_run_ops.sh is sourced only when a cache removal first needs it).
+#     path_builtins.sh + conditional sourcing of the four function-only
+#     sibling libs, temp.sh, error_contract.sh, wake_worktree_dirty.sh and
+#     git_checkout.sh;
+#     pp_run_ops.sh is sourced only when a cache removal or a detached HEAD
+#     first needs it).
+#   - create_task_worktree and teardown_task_worktree: before a CODER or
+#     WRITER worktree's path is cleared or removed, commits only its detached
+#     HEAD reaches are put on the task's feature branch (or on
+#     <feature branch>-detached-<short hash> when the two diverged;
+#     wake_worktree_keep_detached_commits); when they cannot be, the
+#     worktree is kept and the function returns 1.
 #
 # Include guard: safe to source multiple times (only loads once).
 [[ -n "${_PGAI_WORKTREE_SH_LOADED:-}" ]] && return 0
@@ -145,6 +176,20 @@ fi
 if ! command -v pgai_emit_error_contract >/dev/null 2>&1; then
     # shellcheck source=error_contract.sh
     source "${_WORKTREE_SH_DIR}/error_contract.sh"
+fi
+
+# Ensure the detached-HEAD commit keeper is loaded (function-only file; the
+# create and the teardown put such commits on the task's branch first).
+if ! command -v wake_worktree_keep_detached_commits >/dev/null 2>&1; then
+    # shellcheck source=wake_worktree_dirty.sh
+    source "${_WORKTREE_SH_DIR}/wake_worktree_dirty.sh"
+fi
+
+# Ensure the worktree add that reads where git ended is loaded (function-only
+# file; a failing post-checkout hook does not undo a worktree git made).
+if ! command -v git_worktree_add >/dev/null 2>&1; then
+    # shellcheck source=git_checkout.sh
+    source "${_WORKTREE_SH_DIR}/git_checkout.sh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -185,6 +230,8 @@ _wt_override_base() {
 #      else <override>.
 #   3. Default (per-project layout):
 #        $(pgai_temp_dir)/projects/<PP_project_name>/worktrees
+#      (or <PP_project_name>@<hash>/worktrees: pgai_project_temp_dir names
+#      this install's folder for the project)
 #      PP_project_name is resolved from the PP_project_name env var (exported
 #      by pp_load_config via the existing PP project-resolution path).
 #   3b. Fallback when PP_project_name is unset (non-project context):
@@ -194,8 +241,10 @@ _wt_override_base() {
 # The Python twin is _worktree_base in pgai_agent_kanban/ops/write.py; both
 # give the same path for the same inputs.
 #
-# The resolved directory is created (mkdir -p) before being echoed.
-# Never returns empty or '/'.
+# The resolved directory is created (mkdir -p) before being echoed: mode
+# 0700 on the default tiers (3 and 3b, under the temp root), the umask's
+# mode under an operator-configured override. Never returns empty or '/';
+# returns 1, printing nothing, when pgai_temp_dir refuses the temp root.
 #
 # Usage:
 #   base=$(pgai_worktree_base)
@@ -211,36 +260,59 @@ pgai_worktree_base() {
     elif [[ -n "${PP_project_name:-}" ]]; then
         # Tier 3: default — per-project subtree. The project subtree comes
         # from pgai_project_temp_dir, which creates it with its owner marker.
-        base="$(pgai_project_temp_dir "${PP_project_name}")/worktrees"
+        base="$(pgai_project_temp_dir "${PP_project_name}")" || return 1
+        base="${base}/worktrees"
     else
         # Tier 3b: no project context — the shared base, so standalone
         # callers and tests that load no project config still work.
-        base="$(pgai_temp_dir)/worktrees"
+        base="$(pgai_temp_dir)" || return 1
+        base="${base}/worktrees"
     fi
 
     # Safety invariant: resolver must never return empty or root '/'.
     if [[ -z "$base" || "$base" == "/" ]]; then
-        base="$(pgai_temp_dir)/worktrees"
+        base="$(pgai_temp_dir)" || return 1
+        base="${base}/worktrees"
+        override=""
     fi
 
-    mkdir -p "$base"
+    if [[ -n "$override" ]]; then
+        mkdir -p "$base"
+    elif [[ ! -d "$base" ]]; then
+        mkdir -p -m700 -- "$base"
+    fi
     printf '%s\n' "$base"
 }
 
 # ---------------------------------------------------------------------------
 # pgai_worktree_legacy_path <task_id>
 #
-# Print <override>/<task_id>: where an override base put a task's worktree
-# before the base was separated per project. Returns 1, printing nothing,
-# when no override is set or no project context is loaded (the two layouts
-# are then the same path).
+# Print where an earlier version put the task's worktree:
+#   - under an override base, <override>/<task_id>: the layout before the
+#     base was separated per project;
+#   - with no override, when this install's project folder is
+#     <temp root>/projects/<PP_project_name>@<hash> (pgai_project_temp_path_into),
+#     <temp root>/projects/<PP_project_name>/worktrees/<task_id>: where the
+#     worktree was made before a second install with a project of the same
+#     name got a folder of its own. The project's own folder name is
+#     compared, never an '@' elsewhere in the path.
+# Returns 1, printing nothing, when no project context is loaded or neither
+# applies (the two layouts are then the same path). Creates nothing.
+# The Python twin is _legacy_worktree_path in pgai_agent_kanban/ops/write.py.
 # ---------------------------------------------------------------------------
 pgai_worktree_legacy_path() {
-    local task_id="${1:-}" override
+    local task_id="${1:-}" override temp_root plain own_dir
     [[ -n "$task_id" && -n "${PP_project_name:-}" ]] || return 1
     override="$(_wt_override_base)"
-    [[ -n "$override" ]] || return 1
-    printf '%s\n' "${override}/${task_id}"
+    if [[ -n "$override" ]]; then
+        printf '%s\n' "${override}/${task_id}"
+        return 0
+    fi
+    temp_root="$(pgai_temp_dir)" || return 1
+    plain="${temp_root}/projects/${PP_project_name}"
+    pgai_project_temp_path_into own_dir "$temp_root" "$PP_project_name"
+    [[ "$own_dir" != "$plain" ]] || return 1
+    printf '%s\n' "${plain}/worktrees/${task_id}"
 }
 
 # ---------------------------------------------------------------------------
@@ -355,16 +427,27 @@ pgai_worktree_path_strictly_inside() {
 #
 # Inside the base, 'git worktree remove --force' is tried first; a
 # directory git does not know as a worktree (a .git stub left by an
-# interrupted run) is removed directly. Failures there are non-fatal: a
-# warning goes to stderr and the caller's 'git worktree add' surfaces the
-# real error if the slate is still dirty. Every git call suppresses stdout
+# interrupted run, or what git could not delete of a worktree) is cleared
+# as a leftover (_wt_clear_leftover): deleted, or moved aside to
+# <path>.leftover-<UTC time> when it cannot be. A leftover that can be
+# neither is non-fatal: a warning goes to stderr and the caller's 'git
+# worktree add' surfaces the real error. Every git call suppresses stdout
 # so nothing contaminates the path the caller captures via $(...).
+#
+# First, git's own lock on this one path is lifted ('git worktree unlock',
+# its failure ignored: an entry that is not locked, or none). A killed
+# 'git worktree add' leaves that lock, and neither one --force nor prune
+# clears a locked entry, so no later create could replace it. A symlink at
+# the path is skipped, so a lock on a worktree elsewhere is never opened;
+# no other worktree's lock is touched.
 #
 # <caller> names the create function in narration. Returns 0 when the path
 # is clear (or was never there), 1 on the refusal.
 # ---------------------------------------------------------------------------
 _wt_clear_task_worktree_path() {
     local caller="$1" task_id="$2" worktree_path="$3" dev_tree="$4" prune="${5:-}"
+
+    [[ -L "$worktree_path" ]] || git -C "$dev_tree" worktree unlock "$worktree_path" >/dev/null 2>&1 || true
 
     if [[ -e "$worktree_path" || -L "$worktree_path" ]]; then
         local _wt_base
@@ -385,13 +468,10 @@ _wt_clear_task_worktree_path() {
         if ! git -C "$dev_tree" worktree remove --force "$worktree_path" >/dev/null 2>&1; then
             # Not a registered worktree: orphaned residue. Re-checked at the
             # delete itself so the recursive delete is never ungated.
-            if pgai_worktree_path_strictly_inside "$worktree_path" "$_wt_base"; then
+            if [[ -e "$worktree_path" || -L "$worktree_path" ]]; then
                 echo "worktree.sh: ${caller}: '${worktree_path}' is not a registered worktree (orphaned residue); removing directly under worktree base '${_wt_base}'" >&2
-                if rm -rf -- "$worktree_path" 2>/dev/null; then
-                    echo "worktree.sh: ${caller}: orphaned residue removed: '${worktree_path}'" >&2
-                else
-                    echo "worktree.sh: ${caller}: WARNING: rm -rf failed for orphaned residue '${worktree_path}'; will attempt create anyway" >&2
-                fi
+                _wt_clear_leftover "$caller" "$worktree_path" "$_wt_base" \
+                    || echo "worktree.sh: ${caller}: WARNING: orphaned residue '${worktree_path}' could not be removed or moved aside; will attempt create anyway" >&2
             fi
         fi
         # Prune stale administrative metadata after removal.
@@ -404,7 +484,133 @@ _wt_clear_task_worktree_path() {
 }
 
 # ---------------------------------------------------------------------------
-# create_task_worktree <task_id> <rc_branch> <feature_branch> [dev_tree] [resume]
+# _wt_move_aside <caller> <path> (private)
+#
+# Rename <path> beside itself, to <path>.leftover-<UTC time>
+# (YYYYMMDDTHHMMSSZ; -2, -3 ... added when that name is taken), and print
+# one stderr line naming the new place. The new name stays in the worktree
+# base, so the temp purge removes it by the worktree age rule (no task is
+# named so). WT_MOVED_ASIDE_TO names the new place (empty when not moved).
+# Returns 0 when moved, 1 with one warning line when the rename failed.
+# Costs one `mv`.
+# ---------------------------------------------------------------------------
+_wt_move_aside() {
+    local caller="$1" path="$2" stamp target n=1
+    WT_MOVED_ASIDE_TO=""
+    TZ=UTC printf -v stamp '%(%Y%m%dT%H%M%SZ)T' -1
+    target="${path}.leftover-${stamp}"
+    while [[ -e "$target" || -L "$target" ]]; do
+        n=$((n + 1))
+        target="${path}.leftover-${stamp}-${n}"
+    done
+    if mv -T -- "$path" "$target" 2>/dev/null; then
+        WT_MOVED_ASIDE_TO="$target"
+        echo "worktree.sh: ${caller}: '${path}' moved aside, with everything in it, to '${target}'" >&2
+        return 0
+    fi
+    echo "worktree.sh: ${caller}: WARNING: could not move '${path}' aside to '${target}'" >&2
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _wt_clear_leftover <caller> <path> <base> (private)
+#
+# Clear a leftover at <path> -- a folder git does not have registered as a
+# worktree -- so the task's path is free: each of its folders that lacks
+# read, write or search permission for its owner gets it back (folders
+# only, never a file, which can be a hard link into a cache outside the
+# worktree; links are not followed), the leftover is deleted, and what
+# still cannot be deleted (a folder of another user, say) is moved aside
+# (_wt_move_aside). Nothing is changed unless <path> resolves strictly
+# inside <base> (pgai_worktree_path_strictly_inside).
+#
+# Returns 0 when <path> is clear, 1 when it was refused or could be neither
+# deleted nor moved. Costs one `find` and one `rm`, plus one `chmod` only
+# when some folder lacks a permission and one `mv` only when the delete
+# failed, whatever the number of files.
+# ---------------------------------------------------------------------------
+_wt_clear_leftover() {
+    local caller="$1" path="$2" base="$3"
+    pgai_worktree_path_strictly_inside "$path" "$base" || return 1
+    if [[ ! -L "$path" ]]; then
+        find "$path" -type d ! -perm -u=rwx -exec chmod u+rwx -- {} + 2>/dev/null || true
+    fi
+    if pgai_worktree_path_strictly_inside "$path" "$base"; then
+        if rm -rf -- "$path" 2>/dev/null; then
+            echo "worktree.sh: ${caller}: orphaned residue removed: '${path}'" >&2
+            return 0
+        fi
+    fi
+    [[ -e "$path" || -L "$path" ]] || return 0
+    _wt_move_aside "$caller" "$path"
+}
+
+# ---------------------------------------------------------------------------
+# _wt_keep_detached_commits <caller> <task_id> <worktree_path> <branch> (private)
+#
+# Before <caller> clears or removes <worktree_path>: commits only its
+# detached HEAD reaches are put on <branch>, or on
+# <branch>-detached-<short hash> when the two diverged
+# (wake_worktree_keep_detached_commits, wake_worktree_dirty.sh); one stderr
+# line names the branch, the count and the tip. KEPT_DETACHED_BRANCH names
+# the branch that received them (empty when none). Returns 1 with the
+# dual-channel worktree.detached-commits-not-kept refusal, nothing removed,
+# when such commits exist (or git cannot tell) and were not put on a branch.
+# A worktree on a branch costs one `git symbolic-ref`; a missing path, a
+# TESTER's (detached by design) or any other role's costs nothing.
+# ---------------------------------------------------------------------------
+_wt_keep_detached_commits() {
+    local caller="$1" task_id="$2" worktree_path="$3" branch="$4" line=""
+    if wake_worktree_keep_detached_commits line "$task_id" "$worktree_path" "$branch"; then
+        [[ -z "$line" ]] || echo "worktree.sh: ${caller}: ${line}" >&2
+        return 0
+    fi
+    # BLOCK-WORTHY (docs/blocking-site-census.md): removing the worktree now
+    # would leave commits no branch, tag or remote-tracking ref holds to be
+    # garbage-collected. Refused before anything is removed.
+    pgai_emit_error_contract \
+        "worktree.detached-commits-not-kept" \
+        "worktree.sh: ${caller}: the worktree '${worktree_path}' (task '${task_id}') is kept and nothing was removed: ${line}." \
+        "git -C '${worktree_path}' branch '${branch:-feature/${task_id}}-kept' HEAD"
+    # CENSUS-ANCHOR: worktree-detached-commits-not-kept-01
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _wt_save_before_replace <task_id> <task_dir> <worktree_path> <dev_tree> (private)
+#
+# Before create_task_worktree replaces the registered worktree at
+# <worktree_path>: its uncommitted changes are saved under
+# <task_dir>/artifacts/block-evidence/ (wake_worktree_save_uncommitted; one
+# stderr line names the paths saved and the patch). When they cannot all be
+# saved, the reason is logged and the worktree is moved aside whole
+# (_wt_move_aside) and its registration pruned, so the new worktree takes
+# its place and no file of the old one is lost. Returns 1 with the
+# dual-channel worktree.uncommitted-not-kept refusal, nothing removed, when
+# it can be neither saved nor moved.
+# ---------------------------------------------------------------------------
+_wt_save_before_replace() {
+    local task_id="$1" task_dir="$2" worktree_path="$3" dev_tree="$4"
+    wake_worktree_save_uncommitted "$task_dir" "$worktree_path" "worktree.sh: create_task_worktree" >&2 && return 0
+    echo "worktree.sh: create_task_worktree: ${WAKE_WORKTREE_KEPT_REASON}" >&2
+    if pgai_worktree_path_strictly_inside "$worktree_path" "$(pgai_worktree_base)" \
+        && _wt_move_aside create_task_worktree "$worktree_path"; then
+        git -C "$dev_tree" worktree prune >/dev/null 2>&1 || true
+        return 0
+    fi
+    # BLOCK-WORTHY (docs/blocking-site-census.md): replacing the worktree now
+    # would delete uncommitted work that was neither saved nor moved aside.
+    # Refused before anything is removed.
+    pgai_emit_error_contract \
+        "worktree.uncommitted-not-kept" \
+        "worktree.sh: create_task_worktree: the worktree '${worktree_path}' (task '${task_id}') is kept and nothing was removed: its uncommitted changes could not be saved under '${task_dir}/artifacts/block-evidence' and it could not be moved aside." \
+        "git -C '${worktree_path}' status --short && mv -T -- '${worktree_path}' '${worktree_path}.leftover-kept' && git -C '${dev_tree}' worktree prune"
+    # CENSUS-ANCHOR: worktree-uncommitted-not-kept-01
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# create_task_worktree <task_id> <rc_branch> <feature_branch> [dev_tree] [resume] [task_dir]
 #
 # Create a git worktree for the given task at the path resolved by the
 # single SOT resolver (pgai_worktree_base):
@@ -416,7 +622,9 @@ _wt_clear_task_worktree_path() {
 # a dispatch, after the wake's stale-active sweep returned an orphaned task to
 # BACKLOG keeping a feature branch holding unmerged commits, or after a reset
 # kept such a branch, so the commits that dispatch made are kept -- else
-# fresh):
+# fresh; the stage passes fresh only when the existing feature branch holds
+# no commits of its own, attaching one that does as 'branch'). Called
+# directly, fresh still deletes whatever branch it finds:
 #   fresh  (default; also an empty argument) — the worktree is checked out on
 #          a new local <feature_branch> branched from the local <rc_branch>.
 #          A pre-existing <feature_branch> is force-deleted (git branch -D)
@@ -456,7 +664,20 @@ _wt_clear_task_worktree_path() {
 #                    Pass "" to use the fallback while still passing resume.
 #   resume         — (optional) 'fresh' (default) or 'branch'; see Resume modes.
 #                    The wake passes 'branch' for a triage requeue whose Block
-#                    Record says so and for a task its time budget stopped.
+#                    Record says so, for a task its time budget stopped, and
+#                    for any existing feature branch holding commits of its own.
+#   task_dir       — (optional) the task's folder. When given and a worktree
+#                    git has registered sits at the task's path, its
+#                    uncommitted changes are saved under
+#                    <task_dir>/artifacts/block-evidence/ before it is
+#                    replaced (wake_worktree_save_uncommitted, one stderr line
+#                    naming the patch); when they cannot all be saved the
+#                    folder is moved aside whole to <path>.leftover-<UTC time>
+#                    and the reason and the new place are logged; when it
+#                    cannot be moved either, the create is refused
+#                    (worktree.uncommitted-not-kept) with nothing removed.
+#                    Without it nothing is saved. With no folder at the path
+#                    this costs no process start.
 #
 # Usage:
 #   worktree_path=$(create_task_worktree "$TASK_ID" "rc/v0.56.0" "feature/$TASK_ID" "$DEV_TREE") || exit 1
@@ -472,6 +693,7 @@ create_task_worktree() {
     local feature_branch="$3"
     local dev_tree="${4:-${PGAI_DEV_TREE_PATH:-}}"
     local resume_arg="${5:-}"
+    local task_dir="${6:-}"
 
     # --- Resume mode: liberal read, canonical value ---
     local resume_mode
@@ -528,9 +750,24 @@ create_task_worktree() {
     # there; _wt_clear_task_worktree_path below); then, in the fresh resume
     # mode only, delete the feature branch.  Mirrors the teardown pattern in
     # reset.sh Step 4 (pgai_reset_agent_task) and the TESTER teardown in
-    # pgai_reset_tester_task. Removing the directory never loses a commit —
-    # commits live on the branch, not in the directory — but it does discard
-    # uncommitted changes left in it, in every resume mode.
+    # pgai_reset_tester_task. Removing the directory loses no commit: commits
+    # the worktree made on its branch live on that branch, and commits only
+    # its detached HEAD reaches are first put on the feature branch (or on
+    # <feature branch>-detached-<short hash> when the two diverged; nothing
+    # is removed when that fails). A feature branch that has just received
+    # them is attached as in the branch resume mode, since the fresh mode
+    # would delete it below. Uncommitted changes in a registered worktree
+    # there are saved first when the caller passes the task's folder, or
+    # the worktree is moved aside whole (_wt_save_before_replace).
+    _wt_keep_detached_commits create_task_worktree "$task_id" "$worktree_path" "$feature_branch" || return 1
+    if [[ "$resume_mode" == "fresh" && "${KEPT_DETACHED_BRANCH:-}" == "$feature_branch" ]]; then
+        echo "worktree.sh: create_task_worktree: attaching '${feature_branch}', which now holds the detached commits, as the branch resume mode does" >&2
+        resume_mode="branch"
+    fi
+    if [[ -n "$task_dir" && -d "$worktree_path" && ! -L "$worktree_path" ]] \
+        && _wt_registered_in "$dev_tree" "$worktree_path"; then
+        _wt_save_before_replace "$task_id" "$task_dir" "$worktree_path" "$dev_tree" || return 1
+    fi
     _wt_clear_task_worktree_path create_task_worktree "$task_id" "$worktree_path" "$dev_tree" prune || return 1
     # --- Feature branch: attach the existing one (branch mode) or start fresh ---
     # In the branch resume mode an existing feature branch carries work a
@@ -580,13 +817,17 @@ create_task_worktree() {
     # (e.g. "fatal: branch already exists") flow to the caller's stderr/cron log
     # so failures are self-diagnosing. The caller captures only stdout, so git's
     # stderr does not contaminate _task_worktree_path.
+    #
+    # git_worktree_add (git_checkout.sh) counts a worktree git made as made
+    # when only the repository's post-checkout hook failed, and says so in one
+    # stderr line; a worktree git could not make still fails here.
     local -a _wt_add_args
     if [[ $attach_existing_branch -eq 1 ]]; then
-        _wt_add_args=(worktree add "$worktree_path" "$feature_branch")
+        _wt_add_args=("$worktree_path" "$feature_branch")
     else
-        _wt_add_args=(worktree add -b "$feature_branch" "$worktree_path" "$rc_branch")
+        _wt_add_args=(-b "$feature_branch" "$worktree_path" "$rc_branch")
     fi
-    if ! git -C "$dev_tree" "${_wt_add_args[@]}" >/dev/null; then
+    if ! git_worktree_add "$dev_tree" "${_wt_add_args[@]}" >/dev/null; then
         echo "worktree.sh: create_task_worktree: git worktree add failed for task '${task_id}' (feature branch: '${feature_branch}', rc branch: '${rc_branch}', resume mode: '${resume_mode}', path: '${worktree_path}', repo: '${dev_tree}')" >&2
         # Clean up a partially created worktree path if it exists.
         if [[ -d "$worktree_path" ]]; then
@@ -632,7 +873,8 @@ create_task_worktree() {
 #   - Something exists at the worktree path whose canonical form is not
 #     strictly inside the worktree base (refused; nothing deleted).
 #   - Worktree parent directory cannot be created.
-#   - git worktree add fails for any reason.
+#   - git worktree add fails for any reason but a failing post-checkout
+#     hook (the worktree git made is kept; git_worktree_add).
 #
 # Arguments:
 #   task_id   — unique task identifier (used as worktree directory name)
@@ -702,8 +944,11 @@ create_detached_worktree() {
     # git emits progress messages ("Preparing worktree...") on stderr; suppressing
     # only stdout (>/dev/null) allows those messages to leak through to the caller's
     # stderr, which the caller captures via 2>&1 into _task_worktree_path, embedding
-    # progress chatter in the dispatch prompt and wake-log lines.
-    if ! git -C "$dev_tree" worktree add --force --detach "$worktree_path" "$ref" >/dev/null 2>/dev/null; then
+    # progress chatter in the dispatch prompt and wake-log lines (--silent).
+    # git_worktree_add (git_checkout.sh) counts a worktree git made as made
+    # when only the repository's post-checkout hook failed; its one line
+    # naming the hook still reaches stderr.
+    if ! git_worktree_add --silent "$dev_tree" --force --detach "$worktree_path" "$ref"; then
         echo "worktree.sh: create_detached_worktree: git worktree add --detach failed for task '${task_id}' (ref: '${ref}', path: '${worktree_path}', repo: '${dev_tree}')" >&2
         # Clean up a partially created worktree path if it exists.
         if [[ -d "$worktree_path" ]]; then
@@ -771,16 +1016,34 @@ _wt_remove_root_cache() {
 # dev tree has registered — so the removal always targets the correct
 # directory.
 #
-# Removal: 'git worktree remove --force' is the primary and only mechanism.
-# There is NO silent rm -rf fallback.  If removal fails, the function logs
-# ERROR to stderr and returns 1.  The caller's log line "worktree torn down"
-# appears ONLY after the function returns 0 and the directory is verified gone.
+# Detached commits: before the removal, commits only a CODER or WRITER
+# worktree's detached HEAD reaches are put on the task's feature branch,
+# pp_prefix_branch's feature/<task_id> (or on <branch>-detached-<short hash>
+# when the two diverged; _wt_keep_detached_commits). When they cannot be,
+# the worktree is kept and the function returns 1.
+#
+# Removal: 'git worktree remove --force' is the primary mechanism. git
+# deletes what it can and drops the registration even when a folder in the
+# worktree cannot be deleted (a package cache without write permission, a
+# file of another user); when git no longer has the path registered
+# (_wt_registered_in) but the folder is still there, it is cleared as a
+# leftover inside the worktree base (_wt_clear_leftover: deleted, or moved
+# aside to <path>.leftover-<UTC time>). A worktree git still has registered
+# (one somebody locked) is never cleared that way. If removal fails
+# otherwise, the function logs ERROR to stderr and returns 1.  The caller's
+# log line "worktree torn down" appears ONLY after the function returns 0
+# and the directory is verified gone.
 #
 # All git / git-worktree calls use explicit '-C "$dev_tree"' so the operations
 # target the canonical dev-tree repository regardless of the caller's CWD.
 #
 # This function is idempotent: if the worktree does not exist (already removed,
-# or never created), it exits 0 without error.
+# or never created), it exits 0 without error, after lifting git's lock on
+# that path's leftover entry so the prune drops it.
+#
+# A symlink at the task's path whose target resolves outside the folder
+# holding it is refused (worktree.residue.outside-base) and nothing is
+# removed: git would follow it and remove the worktree it leads to.
 #
 # This function does NOT delete the git feature branch.  The feature branch
 # must be preserved on the BLOCKED path (see BLOCKED-path policy above).
@@ -840,19 +1103,51 @@ teardown_task_worktree() {
 
     # --- Idempotency: if the path does not exist, nothing to do ---
     if [[ ! -d "$worktree_path" ]]; then
-        # Prune stale worktree metadata even when the directory is gone.
+        # Prune stale worktree metadata even when the directory is gone. prune
+        # skips a locked entry (a killed 'git worktree add' leaves git's lock),
+        # so this path's lock is lifted first; a symlink is skipped, and a
+        # failure (not locked, not registered) is ignored.
+        [[ -L "$worktree_path" ]] || _wt_git worktree unlock "$worktree_path" >/dev/null 2>&1 || true
         _wt_git worktree prune 2>/dev/null || true
         _wt_remove_root_cache "$worktree_path"
         return 0
     fi
 
+    # --- A link at the task's entry that leads out of its folder is refused ---
+    # git follows a link, so removing it would remove the worktree it leads
+    # to, uncommitted files and all. The folder holding the entry is the
+    # worktree base (or the override for a worktree in the older place).
+    if [[ -L "$worktree_path" ]] && ! pgai_worktree_path_strictly_inside "$worktree_path" "${worktree_path%/*}"; then
+        # BLOCK-WORTHY (docs/blocking-site-census.md): the removal would
+        # delete a worktree outside the folder this function owns.
+        pgai_emit_error_contract \
+            "worktree.residue.outside-base" \
+            "worktree.sh: teardown_task_worktree: '${worktree_path}' (task '${task_id}') is a symlink whose target does not resolve strictly inside '${worktree_path%/*}'; nothing was removed." \
+            "ls -ld -- '${worktree_path}' && realpath -e -- '${worktree_path}' '${worktree_path%/*}'"
+        # CENSUS-ANCHOR: worktree-teardown-link-outside-base-01
+        return 1
+    fi
+
+    # --- Commits only a detached HEAD reaches go on the task's branch first ---
+    # The branch name is built as _sweep_gate_unfinalized_done builds it; with
+    # no project context to prefix it, the unprefixed name still holds them.
+    local _wt_feature_branch
+    _wt_feature_branch="$(pp_prefix_branch "${_CURRENT_PROJECT:-${PP_project_name:-}}" "feature/${task_id}" 2>/dev/null)" \
+        || _wt_feature_branch="feature/${task_id}"
+    _wt_keep_detached_commits teardown_task_worktree "$task_id" "$worktree_path" "$_wt_feature_branch" || return 1
+
     # --- Remove the worktree ---
     # Use 'git worktree remove' as the primary and only removal mechanism.
-    # --force handles dirty or locked worktrees.
+    # One --force handles a dirty worktree; a locked one is refused (git
+    # needs --force twice), so a worktree somebody locked is kept and this
+    # returns 1.
     # Do NOT use '|| true' here: failure must surface as ERROR, not be silenced.
-    # Do NOT fall back to rm -rf: that would hide registration problems and
-    # would succeed even when the worktree is still registered in .git/worktrees.
-    if ! _wt_git worktree remove --force "$worktree_path" 2>/dev/null; then
+    # A plain rm -rf fallback would hide registration problems; only a folder
+    # git has dropped the registration of is cleared, as a leftover.
+    if ! _wt_git worktree remove --force "$worktree_path" 2>/dev/null \
+        && ! { [[ -n "$dev_tree" && -d "$worktree_path" ]] \
+            && ! _wt_registered_in "$dev_tree" "$worktree_path" \
+            && _wt_clear_leftover teardown_task_worktree "$worktree_path" "$(pgai_worktree_base)"; }; then
         echo "worktree.sh: teardown_task_worktree: ERROR: 'git worktree remove --force' failed for path '${worktree_path}' (task: '${task_id}'). The worktree may still be registered in .git/worktrees. Manual cleanup required." >&2
         return 1
     fi

@@ -3,11 +3,8 @@
 [0;31m[1m⚠ BLOCKED TASKS[0m[K
 ────────────────────────────────────────────────────────────────────[K
 [K
-▶ [0;31m[1mCODER-20260101-004-golden-blocked[0m[K
+▶ [0;31m[1mproject-a: CODER-20260101-004-golden-blocked[0m[K
   Blocked since: [2m<TIME> (<ELAPSED> ago)[0m[K
-[K
-[K
-  [2m(no blocked tasks — system running normally)[0m[K
 [K
 [K
 [0;33m[1m⟳ TRANSIENT / RETRYABLE[0m[K
@@ -16,14 +13,8 @@
   [2m(no transient API errors pending retry)[0m[K
 [K
 [K
-  [2m(no transient API errors pending retry)[0m[K
-[K
-[K
 [0;33m[1m⏰ STALE WORKING TASKS[0m[K
 ────────────────────────────────────────────────────────────────────[K
-[K
-  [2m(no stale WORKING tasks — all active tasks within 5400s threshold)[0m[K
-[K
 [K
   [2m(no stale WORKING tasks — all active tasks within 5400s threshold)[0m[K
 [K
@@ -58,5 +49,4 @@
 ────────────────────────────────────────────────────────────────────[K
 [K
   [2m(no recent OVERWATCH activity)[0m[K
-[K
-[J
+[K[J

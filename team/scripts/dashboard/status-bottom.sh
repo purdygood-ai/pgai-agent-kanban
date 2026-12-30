@@ -45,7 +45,7 @@
 #   Global bar (PROJECT_NAME not supplied):
 #     Normal:   📝 v<version> | 🟢 PM:auto | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>  (rich mode)
 #               v<version> | PM:auto | <day> <YYYY-MM-DD>T<HH:MM:SS>                (NO_COLOR/dumb)
-#     Draining: 📝 v<version> | 🟢 PM:auto | ⚠️ HALT-AFTER GLOBAL <event> | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
+#     Draining: 📝 v<version> | 🟢 PM:auto | ⚠️ HALT-AFTER <proj> <event> | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
 #     Halted:   📝 v<version> | 🟢 PM:auto | 🛑 HALT GLOBAL | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
 #     Pending:  📝 v<version> | 🟢 PM:auto | ✋ APPROVAL(n) | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
 #     Deferring: 📝 v<version> | 🟢 PM:auto | ✋ DEFER <proj> <=low until vX.Y.Z (2 waiting) | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
@@ -96,7 +96,7 @@
 #     the color instead of displaying raw ANSI escape sequences.  APPROVAL
 #     indicator rendered in tmux native #[fg=yellow] markup.
 #   NO_COLOR / TERM=dumb: bracketed text marker per segment —
-#     [HALT GLOBAL] / [HALT <project>] or [HALT-AFTER:GLOBAL <event>] /
+#     [HALT GLOBAL] / [HALT <project>] or
 #     [HALT-AFTER:<project> <event>]; APPROVAL marker as [APPROVAL(n)].
 #     The NO_COLOR form carries exactly the same set of segments as the
 #     rich form — color mode never drops a segment the rich form would
@@ -104,7 +104,8 @@
 #   When no halt files exist anywhere, no halt segment is rendered at all.
 #   When the facts call fails (prints no "approvals" line), one
 #   "HALT: unknown" segment renders instead ([HALT: unknown] under
-#   NO_COLOR) and each DEFER segment's count reads "(? waiting)".
+#   NO_COLOR) and each DEFER segment's count reads "(? waiting)". A scope
+#   whose stops cannot be read renders "HALT <scope>: unknown".
 #   When no pending approvals exist the APPROVAL segment is omitted.
 #
 # Width budget / truncation rule (PGAI_DASHBOARD_STATUS_MAX_WIDTH, else
@@ -120,16 +121,17 @@
 # Approval detection: scans $KANBAN_ROOT/projects/*/tasks/HUMAN-APPROVE-*/status.md
 #   for tasks whose State field is WAITING or BACKLOG.  Cross-project scan.
 #
-# One Python call per render: the halt scopes, the approval count and the
+# The facts in one Python call per render: the halt scopes, the approval count and the
 #   deferred-bug counts all come from one
 #   "pgai_agent_kanban.dashboard.status_line facts" call (through
-#   pp_run_ops); the deferral posture itself is resolved in bash first by
-#   lib/defer_scope.sh's dashboard_defer_scopes, which reads no bug file.
+#   pp_run_ops); the deferral posture itself is resolved first by
+#   lib/defer_scope.sh's dashboard_defer_scopes (one Python process for
+#   every scope on the global bar), which reads no bug file.
 #
 # Sources read (all optional — fallback values used if missing or unreadable):
 #   $KANBAN_ROOT/VERSION                              — deployed version
 #   $KANBAN_ROOT/projects/<PROJECT_NAME>/project.cfg  — workflow_type (falls back to PROJECT.cfg for legacy installs)
-#   $KANBAN_ROOT/HALT, $KANBAN_ROOT/HALT-AFTER        — global halt sentinels
+#   $KANBAN_ROOT/HALT                                 — global halt sentinel (a root HALT-AFTER is ignored)
 #   $KANBAN_ROOT/projects/<name>/HALT[AFTER]          — per-project halt sentinels (every registered project, not just PROJECT_NAME)
 #   $KANBAN_ROOT/bashrc, env, kanban.cfg              — PGAI_KANBAN_PM_MODE env var
 #
@@ -424,8 +426,8 @@ _dsb_add_display() {
 # Halt scopes, in display order: GLOBAL (the kanban root) first, then either
 # the one explicit project or every project dashboard_halt_scope_projects
 # lists (the registered projects, alphabetically -- lib/halt_scope.sh).
-# Deferral scopes come from dashboard_defer_scopes (the posture resolved in
-# bash, no bug file read); each scope that is "on" is counted by the same
+# Deferral scopes come from dashboard_defer_scopes (the posture resolved
+# first, no bug file read); each scope that is "on" is counted by the same
 # call. The call prints DFS_SEP-joined lines:
 #   halt<SEP>state<SEP>scope<SEP>described_event
 #   approvals<SEP>n
@@ -498,8 +500,8 @@ for _dsb_hs_row in ${_DSB_HALT_ROWS[@]+"${_DSB_HALT_ROWS[@]}"}; do
     IFS="$DFS_SEP" read -r _dsb_hs_state _dsb_hs_scope _dsb_hs_described <<< "$_dsb_hs_row"
     [[ "$_dsb_hs_state" == "normal" ]] && continue
     if [[ "$_dsb_hs_state" == "unknown" ]]; then
-        # The facts call failed: the halt state was not read.
-        _dsb_hs_text="$(dashboard_halt_row_text unknown "" "")"
+        # The facts call failed (no scope) or one scope could not be read.
+        _dsb_hs_text="$(dashboard_halt_row_text unknown "$_dsb_hs_scope" "")"
         if [[ "$_DSB_USE_COLOR" == "true" ]]; then
             USE_COLOR="$_DSB_USE_COLOR"
             _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "$(dashboard_semantic_tmux_fg halt_active)" \
@@ -540,7 +542,6 @@ for _dsb_hs_row in ${_DSB_HALT_ROWS[@]+"${_DSB_HALT_ROWS[@]}"}; do
         # in shape to the pre-enumeration baseline, one per active scope.
         # "HALT GLOBAL"                    → [HALT GLOBAL]
         # "HALT <project>"                 → [HALT <project>]
-        # "HALT-AFTER GLOBAL <event>"      → [HALT-AFTER:GLOBAL <event>]
         # "HALT-AFTER <project> <event>"   → [HALT-AFTER:<project> <event>]
         if [[ "$_dsb_hs_state" == "halted" ]]; then
             _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "" "[${_dsb_hs_text}]" ""

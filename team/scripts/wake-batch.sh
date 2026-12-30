@@ -34,7 +34,10 @@
 # one log line naming the project, that batch's pid and age, and nothing
 # else; a record whose pid is dead (or reused) is taken over. The firing
 # waits for the batches it started and exits with the first non-zero
-# status among them, else 0. Different agents never wait on each other,
+# status among them, else 0. A firing started with PGAI_WAKE_BATCH_PROJECT
+# set on entry (pm-agent.sh --auto --project does this) covers that one
+# registered project alone: every other registered name, plain or not, is
+# left out of the firing; a name the registry does not list gets no batch. Different agents never wait on each other,
 # and within one project the per-project repo lock still lets only one
 # agent's chain run at a time. MAX_TASKS_PER_WAKE and the [wake] runtime
 # caps apply to each (project, agent) batch. A TERM, INT or HUP sent to the
@@ -157,6 +160,8 @@ enabled project that has no running batch of the agent, and logs one line
 for each project that does, naming that batch's pid and age. Each batch
 works its own project only; MAX_TASKS_PER_WAKE and the [wake] runtime caps
 apply per (project, agent) batch.
+With PGAI_WAKE_BATCH_PROJECT set on entry, the firing covers that one
+registered project alone (pm-agent.sh --auto --project starts it so).
 
 A projects.cfg that exists but cannot be read is refused: nothing is started
 and one open operator-inbox question names the file. A registered name that
@@ -464,11 +469,15 @@ mapfile -t _WB_PROJECTS < <(projects_cfg_list 2>/dev/null || true)
 declare -a _WB_UNACCEPTED=()
 mapfile -t _WB_UNACCEPTED < <(projects_cfg_unaccepted_names 2>/dev/null || true)
 
+# A firing started for one project (PGAI_WAKE_BATCH_PROJECT set on entry)
+# keeps that registered name alone; the batches it forks set the variable
+# themselves, below.
+_WB_ONLY="${PGAI_WAKE_BATCH_PROJECT:-}"
 declare -a _WB_CANDIDATES=()
 for _wb_project in ${_WB_PROJECTS[@]+"${_WB_PROJECTS[@]}"}; do
-    [[ -n "$_wb_project" ]] && _WB_CANDIDATES+=("$_wb_project")
+    [[ -n "$_wb_project" && ( -z "$_WB_ONLY" || "$_wb_project" == "$_WB_ONLY" ) ]] && _WB_CANDIDATES+=("$_wb_project")
 done
-_WB_CANDIDATES+=(${_WB_UNACCEPTED[@]+"${_WB_UNACCEPTED[@]}"})
+[[ -n "$_WB_ONLY" ]] || _WB_CANDIDATES+=(${_WB_UNACCEPTED[@]+"${_WB_UNACCEPTED[@]}"})
 
 # A signal meant for the firing reaches every batch it started. The traps
 # go in before the first fork: the loop below can spend a while per project

@@ -38,12 +38,15 @@
 #   post-tag-hook            the post-tag hook run (logged-warning-only)
 #   finalization-narration   the "verification complete" narration and 9's
 #                            "main staged locally" line
-#   rc-branch-remote-delete  10 delete the RC branch on the remote
+#   rc-branch-remote-delete  10 delete the RC branch on the remote, leased
+#                            on a tip the release holds, else keep it
 #                            (push_to_remote-gated; a refused delete is push
-#                            lag, recorded as FAILED)
+#                            lag, recorded as FAILED); release_rc_branch.sh
 #   stale-worktree-removal   10.5 force-remove any worktree still pinned to
 #                            RC_BRANCH (a removal failure HALTs)
-#   rc-branch-local-delete   11 delete the local RC branch
+#   rc-branch-local-delete   11 delete the local RC branch at the squashed
+#                            commit, else rename it to unshipped/...;
+#                            release_rc_branch.sh
 #   release-state-write      12 update release-state.md fields, once Active RC
 #                            reads this version or none (another version
 #                            refuses, exit 1; release_resume.sh); a failed
@@ -61,7 +64,8 @@
 #                            JSON with it (release_integration_level.sh)
 #   auto-push                14 best-effort auto-push of main and the tag
 #                            (push_to_remote-gated), then the Push Lag Event
-#                            when any push failed
+#                            when any push failed, or the inbox entry of a
+#                            refused push_to_remote (release_resolve.sh)
 #   metrics                  15 metrics aggregation, 15b history.csv append,
 #                            15c reliability.json refresh
 #   worktree-prune           16 RC temp cleanup (16a worktree prune only)
@@ -93,9 +97,10 @@
 # saves its bug snapshot there, and summary removes it before `exit 0`.
 #
 # Helpers, in sibling stages this file sources: Step 16b's in release_fixed_in.sh,
-# 16c's in release_archive.sh, Step 14's cm_release_record_push_lag in release_resolve.sh,
+# 16c's in release_archive.sh, Step 14's cm_release_record_push_lag and cm_release_record_refused_push in release_resolve.sh,
 # the marker's in release_close_marker.sh, Step 12's guard in release_resume.sh, the per-RC
-# JSON write and integration level in release_integration_level.sh; Step 10.5's is here. A Step 12 post-write or Push Lag Event re-run after a kill appends nothing: each
+# JSON write and integration level in release_integration_level.sh, Steps 10 and 11 in
+# release_rc_branch.sh; Step 10.5's is here. A Step 12 post-write or Push Lag Event re-run after a kill appends nothing: each
 # skips a record already there (release_record_once.sh, via release_resolve.sh).
 #
 # Dependencies (must already be sourced/defined by the caller before
@@ -131,7 +136,7 @@ if declare -F cm_release_close >/dev/null 2>&1; then
     return 0
 fi
 
-# Sibling stages with Step 16b's, 16c's, 14's, 13d's, 12's and the close marker's helpers,
+# Sibling stages with Steps 10 and 11, Step 16b's, 16c's, 14's, 13d's, 12's and the close marker's helpers,
 # sourced so a caller of this file alone resolves them; each has its own guard.
 # shellcheck source=release_fixed_in.sh
 source "$(dirname "${BASH_SOURCE[0]}")/release_fixed_in.sh"
@@ -145,6 +150,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/release_close_marker.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/release_resume.sh"
 # shellcheck source=release_integration_level.sh
 source "$(dirname "${BASH_SOURCE[0]}")/release_integration_level.sh"
+# shellcheck source=release_rc_branch.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_rc_branch.sh"
 
 # The scripts root, resolved once, now, while BASH_SOURCE[0] still names this
 # file relative to the directory it was opened from. This stage sits two
@@ -249,50 +256,15 @@ _cm_release_close_finalization_narration() {
   return 0
 }
 
-# Step 10: git push <remote> --delete rc/<ACTIVE_RC>.
-_cm_release_close_rc_branch_remote_delete() {
-  # Gated by push_to_remote; idempotent when already absent; a refused delete is push lag (FAILED).
-  # A non-CM PGAI_AGENT_ROLE asks no remote (narrated); the outcome stays not-run.
-  echo "[Step 10] Deleting $RC_BRANCH on ${_close_remote}..."
-  if [[ "$_CM_PUSH_TO_REMOTE" != "true" ]]; then
-    echo "[push_to_remote=false] skipping ${_close_remote} push for ${PROJECT_NAME}: git push ${_close_remote} --delete $RC_BRANCH (Step 10)"
-    _CM_RC_ORIGIN_DELETE_OUTCOME="skipped"
-  elif pp_agent_role_may_contact_remote "[Step 10]" "git ls-remote --heads ${_close_remote} $RC_BRANCH and its delete"; then
-    if ! git -C "$REPO_ROOT" ls-remote --exit-code --heads "$_close_remote" "$RC_BRANCH" >/dev/null 2>&1; then
-      echo "[Step 10] step 10: already complete, continuing — $RC_BRANCH is already absent on ${_close_remote} (deleted in prior run or never pushed)."
-      _CM_RC_ORIGIN_DELETE_OUTCOME="already-absent"
-    else
-      _CM_RC_ORIGIN_DELETE_OUTCOME="deleted"
-      git -C "$REPO_ROOT" push "$_close_remote" --delete "$RC_BRANCH" || { _CM_RC_ORIGIN_DELETE_OUTCOME="FAILED"
-        echo "[Step 10] WARNING: ${_close_remote} refused deleting $RC_BRANCH; the release continues (recorded as push lag after Step 14)." >&2; }
-    fi
-  fi
-  return 0
-}
-
-# Step 10.5: defensively remove any worktree still pinned to $RC_BRANCH.
+# Step 10.5: before Step 11's branch delete, remove any worktree still pinned to $RC_BRANCH (a no-op when none is).
 _cm_release_close_stale_worktree_removal() {
-  # Runs before Step 11's branch deletion (via _cm_remove_stale_worktrees_for_branch,
-  # defined above); idempotent no-op in the common case where nothing is pinned.
   echo "[Step 10.5] Checking for stale worktrees still pinned to $RC_BRANCH..."
+  # BLOCK-WORTHY: the tag is cut and Step 11's branch delete would fail, so continuing leaves the release half closed.
+  # CENSUS-ANCHOR: release-close-stale-worktree-blocks-branch-delete-01
   _cm_remove_stale_worktrees_for_branch "$REPO_ROOT" "$RC_BRANCH" || cm_halt \
     "cm-release.stale-worktree-blocks-branch-delete" \
     "A worktree is still checked out on ${RC_BRANCH} and could not be force-removed; Step 11 (git branch -D ${RC_BRANCH}) would fail with 'used by worktree at ...'. The worktree path is named in the [cm-release] log line above." \
     "Inspect the worktree path named above, remove it manually with 'git -C ${REPO_ROOT} worktree remove --force <path>' (or delete the directory on disk and run 'git -C ${REPO_ROOT} worktree prune'), then re-run scripts/cm/release.sh."
-  return 0
-}
-
-# Step 11: git branch -D rc/<ACTIVE_RC>.
-_cm_release_close_rc_branch_local_delete() {
-  # Idempotent: an already-absent local RC branch (prior-run deletion) is treated as success.
-  echo "[Step 11] Deleting local branch $RC_BRANCH..."
-  if ! git -C "$REPO_ROOT" rev-parse --verify "refs/heads/$RC_BRANCH" >/dev/null 2>&1; then
-    echo "[Step 11] step 11: already complete, continuing — local branch $RC_BRANCH is already absent (deleted in prior run)."
-    _CM_RC_LOCAL_DELETE_OUTCOME="already-absent"
-  else
-    git_step "git branch -D $RC_BRANCH" git -C "$REPO_ROOT" branch -D "$RC_BRANCH"
-    _CM_RC_LOCAL_DELETE_OUTCOME="deleted"
-  fi
   return 0
 }
 
@@ -399,12 +371,12 @@ _cm_release_close_bundle_promotion() {
   _cm_bundle_file=""
   if [[ -n "$_cm_project_root" && -d "$_cm_requirements_dir" ]]; then
     # Matches auto-generated bundle files and operator-authored requirements
-    # files alike ("${ACTIVE_RC}-*.md"); the first in code-point order, as every Python lookup picks.
+    # files alike ("${ACTIVE_RC}-*.md"), never one an unwind withdrew; the first in code-point order, as Python picks.
     while IFS= read -r -d '' _f; do
       _cm_bundle_file="$_f"
       break
     done < <(find "$_cm_requirements_dir" -maxdepth 1 -type f \
-              -name "${ACTIVE_RC}-*.md" -print0 2>/dev/null | LC_ALL=C sort -z)
+              -name "${ACTIVE_RC}-*.md" ! -iname '*.SUPERSEDED-on-cancel-*' -print0 2>/dev/null | LC_ALL=C sort -z)
   fi
 
   if [[ -z "$_cm_bundle_file" ]]; then
@@ -531,6 +503,7 @@ _cm_release_close_auto_push() {
     echo "[push_to_remote=false] skipping ${_close_remote} push for ${PROJECT_NAME}: auto-push of $MAIN_BRANCH and tags (Step 14)"
     _CM_PUSH_MAIN_OUTCOME="skipped"
     _CM_PUSH_TAGS_OUTCOME="skipped"
+    [[ -n "${PP_PUSH_REFUSAL:-}" ]] && cm_release_record_refused_push "$_close_remote"
   fi
   return 0
 }
@@ -664,7 +637,7 @@ _cm_release_close_summary() {
   cm_release_integration_verification_line
   _cm_release_print_origin_summary_lines tag-and-branch "$_close_remote"
   echo "  - release-state.md updated: Active RC -> none"
-  echo "  - release-notes/${ACTIVE_RC}.md generated and committed on $MAIN_BRANCH"
+  git -C "${REPO_ROOT:-}" cat-file -e "refs/heads/${MAIN_BRANCH}:release-notes/${ACTIVE_RC}.md" 2>/dev/null && echo "  - release-notes/${ACTIVE_RC}.md generated and committed on $MAIN_BRANCH"
   echo "  - bundled items promoted from 'running' to 'done' (Step 13c)"
   echo "  - ${_CM_FIXED_IN_OUTCOME}"
   echo "  - metrics aggregation + history.csv append attempted (Step 15, non-blocking)"
@@ -711,11 +684,11 @@ _cm_release_close_sequence() {
   _cm_release_close_run post-tag-hook _cm_release_close_post_tag_hook
   # --- Verification complete narration; Step 9: main staged locally ---
   _cm_release_close_run finalization-narration _cm_release_close_finalization_narration
-  # --- Step 10: git push <remote> --delete rc/<ACTIVE_RC> ---
+  # --- Step 10: delete rc/<ACTIVE_RC> on the remote while the release holds its tip ---
   _cm_release_close_run rc-branch-remote-delete _cm_release_close_rc_branch_remote_delete
   # --- Step 10.5: defensively remove any worktree still pinned to $RC_BRANCH ---
   _cm_release_close_run stale-worktree-removal _cm_release_close_stale_worktree_removal
-  # --- Step 11: git branch -D rc/<ACTIVE_RC> ---
+  # --- Step 11: delete local rc/<ACTIVE_RC> at the squashed commit, else rename it ---
   _cm_release_close_run rc-branch-local-delete _cm_release_close_rc_branch_local_delete
   # --- Step 12: Update project-scoped release-state.md fields in place ---
   _cm_release_close_run release-state-write _cm_release_close_release_state_write
@@ -786,14 +759,16 @@ cm_release_close() {
 
   # Origin/branch outcomes, recorded by the step that performs each action
   # and read by the closing summary so it reports what actually ran:
-  #   _CM_RC_ORIGIN_DELETE_OUTCOME  Step 10: deleted | already-absent | FAILED | skipped
-  #   _CM_RC_LOCAL_DELETE_OUTCOME   Step 11: deleted | already-absent
+  #   _CM_RC_ORIGIN_DELETE_OUTCOME  Step 10: deleted | already-absent | FAILED | skipped | kept <tip>
+  #   _CM_RC_LOCAL_DELETE_OUTCOME   Step 11: deleted | already-absent | kept <new branch name>
   #   _CM_PUSH_MAIN_OUTCOME         Step 14: PUSHED | UP-TO-DATE | FAILED | skipped
   #   _CM_PUSH_TAGS_OUTCOME         Step 14: PUSHED | UP-TO-DATE | FAILED | skipped
   # "not-run" is the value until the owning step records its outcome; a
   # resumed close keeps the values its close marker saved.
   : "${_CM_RC_ORIGIN_DELETE_OUTCOME:=not-run}" "${_CM_RC_LOCAL_DELETE_OUTCOME:=not-run}"
   : "${_CM_PUSH_MAIN_OUTCOME:=not-run}" "${_CM_PUSH_TAGS_OUTCOME:=not-run}"
+  # The RC commit Step 6 squashed, saved with the outcomes (release_rc_branch.sh).
+  : "${_CM_RC_SQUASHED_COMMIT:=${RC_SHA:-}}"
 
   _cm_release_close_sequence
 }

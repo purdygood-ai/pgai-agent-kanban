@@ -18,7 +18,9 @@
 #            tag already points at main, where Step 13 reports it complete.
 #            A fresh marker each time: an empty finished list, no snapshot.
 #            A failed `git tag` removes it again, so a release that stops
-#            before the tag leaves none.
+#            before the tag leaves none. Also cm_release_resume_tagged_rc
+#            (release_resume.sh), for an RC tagged at main's head with no
+#            marker (ship-rc.sh writes none): a fresh marker, no saved values.
 #   updated  _cm_release_close_run adds each post-tag step it ran when that
 #            step ends (a skipped, unfinished or halted step is absent), with
 #            the closing summary's outcome values as they then stand; Step
@@ -50,6 +52,8 @@
 #                         _CM_ARCHIVE_OUTCOME, saved as each step ends
 #   integration level     _CM_INTEGRATION_LEVEL, _CM_INTEGRATION_NOT_RUN,
 #                         from Step 13d on (release_integration_level.sh)
+#   squashed RC commit    _CM_RC_SQUASHED_COMMIT, saved as each step ends
+#                         (Steps 10 and 11 read it; release_rc_branch.sh)
 #   running-bug snapshot  _cm_release_bugs_dir, _CM_RUNNING_BUGS_OK and
 #                         _CM_RUNNING_BUGS, from Step 13c on
 #   finished steps        cm_release_close_steps names, in the order they ended
@@ -106,7 +110,7 @@ _CM_CLOSE_MARKER_VALUES=(
 _CM_CLOSE_MARKER_OUTCOMES=(
   _CM_RC_ORIGIN_DELETE_OUTCOME _CM_RC_LOCAL_DELETE_OUTCOME _CM_PUSH_MAIN_OUTCOME
   _CM_PUSH_TAGS_OUTCOME _CM_FIXED_IN_OUTCOME _CM_ARCHIVE_OUTCOME
-  _CM_INTEGRATION_LEVEL _CM_INTEGRATION_NOT_RUN
+  _CM_INTEGRATION_LEVEL _CM_INTEGRATION_NOT_RUN _CM_RC_SQUASHED_COMMIT
 )
 
 # The project directory the marker lives under; status 1 when unknown.

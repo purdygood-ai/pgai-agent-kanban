@@ -25,8 +25,10 @@
 #       kanban.cfg [dashboard] (defaults 13, 34, 3, 8); a value that is not
 #       a positive integer falls back to its default.
 #   column_render_config_ansi
-#       C_RED, C_YELLOW, C_GREEN, C_WHITE, C_DIM, RESET from ansi_code for
-#       the current USE_COLOR (empty when colour is off).
+#       C_WHITE, C_DIM, RESET from ansi_code for the current USE_COLOR
+#       (empty when colour is off). The running, done and blocked colours
+#       are configurable and resolved by the Python renderer
+#       (lib.palette.dashboard_color_names).
 #
 # Every function reads KANBAN_ROOT. Dependencies: lib/ini_parser.sh
 # (read_ini) and, for column_render_config_ansi, lib/script_common.sh
@@ -73,9 +75,6 @@ column_render_config_layout() {
 }
 
 column_render_config_ansi() {
-    C_RED="$(ansi_code red)"
-    C_YELLOW="$(ansi_code yellow)"
-    C_GREEN="$(ansi_code green)"
     C_WHITE="$(ansi_code white)"
     C_DIM="$(ansi_code dim)"
     RESET="$(ansi_code reset)"

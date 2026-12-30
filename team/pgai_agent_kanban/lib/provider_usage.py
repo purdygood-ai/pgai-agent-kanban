@@ -47,6 +47,14 @@ id, recorded as the usage record's ``session_id``. A stream with no
 ``{"captured": false, "reason": ...}``, with the ``session_id`` when the
 stream named one.
 
+A provider error the stream reports -- an ``error`` event, or a
+``turn.failed`` event -- is copied into the result text too, in stream
+order: the event's JSON line as it was, then one line ``ERROR: <message>``
+(the event's ``message``, or ``error.message`` for ``turn.failed``). The
+wake appends the result text to its log, so the agent-block scan finds the
+JSON line and the usage-limit reader (``provider_pause``) the ``ERROR:``
+line, which opens its own line as that reader requires.
+
 The bash caller is ``team/scripts/lib/provider_codex.sh``, which reaches
 these functions through ``python3 -m pgai_agent_kanban.lib.codex_provider``.
 
@@ -346,6 +354,23 @@ def codex_thread_id(jsonl_path: PathLike) -> str | None:
     return None
 
 
+def _codex_error_lines(raw_line: str, event: dict) -> str:
+    """The result-text lines of one codex ``error`` or ``turn.failed`` event.
+
+    The event's JSON line unchanged, then ``ERROR: <message>`` -- the
+    event's ``message``, or for ``turn.failed`` its ``error.message`` -- on
+    one line (line breaks in the message become spaces). With no message
+    string the second line is left out.
+    """
+    message = event.get("message")
+    if not isinstance(message, str) or not message.strip():
+        error = event.get("error")
+        message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str) or not message.strip():
+        return raw_line
+    return f"{raw_line}\nERROR: {' '.join(message.split())}"
+
+
 def parse_codex_jsonl(
     jsonl_path: PathLike,
     result_path: PathLike,
@@ -354,10 +379,16 @@ def parse_codex_jsonl(
     """Parse a captured ``codex exec --json`` event stream.
 
     Writes the agent's text -- every non-empty ``agent_message`` text, in
-    stream order, joined by newlines -- to *result_path*, and returns the
+    stream order, joined by newlines, with each ``error`` and
+    ``turn.failed`` event in its place as its JSON line and an
+    ``ERROR: <message>`` line (:func:`_codex_error_lines`) -- to
+    *result_path*, and returns the
     flat usage record from the stream's ``turn.completed`` event (the last
-    one, when there are several). Blank lines and lines that are not JSON
-    are skipped.
+    one, when there are several). The stream is decoded with undecodable
+    bytes replaced and split at newlines only (a U+2028 inside a JSON
+    string stays in its line); blank lines, lines that are not JSON and
+    JSON lines that are not an object are skipped, and every other line
+    counts.
 
     The record's ``session_id`` is the ``thread_id`` of the first
     ``thread.started`` event (see ``codex_thread_id``), added last; it is
@@ -382,18 +413,16 @@ def parse_codex_jsonl(
     Raises:
         OSError:    *jsonl_path* cannot be read. *result_path* has been
                     emptied first, so a caller never reads a stale answer.
-        ValueError: A line is undecodable as UTF-8, or a usage count is not
-                    an integer.
+        ValueError: A usage count is not an integer.
         TypeError:  A usage count is ``null`` or a container.
-        AttributeError: A JSON line is not an object.
-        Nothing is written to *result_path* for the last three.
+        Nothing is written to *result_path* for the last two.
     """
     warn = warn or _stderr_warning
     jsonl_file = pathlib.Path(jsonl_path)
     result_file = pathlib.Path(result_path)
 
     try:
-        lines = jsonl_file.read_text(encoding="utf-8").splitlines()
+        lines = jsonl_file.read_text(encoding="utf-8", errors="replace").split("\n")
     except OSError:
         result_file.write_text("", encoding="utf-8")
         raise
@@ -416,6 +445,8 @@ def parse_codex_jsonl(
             event = json.loads(raw_line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(event, dict):
+            continue
 
         event_type = event.get("type", "")
 
@@ -428,6 +459,9 @@ def parse_codex_jsonl(
                 text = item.get("text", "")
                 if isinstance(text, str) and text:
                     agent_text_parts.append(text)
+
+        elif event_type in ("error", "turn.failed"):
+            agent_text_parts.append(_codex_error_lines(raw_line, event))
 
         elif event_type == "turn.completed":
             usage = event.get("usage", {})

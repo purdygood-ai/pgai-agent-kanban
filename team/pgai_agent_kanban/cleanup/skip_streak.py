@@ -18,6 +18,12 @@ skip run after run. Every cleanup run that reaches the sweep -- ``cleanup.sh``
     The install-wide entries were swept. The streak, if any, ends: its
     record is removed, so seven further skips write one new entry.
 
+Only scheduled cleanup runs report a skip. While the record exists, the end
+of each wake retries the sweep when no lock is held
+(``temp_purge_retry_after_wake``); a retry that sweeps reports ``swept``, and
+one skipped again reports nothing, so it neither grows the streak nor writes
+a second entry.
+
 The streak record
 -----------------
 ``<kanban root>/logs/temp-purge-install-skip.streak``, one JSON object:
@@ -285,14 +291,14 @@ def _write_inbox_entry(root: pathlib.Path, project: str, streak: dict, notes: li
     )
     meanwhile = (
         "Each run swept every project subtree whose chain lock was free, left the install-wide entries for "
-        "the next run and carried on; the daily log cleanup retries the sweep each day. Nothing waits on "
-        "this entry."
+        "later and carried on. While this streak lasts, every wake that ends with no lock held retries the "
+        "sweep by itself, and the daily log cleanup retries it each day. Nothing waits on this entry."
     )
     how_to_answer = (
-        f"List the locks and who holds them: {shlex.quote(str(root / 'scripts' / 'release-locks.sh'))}. "
-        f"Once no lock is held, preview the sweep: "
-        f"{shlex.quote(str(root / 'scripts' / 'cleanup' / 'cleanup.sh'))} --temp-only --dry-run. "
-        f"The streak ends on the next run that sweeps the install-wide entries. Then close this entry: "
+        f"Nothing needs running by hand: the first wake that ends with no lock held sweeps the install-wide "
+        f"entries and ends the streak. If the streak keeps growing, a lock is held whenever a wake ends; list "
+        f"the locks and who holds them: {shlex.quote(str(root / 'scripts' / 'release-locks.sh'))}. Once the "
+        f"streak has ended, close this entry: "
         f"{shlex.quote(str(root / 'scripts' / 'inbox.sh'))} --project {project} close --id followed by "
         f"this entry's INBOX ID."
     )

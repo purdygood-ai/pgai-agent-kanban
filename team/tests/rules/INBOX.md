@@ -1,0 +1,12 @@
+# INBOX: Operator inbox
+
+Covers: pgai_agent_kanban/overwatch/inbox.py, scripts/inbox.sh, scripts/lib/operator_inbox_notice.sh, scripts/close.sh, pgai_agent_kanban/api/routers/, scripts/metrics-report.sh
+
+| ID | Rule | Source | Imp | Regression cases |
+|---|---|---|---|---|
+| INBOX-01 | Each project has one inbox file (a missing file is an empty inbox), every write is atomic under the inbox lock so no reader sees a partial file, and entry IDs count up per project from the highest in either section, with `INBOX-0007`, `inbox_7` and `7` naming the same entry. | `pgai_agent_kanban/overwatch/inbox.py` "Writes and safety"; docs/overwatch.md "The operator inbox" | M | two writers at once |
+| INBOX-02 | Recording an answer changes nothing else, except that an answer to an entry about a bug or priority is appended to that item's `## Operator Answers` section and returns a needs-operator item to open; a second answer replaces the first; `close` moves an open entry to Done keeping its answer, and closing a needs-operator item with `close.sh`, or resetting it with `reset.sh`, also closes its open inbox entries and no other item's. | docs/OPERATIONS.md "The operator inbox", "Answering or closing a needs-operator item", "The bug lifecycle" | M | answered question not re-asked by the next bundle; a reset left the question open |
+| INBOX-03 | `inbox.sh` requires `--project` (never the environment variable), and every refusal (unknown project 1, bad input or already closed 2, no such entry 3, file or lock failure 4) prints error, message and remedy and writes nothing. | docs/overwatch.md "Commands" | S | extra argument remedy |
+| INBOX-04 | A step that writes a failure notice with the same source and question twice leaves one open entry, and a notice that cannot be written never fails the caller. | `scripts/lib/operator_inbox_notice.sh` | M |  |
+| INBOX-05 | Rewriting the inbox keeps the title and anything outside the Open and Done sections byte for byte, and every word of unknown text inside them; inside an entry that text may move below the known fields and lose its blank lines; it accepts liberal field spellings and CRLF on read. | `pgai_agent_kanban/overwatch/inbox.py` "Reading is liberal" | S |  |
+| INBOX-06 | The open-entry count the attention pane, `metrics-report.sh --inbox` and the REST list show is the number of entries in Open. | docs/OPERATIONS.md "The operator inbox" | S |  |

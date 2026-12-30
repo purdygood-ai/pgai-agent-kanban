@@ -296,14 +296,16 @@ ENGINE_FILES: tuple[str, ...] = (
     "dashboard/column-render.sh",
     "wake/claude.sh",
     "wake/codex.sh",
-    # cm/release.sh's eighteen lib stages (the five original stages plus the
+    # cm/release.sh's twenty lib stages (the five original stages plus the
     # approval-gate stage, the closing-summary formatter, the post-tag close stage and hook runner
-    # release_finalize.sh sources, the Fixed-In, archive, close-marker, resume and
-    # integration-level stages release_close.sh sources, the ship-posture stage release_ship_policy.sh calls into, the
+    # release_finalize.sh sources, the Fixed-In, archive, close-marker, resume,
+    # integration-level and RC-branch stages release_close.sh sources, the ship-posture stage release_ship_policy.sh calls into, the
     # VERSION-file stage release_notes.sh calls, the --decide-only
-    # stage, and the squash-conflict / push-lag / tag-on-remote stage
-    # release_squash.sh, release_finalize.sh and release_close.sh call).
+    # stage, the squash-conflict / push-lag / tag-on-remote stage
+    # release_squash.sh, release_finalize.sh and release_close.sh call, and the
+    # set-aside stage release_preflight.sh sources).
     "lib/cm/release_preflight.sh",
+    "lib/cm/release_set_aside.sh",
     "lib/cm/release_approval_gate.sh",
     "lib/cm/release_ship_policy.sh",
     "lib/cm/release_ship_posture.sh",
@@ -321,6 +323,7 @@ ENGINE_FILES: tuple[str, ...] = (
     "lib/cm/release_decide_only.sh",
     "lib/cm/release_resolve.sh",
     "lib/cm/release_integration_level.sh",  # sourced by cm/release.sh and release_close.sh
+    "lib/cm/release_rc_branch.sh",
     # lib/discovery.sh's lib stages.
     "lib/discovery_guards.sh",
     "lib/discovery_state.sh",
@@ -336,11 +339,14 @@ ENGINE_FILES: tuple[str, ...] = (
     "lib/wake_task_id_gate.sh",  # sourced by wake_task_state.sh, not wake_common.sh directly
     "lib/wake_queue_snapshot.sh",  # sourced by wake_task_id_gate.sh
     "lib/wake_reconcile_sweeps.sh",
+    "lib/wake_task_liveness_stop.sh",  # sourced by wake_reconcile_sweeps.sh and wake_driver_invoke.sh
     "lib/wake_task_transition.sh",
     "lib/wake_readme_meta.sh",
     "lib/wake_autonomous_scan.sh",
     "lib/wake_lifecycle.sh",
     "lib/wake_provider_pause.sh",
+    "lib/wake_provider_refusal.sh",  # sourced by wake_lifecycle.sh and wake_driver_finalize.sh
+    "lib/wake_worktree_dirty.sh",  # sourced by wake_lifecycle.sh
     "lib/wake_project.sh",
     "lib/wake_blocked_ledger.sh",
     "lib/wake_halt_marker.sh",
@@ -373,6 +379,7 @@ ENGINE_FILES: tuple[str, ...] = (
     "lib/wake_driver_stack_fallback.sh",  # sourced by wake_driver_invoke.sh
     "lib/dispatch_prompt_files.sh",  # sourced by wake_driver_prompt_files.sh and both provider libs
     "lib/wake_driver_finalize.sh",
+    "lib/wake_pm_materialize.sh",  # sourced by wake_driver_finalize.sh
     "lib/wake_done_linger.sh",  # sourced by wake_task_budget.sh; polled from wake_driver_invoke.sh's watchdog
     "lib/wake_agent_block_scan.sh",  # sourced by wake_driver_finalize.sh
     "lib/wake_driver_task_setup.sh",
@@ -383,7 +390,10 @@ ENGINE_FILES: tuple[str, ...] = (
     "lib/wake_governance_composer.sh",
     "lib/wake_safeguard_refusal.sh",
     "lib/provider_claude.sh",
+    "lib/provider_claude_login.sh",  # sourced by provider_claude.sh
+    "lib/provider_claude_too_old.sh",  # sourced by provider_claude.sh
     "lib/provider_codex.sh",
+    "lib/provider_codex_key.sh",  # sourced by provider_codex.sh
 )
 
 # No manifest entry currently needs a size exemption. The mechanism exists

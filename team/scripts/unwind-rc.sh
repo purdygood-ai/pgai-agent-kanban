@@ -39,8 +39,15 @@
 # Actions:
 #   a. Backup key state stores to <temp_root>/unwind-rc-<version>-backup-<ts>/
 #   b. Inventory + confirmation prompt (or skip if --confirm/--force/--dry-run)
-#   c. Git unwind: checkout prefixed main, delete local rc/<version>, and delete
-#      it on origin only for a project that pushes (see "Origin" below)
+#   c. Git unwind: put back the files of rc/<version> a killed release left
+#      staged on main (before any checkout, as cancel-rc.sh does), checkout
+#      prefixed main, take the commits an unfinished
+#      release of <version> left on it off with git reset --keep (or one
+#      WARNING when they cannot be told from other work), remove each linked
+#      worktree checked out on rc/<version>, delete rc/<version> on origin
+#      first, only for a project that pushes (see "Origin" below), then
+#      locally; a refused origin delete stops the unwind with the local
+#      branch kept, so a re-run finishes it
 #   d. Task folder state: mark matching task folders WONT-DO
 #   e. Queue caches: flip matching entries to [x]
 #   f. Requirements file: rename to *.SUPERSEDED-on-cancel-<ts>.md
@@ -55,7 +62,8 @@
 #   `git push origin --delete`) is gated on the shared push decision
 #   (pgai_agent_kanban.lib.push_decision, as cancel-rc applies it). A project
 #   pushes only when it is registered in projects.cfg, its own project.cfg
-#   exists and names dev_tree_path, and push_to_remote is not `false`.
+#   exists and names dev_tree_path, and push_to_remote is `true`, blank or
+#   absent; any other value than `false` is refused and pushes nothing.
 #   - push_to_remote = false: prints
 #       [unwind-rc] Push policy: push_to_remote=false — skipping origin operations. Local cleanup only.
 #     and contacts no remote.
@@ -68,7 +76,8 @@
 #
 # Exit codes:
 #   0   success (or --dry-run after printing plan)
-#   1   pre-flight failure or user declined confirmation
+#   1   pre-flight failure, an origin that did not answer whether it has the
+#       RC branch (also under --dry-run), or user declined confirmation
 #   2   partial completion (backup created but a step failed; inspect and recover)
 #
 # Configuration:
@@ -129,9 +138,6 @@ if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
     exit 1
 fi
 
-# Reject any flag not in the declared vocabulary.
-operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
-
 # Require --project and --key; emit error for missing-value flags.
 if argparse_missing "project"; then
     echo "ERROR: --project requires a value" >&2
@@ -141,6 +147,9 @@ if argparse_missing "key"; then
     echo "ERROR: --key requires a value" >&2
     exit 1
 fi
+
+# Reject any flag not in the declared vocabulary.
+operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
 
 # Extract values.
 PROJECT_ARG="$(operator_args_project)"
@@ -169,6 +178,21 @@ config_startup_prelude "$KANBAN_ROOT"
 # shellcheck source=lib/ini_parser.sh
 [[ -f "${SCRIPT_DIR}/lib/ini_parser.sh" ]] && source "${SCRIPT_DIR}/lib/ini_parser.sh"
 
+# shellcheck source=lib/pp_run_ops.sh
+source "${SCRIPT_DIR}/lib/pp_run_ops.sh"
+
+# The python3 check, once, ahead of the first Python step: a python3 older
+# than 3.12 gets the guard's python_version_guard.too_old refusal as the
+# only error, not one from the dev-tree lookup below and another from
+# unwind_rc. A python3 that passes is remembered for the steps after it.
+if ! pp_python_check pgai_agent_kanban.cm; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the unwind runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and nothing was changed.
+    # CENSUS-ANCHOR: unwind-rc-python-too-old-01
+    exit 1
+fi
+
 # kanban.cfg [paths] dev_tree_path backs PGAI_DEV_TREE_PATH when it is unset
 # (resolve_global_dev_tree); unwind_rc uses it for a project whose config
 # names no dev tree.
@@ -180,8 +204,6 @@ fi
 
 # shellcheck source=lib/temp.sh
 source "${SCRIPT_DIR}/lib/temp.sh"
-# shellcheck source=lib/pp_run_ops.sh
-source "${SCRIPT_DIR}/lib/pp_run_ops.sh"
 
 # The backup goes under the framework temp root, resolved once here.
 _TMP_ROOT="$(pgai_temp_dir)"

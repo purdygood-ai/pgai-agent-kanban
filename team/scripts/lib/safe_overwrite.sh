@@ -10,7 +10,8 @@
 # -----------------
 # 1. NEVER silently destructive — every modification to operator state requires
 #    explicit confirmation, except for idempotent identical-content writes which
-#    are silent no-ops (cmp -s guard).
+#    are no-ops: silent for a file (cmp -s guard), one "unchanged" line for
+#    the crontab.
 # 2. Backup BEFORE modification — the original is preserved before anything
 #    is written, so a mid-flight failure leaves the operator's original intact.
 # 3. Conservative defaults — overwrite prompts default to N (safe); install
@@ -27,7 +28,10 @@
 #   ls $HOME/.crontab*          # find crontab backups
 #   ls $HOME/.CODER.md*         # find role file backups
 # Crontab backups are pruned to the newest [install] crontab_backups_keep
-# (default 10); see safe_overwrite_crontab.
+# (default 10); see safe_overwrite_crontab. pseudocron.cfg backups are pruned
+# to the newest [install] pseudocron_backups_keep (default 10) by
+# install-pseudocron.sh through the same helpers (_safe_overwrite_list_backups,
+# _safe_overwrite_backups_keep, _safe_overwrite_prune_backups).
 #
 # Crontab command seam
 # --------------------
@@ -51,7 +55,9 @@
 #   backup_current_crontab <backup_path>
 #     Write the current user crontab to <backup_path>.
 #     Returns 0 on success.
-#     Returns 1 if crontab -l fails or if the write to backup_path fails.
+#     Returns 1 if crontab -l fails other than with "no crontab for"
+#     (error key safe_overwrite.crontab_unreadable) or if the write to
+#     backup_path fails.
 #     Returns 2 if no crontab is currently set (nothing to back up).
 #     Stdout carries the status message; stderr carries errors.
 #
@@ -64,13 +70,18 @@
 #     prompt), never replace a crontab wholesale: only kanban-managed lines
 #     are rewritten (see merge_kanban_crontab) and every other line is kept.
 #     Backs up the existing crontab before any modification, unless it is
-#     byte-identical to the newest backup, which already holds it. After the
+#     byte-identical to the newest backup, which already holds it; a merge
+#     that changes no line writes neither the crontab nor a backup. A backup
+#     name already taken moves to the next free second. After the
 #     backup step only the newest [install] crontab_backups_keep backups
 #     (default 10, read from <managed_root>/kanban.cfg, else
 #     $PGAI_AGENT_KANBAN_ROOT_PATH/kanban.cfg) are kept; older ones are
 #     deleted. A count that is not a whole number of 1 or more is refused
-#     (error key safe_overwrite.invalid_crontab_backups_keep) and the
-#     crontab is left unchanged.
+#     (error key safe_overwrite.invalid_crontab_backups_keep) before any
+#     write, a first install included, and the crontab is left unchanged.
+#     A crontab -l that fails other than with "no crontab for" is refused
+#     (error key safe_overwrite.crontab_unreadable) and the crontab is left
+#     unchanged.
 #     On decline the crontab is unchanged; case (a) prints the manual
 #     install command.
 #
@@ -82,7 +93,8 @@
 #     No-TTY / non-interactive confirm gate:
 #       When there is no controlling TTY AND the caller has not set
 #       PGAI_CRONTAB_CONFIRM=1, safe_overwrite_crontab declines immediately
-#       (returns 2) without invoking the crontab binary.  This prevents
+#       (returns 2, error key safe_overwrite.crontab_no_terminal) without
+#       invoking the crontab binary.  This prevents
 #       non-interactive runs (CI, cron, automated agents) from silently
 #       overwriting the operator's live crontab via the "default Y" path.
 #       Callers that genuinely need non-interactive installs must export
@@ -107,16 +119,34 @@ _SAFE_OVERWRITE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pw
 # ---------------------------------------------------------------------------
 # _safe_overwrite_backup_path <target>
 # Internal helper: derive the $HOME/.<basename>.before-install-YYYYMMDD-HHMMSS.bak
-# path for a given target file.
+# path for a given target file. The timestamp is the current second, or the
+# first later second whose name is not taken yet, so a backup written within
+# the same second as an earlier one never replaces it; name order stays
+# write order.
 # Usage: local bak; bak="$(_safe_overwrite_backup_path "$target")"
 # ---------------------------------------------------------------------------
 _safe_overwrite_backup_path() {
     local target="$1"
     local basename
     basename="$(basename "$target")"
-    local ts
-    ts="$(date +%Y%m%d-%H%M%S)"
-    printf '%s/.%s.before-install-%s.bak' "$HOME" "$basename" "$ts"
+    local epoch path
+    epoch="$(date +%s)"
+    path="$(printf '%s/.%s.before-install-%s.bak' "$HOME" "$basename" "$(date -d "@${epoch}" +%Y%m%d-%H%M%S)")"
+    while [[ -e "$path" ]]; do
+        epoch=$((epoch + 1))
+        path="$(printf '%s/.%s.before-install-%s.bak' "$HOME" "$basename" "$(date -d "@${epoch}" +%Y%m%d-%H%M%S)")"
+    done
+    printf '%s' "$path"
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_load_error_contract
+# Source error_contract.sh (pgai_emit_error_contract) unless it is loaded.
+# ---------------------------------------------------------------------------
+_safe_overwrite_load_error_contract() {
+    declare -F pgai_emit_error_contract >/dev/null 2>&1 && return 0
+    # shellcheck source=error_contract.sh
+    source "${_SAFE_OVERWRITE_LIB_DIR}/error_contract.sh"
 }
 
 # ---------------------------------------------------------------------------
@@ -133,6 +163,36 @@ _safe_overwrite_backup_path() {
 # ---------------------------------------------------------------------------
 _run_crontab() {
     "${PGAI_CRONTAB_CMD:-crontab}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_read_crontab
+# Print the current crontab (crontab -l) on stdout.
+#
+# A user with no crontab -- crontab -l fails with "no crontab for" in its
+# error text -- prints nothing and returns 0, as an empty crontab does. Any
+# other failure returns 1 with the dual-channel refusal on stderr, naming
+# the exit status and what crontab -l said: a crontab that cannot be read is
+# never taken for an empty one, which the caller would replace unbacked.
+# ---------------------------------------------------------------------------
+_safe_overwrite_read_crontab() {
+    local _err _rc=0
+    # crontab -l's standard output goes straight to ours (fd 3); only its
+    # error text is captured.
+    { _err="$(_run_crontab -l 2>&1 >&3 3>&-)" || _rc=$?; } 3>&1
+    [[ $_rc -eq 0 ]] && return 0
+    [[ "${_err,,}" == *"no crontab for"* ]] && return 0
+    _err="${_err//$'\n'/ }"
+    _safe_overwrite_load_error_contract
+    # BLOCK-WORTHY (docs/blocking-site-census.md): a destructive-path guard.
+    # Reading a failed crontab -l as an empty crontab would install a new
+    # one over the operator's jobs without backing them up.
+    pgai_emit_error_contract \
+        "safe_overwrite.crontab_unreadable" \
+        "safe_overwrite.sh: crontab -l failed (exit ${_rc}): ${_err:-it printed no error text}. The crontab cannot be read, so it was not changed and no backup was written." \
+        "$(printf '%q' "${PGAI_CRONTAB_CMD:-crontab}") -l  # once this lists the crontab, run the same command again"
+    # CENSUS-ANCHOR: safe-overwrite-crontab-unreadable-01
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -339,7 +399,8 @@ safe_overwrite_file() {
 #
 # Return codes:
 #   0  success (crontab written to backup_path)
-#   1  failure (crontab -l error, or write to backup_path failed)
+#   1  failure (crontab -l failed for a reason other than "no crontab for",
+#      with the refusal on stderr; or the write to backup_path failed)
 #   2  no crontab currently set (nothing to back up; backup_path not written)
 #
 # Notes:
@@ -356,19 +417,13 @@ backup_current_crontab() {
         return 1
     fi
 
+    # A user with no crontab reads as an empty one; any other failure of
+    # crontab -l is refused (see _safe_overwrite_read_crontab).
     local current_crontab
-    current_crontab="$(_run_crontab -l 2>/dev/null)"
-    local crontab_status=$?
-
-    # crontab -l exits non-zero when there is no crontab at all (and prints
-    # "no crontab for <user>" to stderr).  Distinguish that from a real error.
-    if [[ $crontab_status -ne 0 ]]; then
-        # No crontab for this user.
-        return 2
-    fi
+    current_crontab="$(_safe_overwrite_read_crontab)" || return 1
 
     if [[ -z "$current_crontab" ]]; then
-        # crontab -l succeeded but returned empty content (unusual but possible).
+        # No crontab for this user, or an empty one: nothing to back up.
         return 2
     fi
 
@@ -383,6 +438,30 @@ backup_current_crontab() {
 }
 
 # ---------------------------------------------------------------------------
+# _safe_overwrite_list_backups <dir> <glob> <name_regex>
+#
+# Print the files in <dir> matching <glob> whose name (the basename) also
+# matches the bash regex <name_regex>, one path per line, sorted by name.
+# A backup family whose names carry a fixed-width timestamp
+# (YYYYMMDD-HHMMSS) is thereby listed oldest first. The regex is what keeps
+# a copy the operator renamed by hand out of the list: it is never compared
+# against or pruned.
+# ---------------------------------------------------------------------------
+_safe_overwrite_list_backups() {
+    local _dir="$1" _glob="$2" _regex="$3"
+    local _f _name
+    local -a _found=()
+    for _f in "${_dir%/}"/$_glob; do
+        [[ -f "$_f" ]] || continue
+        _name="${_f##*/}"
+        [[ "$_name" =~ $_regex ]] || continue
+        _found+=("$_f")
+    done
+    [[ ${#_found[@]} -gt 0 ]] || return 0
+    printf '%s\n' "${_found[@]}" | LC_ALL=C sort
+}
+
+# ---------------------------------------------------------------------------
 # _safe_overwrite_crontab_backups
 #
 # Print the crontab backups in $HOME that this library wrote, one path per
@@ -392,32 +471,41 @@ backup_current_crontab() {
 # The timestamp is fixed-width, so name order is write order.
 # ---------------------------------------------------------------------------
 _safe_overwrite_crontab_backups() {
-    local _f _name
-    local -a _found=()
-    for _f in "${HOME}"/.crontab.before-install-*.bak; do
-        [[ -f "$_f" ]] || continue
-        _name="${_f##*/}"
-        [[ "$_name" =~ ^\.crontab\.before-install-[0-9]{8}-[0-9]{6}\.bak$ ]] || continue
-        _found+=("$_f")
-    done
-    [[ ${#_found[@]} -gt 0 ]] || return 0
-    printf '%s\n' "${_found[@]}" | LC_ALL=C sort
+    _safe_overwrite_list_backups "$HOME" '.crontab.before-install-*.bak' \
+        '^\.crontab\.before-install-[0-9]{8}-[0-9]{6}\.bak$'
 }
 
 # ---------------------------------------------------------------------------
-# _safe_overwrite_crontab_backups_keep [kanban_root]
+# _safe_overwrite_pseudocron_backups
 #
-# Resolve [install] crontab_backups_keep from <kanban_root>/kanban.cfg
-# (<kanban_root> defaults to $PGAI_AGENT_KANBAN_ROOT_PATH) and print it as
-# plain decimal digits. Absent key, blank value or no kanban.cfg: prints the
-# default 10.
+# Print the pseudocron.cfg backups in $HOME that install-pseudocron.sh
+# wrote, oldest first: names of the exact form
+# .pseudocron.cfg.before-install-YYYYMMDD-HHMMSS.bak only, the same rule as
+# the crontab backups above.
+# ---------------------------------------------------------------------------
+_safe_overwrite_pseudocron_backups() {
+    _safe_overwrite_list_backups "$HOME" '.pseudocron.cfg.before-install-*.bak' \
+        '^\.pseudocron\.cfg\.before-install-[0-9]{8}-[0-9]{6}\.bak$'
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_backups_keep <kanban_root> <key> <default> <error_key> <who> <consequence>
+#
+# Resolve the backup count [install] <key> from <kanban_root>/kanban.cfg
+# (<kanban_root> empty means $PGAI_AGENT_KANBAN_ROOT_PATH) and print it as
+# plain decimal digits. Absent key, blank value or no kanban.cfg: prints
+# <default>.
 #
 # Returns 0 with the count on stdout, or 1 with nothing on stdout and the
 # dual-channel refusal on stderr when the value is not a whole number of 1
-# or more.
+# or more. The refusal's error key is <error_key>; its message starts with
+# "<who>: " and ends with <consequence>, the sentence saying what the
+# caller leaves unchanged; its remedy is the sed edit that sets <key> to
+# <default> inside [install].
 # ---------------------------------------------------------------------------
-_safe_overwrite_crontab_backups_keep() {
+_safe_overwrite_backups_keep() {
     local _root="${1:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
+    local _key="$2" _default="$3" _error_key="$4" _who="$5" _consequence="$6"
     local _cfg="${_root%/}/kanban.cfg"
     local _value=""
 
@@ -426,32 +514,29 @@ _safe_overwrite_crontab_backups_keep() {
             # shellcheck source=ini_parser.sh
             source "${_SAFE_OVERWRITE_LIB_DIR}/ini_parser.sh"
         fi
-        _value="$(read_ini "$_cfg" install crontab_backups_keep "")" || _value=""
+        _value="$(read_ini "$_cfg" install "$_key" "")" || _value=""
     fi
 
     if [[ -z "$_value" ]]; then
-        printf '10\n'
+        printf '%s\n' "$_default"
         return 0
     fi
 
     # Drop leading zeros without arithmetic, which would read them as octal.
     local _digits="${_value#"${_value%%[!0]*}"}"
     if [[ ! "$_value" =~ ^[0-9]+$ || -z "$_digits" ]]; then
-        if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
-            # shellcheck source=error_contract.sh
-            source "${_SAFE_OVERWRITE_LIB_DIR}/error_contract.sh"
-        fi
+        _safe_overwrite_load_error_contract
         # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by
         # design, gating a destructive step. The count decides how many
-        # crontab backups survive pruning; 0 would delete every one and a
-        # guessed number from 'abc' would delete backups nobody chose to
-        # lose, so the crontab step stops before it writes or deletes
-        # anything and the crontab is left unchanged. The remedy edits the
-        # key inside [install] alone.
+        # backups survive pruning; 0 would delete every one and a guessed
+        # number from 'abc' would delete backups nobody chose to lose, so
+        # the caller stops before it writes or deletes anything. The remedy
+        # edits the key inside [install] alone, under any header the
+        # configuration reader accepts ("[install]", "[ install ]").
         pgai_emit_error_contract \
-            "safe_overwrite.invalid_crontab_backups_keep" \
-            "safe_overwrite.sh: [install] crontab_backups_keep='${_value}' in ${_cfg} is not an accepted value; it must be a whole number of 1 or more (default 10). The crontab was not changed and no backup was written or removed." \
-            "sed -i '/^[[:space:]]*\\[install\\][[:space:]]*\$/,/^[[:space:]]*\\[/ s/^[[:space:]]*crontab_backups_keep[[:space:]]*=.*/crontab_backups_keep = 10/' \"${_cfg}\""
+            "$_error_key" \
+            "${_who}: [install] ${_key}='${_value}' in ${_cfg} is not an accepted value; it must be a whole number of 1 or more (default ${_default}). ${_consequence}" \
+            "sed -i '/^[[:space:]]*\\[[[:space:]]*install[[:space:]]*\\]/,/^[[:space:]]*\\[/ s/^[[:space:]]*${_key}[[:space:]]*=.*/${_key} = ${_default}/' \"${_cfg}\""
         # CENSUS-ANCHOR: safe-overwrite-crontab-backups-keep-01
         return 1
     fi
@@ -461,42 +546,83 @@ _safe_overwrite_crontab_backups_keep() {
 }
 
 # ---------------------------------------------------------------------------
-# _safe_overwrite_crontab_backup <backup_path> <reuse> [kanban_root]
+# _safe_overwrite_crontab_backups_keep [kanban_root]
+#
+# [install] crontab_backups_keep through _safe_overwrite_backups_keep:
+# default 10, error key safe_overwrite.invalid_crontab_backups_keep.
+# ---------------------------------------------------------------------------
+_safe_overwrite_crontab_backups_keep() {
+    _safe_overwrite_backups_keep "${1:-}" crontab_backups_keep 10 \
+        "safe_overwrite.invalid_crontab_backups_keep" "safe_overwrite.sh" \
+        "The crontab was not changed and no backup was written or removed."
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_pseudocron_backups_keep [kanban_root]
+#
+# [install] pseudocron_backups_keep through _safe_overwrite_backups_keep:
+# default 10 (the crontab default, counted separately), error key
+# install_pseudocron.invalid_pseudocron_backups_keep.
+# ---------------------------------------------------------------------------
+_safe_overwrite_pseudocron_backups_keep() {
+    _safe_overwrite_backups_keep "${1:-}" pseudocron_backups_keep 10 \
+        "install_pseudocron.invalid_pseudocron_backups_keep" "install-pseudocron.sh" \
+        "pseudocron.cfg was not changed and no backup was written or removed."
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_prune_backups <keep> <what> <key> [path...]
+#
+# Delete all but the newest <keep> of <path>... (given oldest first, as the
+# _safe_overwrite_*_backups listers print them) and, when any was deleted,
+# print one line naming the counts and [install] <key>:
+#   Removed N old <what> backup(s); kept the newest <keep> ([install] <key>).
+# A kept file is never copied or rewritten, so it keeps its mode.
+# ---------------------------------------------------------------------------
+_safe_overwrite_prune_backups() {
+    local _keep="$1" _what="$2" _key="$3"
+    shift 3
+    local -a _all=("$@")
+    local _excess=$(( ${#_all[@]} - _keep ))
+    [[ $_excess -gt 0 ]] || return 0
+    local _i _removed=0
+    for (( _i = 0; _i < _excess; _i++ )); do
+        rm -f -- "${_all[$_i]}" && _removed=$((_removed + 1))
+    done
+    printf 'Removed %s old %s backup(s); kept the newest %s ([install] %s).\n' "$_removed" "$_what" "$_keep" "$_key"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_crontab_backup <backup_path> <reuse> <keep>
 #
 # The backup step safe_overwrite_crontab runs before it modifies a crontab:
-#   1. Resolve [install] crontab_backups_keep; an invalid value is refused
-#      before anything is written or deleted.
-#   2. Write the current crontab to <backup_path>, unless <reuse> is "true":
+#   1. Write the current crontab to <backup_path>, unless <reuse> is "true":
 #      the crontab is byte-identical to the newest backup, which is
-#      <backup_path> itself, so no new file is written.
-#   3. Delete all but the newest crontab_backups_keep backups (see
-#      _safe_overwrite_crontab_backups for which files count).
+#      <backup_path> itself, so no new file is written. A failed write
+#      prints the abort line and changes nothing else.
+#   2. Delete all but the newest <keep> backups (see
+#      _safe_overwrite_crontab_backups for which files count). <keep> is
+#      [install] crontab_backups_keep, which safe_overwrite_crontab resolves
+#      (and refuses when invalid) before anything is written.
 #
-# Returns 0 on success, 1 on a refused count or a failed backup write.
+# Returns 0 on success, 1 on a failed backup write.
 # ---------------------------------------------------------------------------
 _safe_overwrite_crontab_backup() {
     local _backup_path="$1"
     local _reuse="${2:-false}"
-    local _root="${3:-}"
-    local _keep
-    _keep="$(_safe_overwrite_crontab_backups_keep "$_root")" || return 1
+    local _keep="$3"
 
     if [[ "$_reuse" == "true" ]]; then
         printf 'Crontab unchanged since the newest backup; no new backup written: %s\n' "$_backup_path"
-    else
-        backup_current_crontab "$_backup_path" || return 1
+    elif ! backup_current_crontab "$_backup_path"; then
+        printf 'safe_overwrite.sh: aborting — backup failed before crontab modification\n' >&2
+        return 1
     fi
 
     local -a _all=()
     mapfile -t _all < <(_safe_overwrite_crontab_backups)
-    local _excess=$(( ${#_all[@]} - _keep ))
-    if [[ $_excess -gt 0 ]]; then
-        local _i _removed=0
-        for (( _i = 0; _i < _excess; _i++ )); do
-            rm -f -- "${_all[$_i]}" && _removed=$((_removed + 1))
-        done
-        printf 'Removed %s old crontab backup(s); kept the newest %s ([install] crontab_backups_keep).\n' "$_removed" "$_keep"
-    fi
+    _safe_overwrite_prune_backups "$_keep" crontab crontab_backups_keep "${_all[@]+"${_all[@]}"}"
     return 0
 }
 
@@ -519,6 +645,13 @@ _safe_overwrite_crontab_backup() {
 #       # END pgai-agent-kanban managed block: <managed_root>
 #     (markers are matched ignoring case and runs of whitespace; with no
 #     <managed_root> the markers carry no ": <root>" suffix),
+#   - outside any block, a job line of <managed_root> by the shared rule
+#     (crontab_kanban_job_lines in crontab_python_path.sh, the lifecycle
+#     module's crontab-job-lines verb): a wake, sweep or cleanup script under
+#     <managed_root>/scripts/, the root written out, quoted, through $HOME,
+#     ~ or a variable the crontab assigns above the line, or changed into
+#     first (cd <root> && bash scripts/...). When no python3 can run that
+#     rule, only the text match below applies,
 #   - outside any block, a line naming <managed_root> as a path (followed by
 #     "/", whitespace, a quote, ";" or end of line) that is one of the lines
 #     the shipped templates carry: a job whose command is a script under
@@ -535,8 +668,10 @@ _safe_overwrite_crontab_backup() {
 # Opt-in lines: a template line that is a commented-out job ("# 15 4 * * *
 # ...") is an opt-in. A managed job that is that opt-in uncommented -- the
 # same text, or a job writing to the same ">> <log>" target, so an edited
-# copy counts -- is printed in the opt-in's place, uncommented, so an opt-in
-# the operator enabled stays enabled. The same text means the same text
+# copy counts; for a job of the shared rule, one whose ">>" target ends in
+# /logs/<name> when <managed_root>/logs/<name> is the opt-in's log -- is
+# printed in the opt-in's place, uncommented, so an opt-in the operator
+# enabled stays enabled. The same text means the same text
 # apart from double quotes, and is printed as the new template writes it.
 # Job commands and log targets are read as shell words, so a quoted root
 # (one holding a space included) and an unquoted one are both recognised. Every other managed job the new
@@ -560,14 +695,21 @@ merge_kanban_crontab() {
     commentary_files="$(printf '%s\n' "$@")"
     local begin_marker="# BEGIN pgai-agent-kanban managed block"
     local end_marker="# END pgai-agent-kanban managed block"
+    local text job_numbers=""
+    text="$(cat; printf x)"
+    text="${text%x}"
     if [[ -n "$managed_root" ]]; then
         begin_marker+=": ${managed_root}"
         end_marker+=": ${managed_root}"
+        # The shared rule's job lines of the root; none when it cannot run.
+        declare -F crontab_kanban_job_lines >/dev/null 2>&1 \
+            || source "${_SAFE_OVERWRITE_LIB_DIR}/crontab_python_path.sh" 2>/dev/null
+        job_numbers="$(crontab_kanban_job_lines "$managed_root" <<<"$text" 2>/dev/null)" || job_numbers=""
     fi
 
-    awk -v root="$managed_root" -v begin_marker="$begin_marker" \
+    printf '%s' "$text" | awk -v root="$managed_root" -v begin_marker="$begin_marker" \
         -v end_marker="$end_marker" -v template="$new_template" \
-        -v commentary_files="$commentary_files" '
+        -v commentary_files="$commentary_files" -v job_numbers="${job_numbers//$'\n'/ }" '
         function norm(s) {
             gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
             return tolower(s)
@@ -663,7 +805,13 @@ merge_kanban_crontab() {
             name = basename(cmd)
             return (name in template_scripts) || name ~ /^wake[A-Za-z0-9_.-]*\.sh$/
         }
+        # A job line the shared rule names, still a job that runs a script
+        # here, so a line numbered differently by the rule is never taken.
+        function is_rule_job(line) {
+            return (NR in rule_job) && index(line, "scripts/") > 0 && job_command(line) != ""
+        }
         function is_managed_outside_block(line,    var) {
+            if (is_rule_job(line)) return 1
             if (!names_root(line)) return 0
             if (line ~ /^[ \t]*#/) return is_kanban_job(uncomment(line))
             if (is_kanban_job(line)) return 1
@@ -685,10 +833,14 @@ merge_kanban_crontab() {
                 line = optin_body[slot]
             }
             else if ((lg = log_target(line)) != "" && (lg in optin_by_log)) slot = optin_by_log[lg]
+            else if (lg != "" && is_rule_job(line) && match(lg, /\/logs\/[^\/]+$/) \
+                && ((root substr(lg, RSTART)) in optin_by_log)) slot = optin_by_log[root substr(lg, RSTART)]
             if (slot) enabled[slot] = (slot in enabled) ? enabled[slot] "\n" line : line
         }
         BEGIN {
             norm_begin = norm(begin_marker); norm_end = norm(end_marker)
+            rule_count = split(job_numbers, rule_numbers, " ")
+            for (i = 1; i <= rule_count; i++) rule_job[rule_numbers[i]] = 1
             while ((getline tline < template) > 0) {
                 template_lines[++template_count] = tline
                 if (tline ~ /^[ \t]*#/) {
@@ -819,8 +971,10 @@ _crontab_print_dropped_lines() {
 # _safe_overwrite_crontab_merged <current_crontab> <new_template> <managed_root> [commentary_file...]
 #
 # Prints the crontab merge_kanban_crontab makes of <current_crontab>.
-# Returns 1, printing nothing on stdout and the fix on stderr, when the
-# current crontab has a BEGIN marker for <managed_root> with no END marker.
+# Returns 1, printing nothing on stdout and the dual-channel refusal
+# (safe_overwrite.crontab_block_without_end) on stderr, when the current
+# crontab has a BEGIN marker for <managed_root> with no END marker; the
+# remedy names the exact END line to add.
 # ---------------------------------------------------------------------------
 _safe_overwrite_crontab_merged() {
     local current_crontab="$1" new_template="$2" managed_root="$3"
@@ -829,33 +983,40 @@ _safe_overwrite_crontab_merged() {
     merged="$(printf '%s\n' "$current_crontab" \
         | merge_kanban_crontab "$new_template" "$managed_root" "$@")" || merge_rc=$?
     if [[ "$merge_rc" -ne 0 ]]; then
-        printf 'safe_overwrite.sh: the current crontab has a "# BEGIN pgai-agent-kanban managed block" line with no matching END line; refusing to guess where the block ends.\n' >&2
-        printf 'Crontab unchanged. Edit it (crontab -e) so the block ends with:\n' >&2
-        if [[ -n "$managed_root" ]]; then
-            printf '  # END pgai-agent-kanban managed block: %s\n' "$managed_root" >&2
-        else
-            printf '  # END pgai-agent-kanban managed block\n' >&2
-        fi
+        local suffix="${managed_root:+: ${managed_root}}"
+        _safe_overwrite_load_error_contract
+        # BLOCK-WORTHY (docs/blocking-site-census.md): a destructive-path
+        # guard. Guessing where an open block ends could drop the operator's
+        # lines below it, so nothing is written until the block is closed.
+        pgai_emit_error_contract \
+            "safe_overwrite.crontab_block_without_end" \
+            "safe_overwrite.sh: the current crontab has a \"# BEGIN pgai-agent-kanban managed block${suffix}\" line with no matching END line; refusing to guess where the block ends. The crontab was not changed and no backup was written." \
+            "crontab -e  # end the block with this line: # END pgai-agent-kanban managed block${suffix}"
+        # CENSUS-ANCHOR: safe-overwrite-crontab-block-without-end-01
         return 1
     fi
     printf '%s\n' "$merged"
 }
 
 # ---------------------------------------------------------------------------
-# _safe_overwrite_crontab_apply <current_crontab> <merged> <backup_file> <reuse> <managed_root>
+# _safe_overwrite_crontab_apply <current_crontab> <merged> <backup_file> <reuse> <managed_root> <keep>
 #
-# Backs up <current_crontab> (when non-empty; see _safe_overwrite_crontab_backup),
+# When <merged> is the same text as <current_crontab>, says the crontab is
+# unchanged and returns 0, writing neither the crontab nor a backup.
+# Otherwise backs up <current_crontab> (when non-empty; see
+# _safe_overwrite_crontab_backup, which keeps the newest <keep> backups),
 # installs <merged>, then reports how many other lines were kept and lists
 # each line the merge dropped with the backup path. Returns 1, installing
 # nothing, when the backup fails; 1 when the install fails.
 # ---------------------------------------------------------------------------
 _safe_overwrite_crontab_apply() {
-    local current_crontab="$1" merged="$2" backup_file="$3" backup_reuse="$4" managed_root="$5"
+    local current_crontab="$1" merged="$2" backup_file="$3" backup_reuse="$4" managed_root="$5" keep="$6"
+    if [[ "$merged" == "$current_crontab" ]]; then
+        printf 'Crontab unchanged: it already holds these lines; nothing written and no backup made.\n'
+        return 0
+    fi
     if [[ -n "$current_crontab" ]]; then
-        _safe_overwrite_crontab_backup "$backup_file" "$backup_reuse" "$managed_root" || {
-            printf 'safe_overwrite.sh: aborting — backup failed before crontab modification\n' >&2
-            return 1
-        }
+        _safe_overwrite_crontab_backup "$backup_file" "$backup_reuse" "$keep" || return 1
     fi
     printf '%s\n' "$merged" | _run_crontab - || {
         printf 'safe_overwrite.sh: crontab install failed; original preserved at: %s\n' "$backup_file" >&2
@@ -880,7 +1041,14 @@ _safe_overwrite_crontab_apply() {
 # ---------------------------------------------------------------------------
 # safe_overwrite_crontab <new_template> [force_overwrite] [managed_root]
 #
-# Handle all three crontab states with prompts, backup, and recovery instructions:
+# Handle all three crontab states with prompts, backup, and recovery instructions.
+#
+# Before any of them, and before anything is written: a crontab -l that
+# fails other than with "no crontab for" is refused
+# (safe_overwrite.crontab_unreadable, return 1), and so is an invalid
+# [install] crontab_backups_keep (return 1), a first install included. A
+# merge that leaves the crontab as it is says so and writes neither the
+# crontab nor a backup. A backup never takes the name of an existing one.
 #
 #   Forced (force_overwrite=true -- an explicit tier), any state:
 #         - No prompt.  The current crontab is backed up (when non-empty),
@@ -938,9 +1106,12 @@ _safe_overwrite_crontab_apply() {
 #
 # Return codes:
 #   0  success (crontab installed, updated, or operator chose to skip cleanly)
-#   1  backup failure, a refused [install] crontab_backups_keep, or an
-#      unterminated managed block (aborts — does NOT install the new crontab)
-#   2  operator declined (recovery instructions printed)
+#   1  backup failure, a crontab that cannot be read, a refused [install]
+#      crontab_backups_keep, or an unterminated managed block
+#      (safe_overwrite.crontab_block_without_end) (aborts — does NOT install
+#      the new crontab)
+#   2  operator declined (recovery instructions printed), or no terminal and
+#      no PGAI_CRONTAB_CONFIRM=1 (safe_overwrite.crontab_no_terminal)
 # ---------------------------------------------------------------------------
 safe_overwrite_crontab() {
     # Confirm-gate mechanism:
@@ -974,19 +1145,31 @@ safe_overwrite_crontab() {
         _soc_tty_ok=true
     fi
     if [[ "$_soc_tty_ok" == "false" && "${PGAI_CRONTAB_CONFIRM:-}" != "1" ]]; then
-        printf 'safe_overwrite.sh: no TTY detected and PGAI_CRONTAB_CONFIRM is not set.\n' >&2
-        printf 'Non-interactive crontab installs require the caller to export PGAI_CRONTAB_CONFIRM=1.\n' >&2
-        printf 'Declining to modify crontab to prevent silent overwrite.\n' >&2
+        _safe_overwrite_load_error_contract
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an approval by design.
+        # With no terminal nobody can answer the prompt, and its default
+        # would change the operator's crontab without consent.
+        pgai_emit_error_contract \
+            "safe_overwrite.crontab_no_terminal" \
+            "safe_overwrite.sh: no terminal is attached and PGAI_CRONTAB_CONFIRM is not set to 1, so nobody can confirm the crontab change; the crontab was not changed and no backup was written." \
+            "export PGAI_CRONTAB_CONFIRM=1  # then run the same command again"
+        # CENSUS-ANCHOR: safe-overwrite-crontab-no-terminal-01
         return 2
     fi
 
+    # A crontab that cannot be read is refused, never taken for an empty one.
     local current_crontab
-    current_crontab="$(_run_crontab -l 2>/dev/null)"
+    current_crontab="$(_safe_overwrite_read_crontab)" || return 1
 
-    # Derive backup path for the forced path and cases (b) and (c).
-    local ts
-    ts="$(date +%Y%m%d-%H%M%S)"
-    local backup_file="${HOME}/.crontab.before-install-${ts}.bak"
+    # The backup count is resolved, and refused when invalid, before any
+    # path below writes the crontab -- a first install included.
+    local backup_keep
+    backup_keep="$(_safe_overwrite_crontab_backups_keep "$managed_root")" || return 1
+
+    # Derive backup path for the forced path and cases (b) and (c): never
+    # the name of a backup that already exists.
+    local backup_file
+    backup_file="$(_safe_overwrite_backup_path crontab)"
 
     # A crontab byte-identical to the newest backup is already preserved:
     # name that backup instead of writing another copy of it.
@@ -1004,7 +1187,8 @@ safe_overwrite_crontab() {
         merged="$(_safe_overwrite_crontab_merged "$current_crontab" "$new_template" "$managed_root" \
             "${commentary_files[@]+"${commentary_files[@]}"}")" || return 1
         printf 'Tier override requested — rewriting kanban-managed lines only; every other crontab line is kept.\n'
-        _safe_overwrite_crontab_apply "$current_crontab" "$merged" "$backup_file" "$backup_reuse" "$managed_root"
+        _safe_overwrite_crontab_apply "$current_crontab" "$merged" "$backup_file" \
+            "$backup_reuse" "$managed_root" "$backup_keep"
         return
     fi
 
@@ -1054,7 +1238,7 @@ safe_overwrite_crontab() {
         case "${response:-no}" in
             [yY]*)
                 _safe_overwrite_crontab_apply "$current_crontab" "$merged" "$backup_file" \
-                    "$backup_reuse" "$managed_root"
+                    "$backup_reuse" "$managed_root" "$backup_keep"
                 return
                 ;;
             *)
@@ -1087,7 +1271,7 @@ safe_overwrite_crontab() {
     case "${response:-no}" in
         [yY]*)
             _safe_overwrite_crontab_apply "$current_crontab" "$merged" "$backup_file" \
-                "$backup_reuse" "$managed_root"
+                "$backup_reuse" "$managed_root" "$backup_keep"
             return
             ;;
         *)

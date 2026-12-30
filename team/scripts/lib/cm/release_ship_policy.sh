@@ -637,7 +637,7 @@ cm_release_apply_ship_policy() {
     cm_ship_posture_stamp_notes "$_STAMP_NOTES_FILE"
 
     echo "[Step 4e] Committing stamped release notes on RC branch..."
-    git_step "git add release-notes stamp" git -C "$REPO_ROOT" add "release-notes/${ACTIVE_RC}.md"
+    git_step "git add release-notes stamp" git -C "$REPO_ROOT" add --force "release-notes/${ACTIVE_RC}.md"
     if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
       echo "[Step 4e] step 4e: already complete, continuing — release notes stamp commit already present (no staged changes)."
     else
@@ -686,15 +686,15 @@ cm_release_apply_ship_policy() {
   #   (d) PRIORITY-*.md outside         — priority-intake files outside their
   #       projects/<name>/priority/       sanctioned project priority/ directory
   #   (e) v[0-9]*.md outside            — version-named requirements-intake files
-  #       projects/<name>/requirements/   (vX.Y.Z-<slug>.md) outside that directory
+  #       projects/<name>/requirements/   (vX.Y.Z-<slug>.md) outside it and release-notes/
   #
   # Legitimate paths that MUST pass silently:
   #   projects/<name>/artifacts/**        — document deliverables
   #   projects/<name>/tasks/*/artifacts/**— per-task outputs
   #   projects/<name>/priority/PRIORITY-*.md  — correctly-placed priority files
   #   projects/<name>/requirements/v[0-9]*.md — correctly-placed requirements files
-  #   team/templates/**                  — template source tree; files here are
-  #                                        framework scaffolding, not intake strays
+  #   release-notes/v[0-9]*.md            — a release's own notes, at the repo root
+  #   team/templates/**                  — template source tree: scaffolding, not intake strays
   #
   # Default mode: warn loudly (POLLUTION-GUARD WARN) for each flagged path.
   # Strict mode  (CM_SQUASH_STRICT_POLLUTION_GUARD=true): cm_halt after listing
@@ -761,16 +761,16 @@ cm_release_apply_ship_policy() {
 
       # --- Pattern (e): version-named requirements intake files (vX.Y.Z-<slug>.md) ---
       # Only a v-then-digit basename is version-shaped; docs/vocabulary.md is not.
-      # Any v[0-9]*.md outside projects/<name>/requirements/ is stray.
+      # Any v[0-9]*.md outside projects/<name>/requirements/ and root release-notes/ is stray.
       _basename_gpath_e="$(basename "$_gpath")"
       if [[ "$_basename_gpath_e" == v[0-9]*.md ]]; then
-        if [[ "$_gpath" != projects/*/requirements/v[0-9]*.md ]]; then
+        if [[ "$_gpath" != projects/*/requirements/v[0-9]*.md && "$_gpath" != release-notes/v[0-9]*.md ]]; then
           _guard_flagged+=("$_gpath  [stray: requirements-intake file outside projects/<name>/requirements/]")
           continue
         fi
       fi
 
-    done < <(git -C "$REPO_ROOT" diff --name-only "$_guard_diff_base" "$RC_BRANCH" 2>/dev/null)
+    done < <(git -C "$REPO_ROOT" diff --name-only "$_guard_diff_base" "$RC_BRANCH" -- 2>/dev/null)
   fi
 
   if [[ "${#_guard_flagged[@]}" -gt 0 ]]; then

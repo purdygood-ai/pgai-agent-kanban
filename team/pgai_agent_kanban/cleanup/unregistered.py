@@ -29,11 +29,12 @@ registered:
   to ``<id>`` (``ops.locks._repo_id``).
 * ``<temp root>/projects/<p>/``, only when its owner marker
   (:data:`~pgai_agent_kanban.lib.temp_root.PROJECT_OWNER_MARKER`, written
-  by ``pgai_project_temp_dir`` when it creates the subtree) names this
-  kanban root, nothing in it was modified within the last day and no
-  process runs inside it. Several installs may share one temp root: a
-  subtree whose marker names another kanban root is that install's and is
-  kept with one line naming that root; a subtree with no marker (made
+  by ``pgai_project_temp_dir``) names this install -- its install id, where
+  it is now or moved since, or, for a marker written before markers held an
+  id, its kanban root -- nothing in it was modified within the last day and
+  no process runs inside it. Several installs may share one temp root: a
+  subtree whose marker names another install is that install's and is
+  kept with one line naming it; a subtree with no marker (made
   before markers were written) or one that cannot be read is kept with one
   line giving the command that removes it by hand.
 
@@ -103,9 +104,17 @@ if not __package__:
 from pgai_agent_kanban.cleanup.temp_plan import newest_mtime  # noqa: E402
 from pgai_agent_kanban.container.lifecycle import task_liveness_dir  # noqa: E402
 from pgai_agent_kanban.lib import ini  # noqa: E402
-from pgai_agent_kanban.lib.process_reap import find_by_cwd  # noqa: E402
+from pgai_agent_kanban.lib.process_reap import find_by_cwd, protected_by_cwd  # noqa: E402
 from pgai_agent_kanban.lib.stdio import write_stdout  # noqa: E402
-from pgai_agent_kanban.lib.temp_root import PROJECT_OWNER_MARKER, resolve_temp_root  # noqa: E402
+from pgai_agent_kanban.lib.temp_root import (  # noqa: E402
+    OWNER_MOVED,
+    OWNER_OWN,
+    PROJECT_OWNER_MARKER,
+    marker_verdict,
+    owner_identity,
+    read_owner_marker,
+    resolve_temp_root,
+)
 from pgai_agent_kanban.ops.context import OpsContext  # noqa: E402
 from pgai_agent_kanban.ops.locks import (  # noqa: E402
     _REPO_LOCK_PREFIX,
@@ -345,55 +354,71 @@ def _format_age(seconds: float) -> str:
 
 
 def _owner_keep(subtree: pathlib.Path, kanban_root: pathlib.Path) -> str:
-    """``""`` when *subtree*'s owner marker names *kanban_root*, else why the subtree is kept.
+    """``""`` when *subtree*'s owner marker names the install at *kanban_root*, else why the subtree is kept.
 
-    The marker's first line is the kanban root that created the subtree;
-    both paths are compared canonicalised. A subtree with no marker, an
-    unreadable one or one naming no root is kept, the reason naming the
-    command that removes it by hand.
+    The marker records the kanban root and install id of the install that
+    created the subtree; :func:`~pgai_agent_kanban.lib.temp_root.marker_verdict`
+    decides whether that is this install, where it is or moved since. A
+    subtree with no marker, an unreadable one or one naming no root is kept,
+    the reason naming the command that removes it by hand.
     """
     marker = subtree / PROJECT_OWNER_MARKER
     by_hand = f"remove it by hand once no install uses it: rm -rf -- {shlex.quote(str(subtree))}"
     try:
-        lines = marker.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return f"it has no owner marker ({PROJECT_OWNER_MARKER}), so the install that made it is unknown; {by_hand}"
-    except (OSError, UnicodeDecodeError) as exc:
+        fields = read_owner_marker(subtree)
+    except OSError as exc:
         return f"its owner marker {marker} could not be read ({exc}); {by_hand}"
-    named = lines[0].strip() if lines else ""
-    if not named:
+    if fields is None:
+        return f"it has no owner marker ({PROJECT_OWNER_MARKER}), so the install that made it is unknown; {by_hand}"
+    named, named_id = fields
+    if not named and not named_id:
         return f"its owner marker {marker} names no kanban root; {by_hand}"
-    if os.path.realpath(named) != os.path.realpath(kanban_root):
-        return f"its owner marker names kanban root {named}, not this one ({kanban_root}); only that install removes it"
-    return ""
+    own_root, own_id = owner_identity(kanban_root)
+    if marker_verdict(named, named_id, own_root, own_id) in (OWNER_OWN, OWNER_MOVED):
+        return ""
+    if named_id and named_id != own_id:
+        return (
+            f"its owner marker names another install (install id {named_id}, at kanban root {named}), "
+            f"not this one ({kanban_root}); only that install removes it"
+        )
+    if named_id:
+        return (
+            f"its owner marker names kanban root {named}, which holds this install's id too (a copy of this "
+            f"install), not this one ({kanban_root}); only that install removes it"
+        )
+    return f"its owner marker names kanban root {named}, not this one ({kanban_root}); only that install removes it"
 
 
 def _temp_items(
     temp_root: pathlib.Path, kanban_root: pathlib.Path, registered: frozenset[str], now: float
 ) -> list[Item]:
-    """Each ``<temp root>/projects/<p>/`` of an unregistered project.
+    """Each ``<temp root>/projects/<p>/`` (or ``<p>@<hash>/``) of an unregistered project ``<p>``.
 
-    Kept when its owner marker does not name *kanban_root* (:func:`_owner_keep`)
-    or something in it changed within the last day.
+    The project is the folder name up to its first ``@``: a second install
+    with a project of the same name keeps that project in ``<p>@<hash>``
+    (:func:`pgai_agent_kanban.lib.temp_root.project_temp_dir`). Kept when
+    its owner marker does not name *kanban_root* (:func:`_owner_keep`) or
+    something in it changed within the last day.
     """
     items = []
     for entry in _dirs(temp_root / "projects"):
-        if not _unregistered(entry.name, registered):
+        project = entry.name.split("@", 1)[0]
+        if not _unregistered(project, registered):
             continue
         path = pathlib.Path(entry.path)
         owner = _owner_keep(path, kanban_root)
         if owner:
-            items.append(Item(path, "temp subtree", entry.name, _TEMP_TREE, keep=owner))
+            items.append(Item(path, "temp subtree", project, _TEMP_TREE, keep=owner))
             continue
         try:
             age = now - newest_mtime(path)
         except OSError as exc:
-            items.append(Item(path, "temp subtree", entry.name, _TEMP_TREE, keep=f"its age could not be read ({exc})"))
+            items.append(Item(path, "temp subtree", project, _TEMP_TREE, keep=f"its age could not be read ({exc})"))
             continue
         keep = ""
         if age < TEMP_IDLE_SECONDS:
             keep = f"something in it was modified {_format_age(age)} ago, within the last day"
-        items.append(Item(path, "temp subtree", entry.name, _TEMP_TREE, keep=keep))
+        items.append(Item(path, "temp subtree", project, _TEMP_TREE, keep=keep))
     return items
 
 
@@ -491,8 +516,8 @@ def _remove_tree(path: pathlib.Path, dry_run: bool) -> str:
 
 
 def _remove_temp_tree(path: pathlib.Path, dry_run: bool) -> str:
-    """Remove an idle temp subtree unless a process runs inside it."""
-    running = find_by_cwd(path)
+    """Remove an idle temp subtree unless a process runs inside it, this sweep or a process that started it included."""
+    running = find_by_cwd(path) + protected_by_cwd(path)
     if running:
         first = running[0]
         more = f" and {len(running) - 1} more" if len(running) > 1 else ""
@@ -584,7 +609,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "lock-starvation counts, overwatch, overwatch-runaway and operator-inbox locks, task-liveness "
             "records, wake-idle and wake-halt stamps, repo-wake locks no registered project resolves to, and "
             "the project's temp subtree once nothing in it changed for a day, when its owner marker "
-            f"({PROJECT_OWNER_MARKER}) names this kanban root. A lock goes only when a non-blocking flock on it "
+            f"({PROJECT_OWNER_MARKER}) names this install. A lock goes only when a non-blocking flock on it "
             "is granted."
         ),
         epilog=(

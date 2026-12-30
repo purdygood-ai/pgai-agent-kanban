@@ -61,7 +61,8 @@ TOKEN SCHEMA (two schemas are supported):
     }
     The aggregator uses total_cost_usd as the authoritative per-file cost,
     reads per-model cost from model_usage[<model>].cost_usd, and sums the
-    file's four token counts across its model_usage entries.
+    file's four token counts across its model_usage entries. An entry marked
+    "unpriced": true is the exception (see UNPRICED MODELS).
 
   LEGACY SCHEMA (written by token_capture.sh when the old CLI or fallback path
   is used; also present in all historical tokens.json files):
@@ -140,6 +141,7 @@ OUTPUT SCHEMA (stable -- downstream consumers depend on this):
           "cache_read_cost_usd": <float>,
           "output_cost_usd": <float>,
           "invocations": <int>,
+          "unpriced_models": ["<model>", ...],   -- optional: this task's own
           "codegraph_queries": {...}   -- optional: this task's own counts
         }, ...
       ],
@@ -229,12 +231,21 @@ PURGED TASKS:
   (pgai_agent_kanban.metrics.rollup_freshness).
 
 UNPRICED MODELS:
-  "unpriced_models" lists, sorted, every model a legacy-schema record in the
-  roll-up names that token_pricing.json has no rates for ("unknown" for a
-  record with no model); those records are counted at cost 0. The cost report
-  names each one and the table file. A roll-up whose table-priced records
-  were all priced, or built with no table at all (its own warning says so),
-  carries no "unpriced_models" key.
+  "unpriced_models" lists, sorted, every model token_pricing.json has no rates
+  for that the roll-up prices from the table: the model a legacy-schema record
+  names ("unknown" for a record with no model), and the model of each
+  new-schema model_usage entry marked "unpriced": true (an entry whose counts
+  were converted from the flat schema when the table had no row for its
+  model). Those tokens are counted at cost 0. Each entry of an RC roll-up's
+  "tasks" list names its own task's such models in its own "unpriced_models"
+  list, left out when there are none, so a rebuild that carries the entry of
+  a purged task keeps naming them. A marked entry whose model the
+  table now lists is priced from it instead: its four token counts at the
+  model's rates replace its cost_usd, and the task's cost changes by the
+  difference. An entry without the mark keeps its own cost_usd, 0.0 or not.
+  The cost report names each unpriced model and the table file. A roll-up
+  whose table-priced records were all priced, or built with no table at all
+  (its own warning says so), carries no "unpriced_models" key.
 
 CODE-GRAPH QUERIES:
   "codegraph_queries" totals the code-graph verb runs counted in each task's
@@ -303,7 +314,9 @@ from typing import Any, NamedTuple
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from pgai_agent_kanban.env import no_root_line, resolve_kanban_root  # noqa: E402
 from pgai_agent_kanban.lib import provider_usage, token_pricing  # noqa: E402
+from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
 from pgai_agent_kanban.lib.provider_usage import SCRIPT_PROVIDER  # noqa: E402
+from pgai_agent_kanban.lib.token_capture import UNPRICED_KEY  # noqa: E402
 from pgai_agent_kanban.metrics.codegraph_queries import rollup_query_counts  # noqa: E402
 from pgai_agent_kanban.metrics.saved_task_figures import (  # noqa: E402
     FIGURES_KEY,
@@ -446,6 +459,60 @@ def model_rates_for(pricing: dict[str, Any], tok: dict[str, Any]) -> dict[str, A
     return rates if isinstance(rates, dict) else None
 
 
+def _entry_table_cost(rates: dict[str, Any], entry: dict[str, Any]) -> float:
+    """The cost of one ``model_usage`` entry's four token counts at *rates*.
+
+    The entry's ``input_tokens`` is already the input not served from cache
+    (a converted flat record's entry is written that way), so it is priced
+    at the input rate in full; an absent or null count is 0.
+    """
+
+    def count(key: str) -> int:
+        return int(entry.get(key, 0) or 0)
+
+    return (
+        count("input_tokens") * float(rates.get("input_per_1m", 0))
+        + count("output_tokens") * float(rates.get("output_per_1m", 0))
+        + count("cache_creation_input_tokens") * float(rates.get("cache_creation_per_1m", 0))
+        + count("cache_read_input_tokens") * float(rates.get("cache_read_per_1m", 0))
+    ) / 1_000_000
+
+
+def price_marked_entries(pricing: dict[str, Any], tok: dict[str, Any]) -> tuple[dict[str, float], set[str]]:
+    """Price a new-schema record's ``model_usage`` entries marked ``"unpriced": true``.
+
+    The mark (``token_capture.UNPRICED_KEY``) says the table listed no row
+    for the entry's model when its counts were written, so its ``cost_usd``
+    of 0.0 is no reported cost. Returns ``(repriced, unpriced)``: each marked
+    model *pricing* now lists, mapped to its entry's whole token counts priced
+    from the table (the cost that replaces the entry's ``cost_usd``), and
+    the marked models *pricing* still lists no rates for, which the roll-up
+    names in ``unpriced_models``. A record built with no table at all
+    reprices and names nothing; an entry without the mark is never read.
+    """
+    repriced: dict[str, float] = {}
+    unpriced: set[str] = set()
+    model_usage = tok.get("model_usage")
+    if not pricing or not isinstance(model_usage, dict):
+        return repriced, unpriced
+    provider = str(tok.get("provider") or "claude")
+    for model_name, entry in model_usage.items():
+        if not isinstance(entry, dict) or entry.get(UNPRICED_KEY) is not True:
+            continue
+        rates = model_rates_for(pricing, {"provider": provider, "model": model_name})
+        if rates is None:
+            unpriced.add(str(model_name) or "unknown")
+        else:
+            repriced[model_name] = _entry_table_cost(rates, entry)
+    return repriced, unpriced
+
+
+def _repriced_delta(tok: dict[str, Any], repriced: dict[str, float]) -> float:
+    """What *repriced* adds to a record's cost: each new cost less the entry's recorded ``cost_usd``."""
+    model_usage = tok.get("model_usage") or {}
+    return sum(cost - float(model_usage[name].get("cost_usd", 0.0) or 0.0) for name, cost in repriced.items())
+
+
 def _add_unpriced_models(payload: dict[str, Any], unpriced: set[str]) -> None:
     """Set *payload*'s "unpriced_models" list (sorted); absent when every table-priced model had rates."""
     if unpriced:
@@ -537,12 +604,28 @@ def model_usage_token_counts(tok: dict[str, Any]) -> tuple[int, int, int, int]:
 # ---------------------------------------------------------------------------
 
 
+#: The scratch-file prefix of a roll-up write, naming this writer when a killed run leaves one.
+_ROLLUP_SCRATCH_PREFIX = ".aggregate_tokens_tmp_"
+
+
+def _write_rollup(out_path: pathlib.Path, payload: dict[str, Any]) -> None:
+    """Write a roll-up's JSON to *out_path* through the shared atomic writer.
+
+    A scratch file in the same folder is renamed over the target, so a
+    reader -- another rebuild reading the saved figures it carries -- sees
+    the previous roll-up or the new one, never a partial file; a failed
+    write leaves the previous roll-up whole and no scratch file behind. The
+    bytes are ``json.dumps(payload, indent=2)`` and a newline, and an
+    existing roll-up keeps its permission bits.
+    """
+    atomic_write(out_path, json.dumps(payload, indent=2) + "\n", prefix=_ROLLUP_SCRATCH_PREFIX, preserve_mode=True)
+
+
 def _existing_shipped_at(path: pathlib.Path) -> str:
     """The ``shipped_at`` of the RC roll-up already at *path*; ``""`` when there is none to keep.
 
     A rebuild keeps the time the roll-up was first written, so refreshing it
-    after a straggler's tokens.json lands never moves the release to another
-    month in the cost report's "RCs shipped" count.
+    after a straggler's tokens.json lands never moves that time.
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -635,7 +718,10 @@ def build_rc_rollup(
         if new_schema:
             # New schema: authoritative cost from total_cost_usd; the token
             # counts are the sums across the file's model_usage entries.
-            file_cost = float(tok.get("total_cost_usd", 0.0))
+            # An entry marked unpriced is priced from the table when it lists the
+            # model now, else the model is named in unpriced_models.
+            repriced, task_unpriced = price_marked_entries(pricing, tok)
+            file_cost = float(tok.get("total_cost_usd", 0.0)) + _repriced_delta(tok, repriced)
             input_tok, output_tok, cache_create, cache_read = model_usage_token_counts(tok)
             input_cost_usd = 0.0
             cache_creation_cost_usd = 0.0
@@ -659,8 +745,7 @@ def build_rc_rollup(
             cache_read_cost_usd = costs.cache_read_cost_usd
             output_cost_usd = costs.output_cost_usd
             model = str(tok.get("model", "unknown"))
-            if pricing and model_rates_for(pricing, tok) is None:
-                unpriced.add(model or "unknown")
+            task_unpriced = {model or "unknown"} if pricing and model_rates_for(pricing, tok) is None else set()
 
             total_input_cost += input_cost_usd
             total_cache_create_cost += cache_creation_cost_usd
@@ -673,24 +758,27 @@ def build_rc_rollup(
         total_cache_read += cache_read
         total_cost_accumulator += file_cost
         total_invocations += invocations
+        unpriced |= task_unpriced
 
-        tasks_array.append(
-            {
-                "task_id": r["task_id"],
-                "agent": r["agent"],
-                "model": model,
-                "input": input_tok,
-                "output": output_tok,
-                "cache_creation_tokens": cache_create,
-                "cache_read_tokens": cache_read,
-                "cost_usd": round(file_cost, 6),
-                "input_cost_usd": 0.0 if new_schema else round(input_cost_usd, 6),
-                "cache_creation_cost_usd": 0.0 if new_schema else round(cache_creation_cost_usd, 6),
-                "cache_read_cost_usd": 0.0 if new_schema else round(cache_read_cost_usd, 6),
-                "output_cost_usd": 0.0 if new_schema else round(output_cost_usd, 6),
-                "invocations": invocations,
-            }
-        )
+        task_entry: dict[str, Any] = {
+            "task_id": r["task_id"],
+            "agent": r["agent"],
+            "model": model,
+            "input": input_tok,
+            "output": output_tok,
+            "cache_creation_tokens": cache_create,
+            "cache_read_tokens": cache_read,
+            "cost_usd": round(file_cost, 6),
+            "input_cost_usd": 0.0 if new_schema else round(input_cost_usd, 6),
+            "cache_creation_cost_usd": 0.0 if new_schema else round(cache_creation_cost_usd, 6),
+            "cache_read_cost_usd": 0.0 if new_schema else round(cache_read_cost_usd, 6),
+            "output_cost_usd": 0.0 if new_schema else round(output_cost_usd, 6),
+            "invocations": invocations,
+        }
+        # The task's own unpriced models ride on its entry, so a rebuild that
+        # carries it after its folder is purged keeps naming them.
+        _add_unpriced_models(task_entry, task_unpriced)
+        tasks_array.append(task_entry)
 
     out_path = usage_rc_dir / f"{rc_version}-tokens.json"
     shipped_at = _existing_shipped_at(out_path) or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -747,7 +835,7 @@ def build_rc_rollup(
     _add_unpriced_models(payload, unpriced)
 
     usage_rc_dir.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _write_rollup(out_path, payload)
     print(f"[aggregate_tokens] RC roll-up written: {out_path}", file=sys.stderr)
     return out_path
 
@@ -802,13 +890,15 @@ def _day_contribution(r: dict[str, Any], pricing: dict[str, Any]) -> dict[str, A
         if not mu_block and is_scripted(tok):
             # A scripted run's record: its invocation counts under "script", at no cost.
             mu_block = {SCRIPT_PROVIDER: {}}
+        repriced, marked_unpriced = price_marked_entries(pricing, tok)
+        unpriced.extend(sorted(marked_unpriced))
         input_tok, output_tok, cache_create, cache_read = model_usage_token_counts(tok)
         figures.update(
             input=input_tok,
             output=output_tok,
             cache_creation_tokens=cache_create,
             cache_read_tokens=cache_read,
-            cost_usd=float(tok.get("total_cost_usd", 0.0)),
+            cost_usd=float(tok.get("total_cost_usd", 0.0)) + _repriced_delta(tok, repriced),
             invocations=invocations,
         )
         for model_name, mu in mu_block.items():
@@ -819,7 +909,7 @@ def _day_contribution(r: dict[str, Any], pricing: dict[str, Any]) -> dict[str, A
             entry["output"] += int(mu.get("output_tokens", 0) or 0)
             entry["cache_creation_tokens"] += int(mu.get("cache_creation_input_tokens", 0) or 0)
             entry["cache_read_tokens"] += int(mu.get("cache_read_input_tokens", 0) or 0)
-            entry["cost_usd"] += float(mu.get("cost_usd", 0.0))
+            entry["cost_usd"] += repriced.get(model_name, float(mu.get("cost_usd", 0.0)))
             entry["invocations"] += invocations
     elif captured:
         # The input count is the uncached part, the count compute_cost prices at the input rate.
@@ -996,7 +1086,7 @@ def build_day_rollup(
     _add_unpriced_models(payload, acc.unpriced)
 
     usage_daily_dir.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _write_rollup(out_path, payload)
     print(f"[aggregate_tokens] Daily roll-up written: {out_path}", file=sys.stderr)
     return out_path
 

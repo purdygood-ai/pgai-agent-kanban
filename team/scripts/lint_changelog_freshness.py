@@ -126,10 +126,10 @@ Options:
     --changelog PATH    Path to the checked-in CHANGELOG.md artifact.
                         Default: CHANGELOG.md relative to the dev tree root.
     --bugs-dir PATH     Path to the project-scoped bug ledger directory.
-                        Default: resolved from PGAI_AGENT_KANBAN_ROOT_PATH:
-                        <kanban-root>/projects/pgai-agent-kanban/bugs/
-                        Falls back to an empty directory when unresolvable
-                        (no bugs disclosed — pre-ledger state).
+                        Default: resolved from PGAI_AGENT_KANBAN_ROOT_PATH and
+                        PGAI_PROJECT_NAME: <kanban-root>/projects/<project>/bugs/
+                        With either unset the ledger cannot be located: the
+                        run records one "could not be checked" finding.
     --findings-file PATH
                         Write the findings as a JSON array to PATH (parent
                         directories created; written even when empty).
@@ -150,6 +150,9 @@ Environment:
                                       directly to /tmp.
     PGAI_AGENT_KANBAN_ROOT_PATH      Kanban root used to locate the bug ledger
                                       when --bugs-dir is not specified.
+    PGAI_PROJECT_NAME                Project whose bug ledger and branch_prefix
+                                      are read when --bugs-dir is not
+                                      specified (the wake exports it).
     PGAI_LINT_CHANGELOG_MODE         When set to "rc" AND the current git branch
                                       is rc/* or ai_rc/*, enables RC-mode tolerance
                                       for: post-CHANGELOG-commit bug-ledger KI drift
@@ -215,11 +218,8 @@ from pgai_agent_kanban.lint.findings import (  # noqa: E402
 
 _LINT_NAME = "changelog_freshness"
 
-# Default project name — the kanban-self project that owns this script.
-_DEFAULT_PROJECT_NAME = "pgai-agent-kanban"
-
-# Fallback branch prefix — project.cfg_example's own shipped default for
-# _DEFAULT_PROJECT_NAME. Used by _resolve_branch_prefix() only when the live
+# Fallback branch prefix — project.cfg_example's own shipped default. Used by
+# _resolve_branch_prefix() only when PGAI_PROJECT_NAME is unset or the live
 # project.cfg cannot be read (unconfigured install, sandboxed test
 # environment) or configures a prefix pp_branch_prefix refuses; a valid
 # configured prefix always wins, including a deliberately empty one.
@@ -293,18 +293,29 @@ def _get_temp_root() -> pathlib.Path:
     return root
 
 
+def _run_project_name() -> str:
+    """Return PGAI_PROJECT_NAME, the project the run is for, or "" when unset or blank."""
+    return os.environ.get("PGAI_PROJECT_NAME", "").strip()
+
+
 def _resolve_bugs_dir() -> pathlib.Path | None:
     """Resolve the project-scoped bug ledger directory.
 
     Derives the path from PGAI_AGENT_KANBAN_ROOT_PATH via the canonical
-    resolver (:func:`pgai_agent_kanban.env.resolve_kanban_root`).  Returns
-    the resolved path regardless of whether it exists — the caller decides
-    how to handle an absent ledger.  There is no fixed fallback root.
+    resolver (:func:`pgai_agent_kanban.env.resolve_kanban_root`) and the
+    project named by PGAI_PROJECT_NAME.  Returns the resolved path
+    regardless of whether it exists — the caller decides how to handle an
+    absent ledger.  There is no fixed fallback root and no fixed project.
 
     Returns:
-        Path to the bugs directory (may not exist), or None when the root
-        variable is unset or blank — the caller records that as a finding.
+        Path to the bugs directory (may not exist), or None when the root or
+        PGAI_PROJECT_NAME is unset or blank — the caller records that as a
+        finding.
     """
+    project_name = _run_project_name()
+    if not project_name:
+        return None
+
     # Ensure the team package is importable (mirrors the sys.path setup that
     # _regenerate_changelog() performs for changelog_writer).
     team_str = str(_TEAM_DIR)
@@ -320,7 +331,7 @@ def _resolve_bugs_dir() -> pathlib.Path | None:
         # some other install's bugs. check_freshness records the finding.
         return None
 
-    return kanban_root / "projects" / _DEFAULT_PROJECT_NAME / "bugs"
+    return kanban_root / "projects" / project_name / "bugs"
 
 
 def _extract_release_versions_from_headings(text: str) -> set[str]:
@@ -850,11 +861,12 @@ def _resolve_branch_prefix() -> str:
     """Return this project's configured branch_prefix.
 
     Delegates to the shared reader in ``pgai_agent_kanban.lib.branch_prefix``
-    (project.cfg ``[project] branch_prefix`` for _DEFAULT_PROJECT_NAME, read
+    (project.cfg ``[project] branch_prefix`` for PGAI_PROJECT_NAME, read
     via the canonical kanban-root resolver), so RC-branch detection tracks
     whatever prefix the project is actually configured with instead of a
     literal baked into the pattern. Falls back to _DEFAULT_BRANCH_PREFIX only
-    when the live project.cfg cannot be read at all or configures a value
+    when PGAI_PROJECT_NAME is unset, the live project.cfg cannot be read at
+    all, or it configures a value
     pp_branch_prefix refuses (single-quoted, a slash, ...), so a refused
     prefix never reaches the RC-branch pattern and never raises. A valid
     configured prefix always wins, including a deliberately empty one
@@ -868,11 +880,14 @@ def _resolve_branch_prefix() -> str:
     if team_str not in sys.path:
         sys.path.insert(0, team_str)
 
+    project_name = _run_project_name()
+    if not project_name:
+        return _DEFAULT_BRANCH_PREFIX
     try:
         from pgai_agent_kanban.lib.branch_prefix import resolve_branch_prefix
     except ImportError:
         return _DEFAULT_BRANCH_PREFIX
-    return resolve_branch_prefix(project_name=_DEFAULT_PROJECT_NAME, default=_DEFAULT_BRANCH_PREFIX)
+    return resolve_branch_prefix(project_name=project_name, default=_DEFAULT_BRANCH_PREFIX)
 
 
 def _is_rc_branch(branch: str, branch_prefix: str = "") -> bool:
@@ -1187,20 +1202,38 @@ def _record(
 def _report_unlocated_ledger(changelog_path: pathlib.Path, findings: list | None) -> None:
     """Narrate, and record as one finding, that no bug ledger could be located.
 
-    Called when no ``bugs_dir`` was given and PGAI_AGENT_KANBAN_ROOT_PATH is
-    unset or blank.  Freshness is not checked: the writer renders Known
-    Issues from the ledger, so a render without it would compare against
-    nothing real.  The remedy re-runs this check with ``--bugs-dir`` naming
-    the ledger of the default install location, as an example.
+    Called when no ``bugs_dir`` was given and the kanban root or
+    PGAI_PROJECT_NAME is unset or blank; the cause names which.  Freshness
+    is not checked: the writer renders Known Issues from the ledger, so a
+    render without it would compare against nothing real.  The remedy
+    re-runs this check with the kanban root (the default install location
+    when none is set) and the product's own project as an example of
+    PGAI_PROJECT_NAME.
     """
-    example_bugs_dir = f"$HOME/pgai_agent_kanban/projects/{_DEFAULT_PROJECT_NAME}/bugs"
+    unset = []
+    kanban_root = ""
+    try:
+        from pgai_agent_kanban.env import resolve_kanban_root
+
+        kanban_root = str(resolve_kanban_root())
+    except (ImportError, RuntimeError):
+        unset.append("PGAI_AGENT_KANBAN_ROOT_PATH is not set")
+    if not _run_project_name():
+        unset.append("PGAI_PROJECT_NAME is not set")
+    if not unset:
+        unset.append("the kanban root or project could not be resolved")
     cause = (
         f"{changelog_path} could not be checked: no bug ledger to render from "
-        "(PGAI_AGENT_KANBAN_ROOT_PATH is not set and --bugs-dir was not given)"
+        f"({' and '.join(unset)}, and --bugs-dir was not given)"
     )
-    remedy = f'python3 "{_THIS_FILE}" --changelog "{changelog_path}" --bugs-dir "{example_bugs_dir}"'
+    root_arg = f'"{kanban_root}"' if kanban_root else '"$HOME/pgai_agent_kanban"'
+    remedy = (
+        f"PGAI_AGENT_KANBAN_ROOT_PATH={root_arg} PGAI_PROJECT_NAME=pgai-agent-kanban "
+        f'python3 "{_THIS_FILE}" --changelog "{changelog_path}"'
+    )
     print(
-        f"lint_changelog_freshness: FAIL — {cause}\n\nTo fix (the ledger path is an example):\n  {remedy}",
+        f"lint_changelog_freshness: FAIL — {cause}\n\n"
+        f"To fix (the project name is an example; --bugs-dir PATH names a ledger directly):\n  {remedy}",
         file=sys.stderr,
     )
     if findings is not None:
@@ -1249,7 +1282,8 @@ def check_freshness(
         changelog_path: Path to the checked-in CHANGELOG.md artifact to verify.
         bugs_dir:       Path to the project-scoped bug ledger.  When None,
                         resolved via _resolve_bugs_dir(); when that finds no
-                        root, the check records one finding and returns False.
+                        root or no PGAI_PROJECT_NAME, the check records one
+                        finding and returns False.
         extra_release_notes_dir: Optional overlay directory of additional
                         vX.Y.Z.md release-notes files, consulted alongside
                         the real release-notes/ directory during
@@ -1403,8 +1437,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="PATH",
         help=(
             "Path to the project-scoped bug ledger directory.  "
-            "Default: <kanban-root>/projects/pgai-agent-kanban/bugs/ resolved from "
-            "PGAI_AGENT_KANBAN_ROOT_PATH."
+            "Default: <kanban-root>/projects/<project>/bugs/ resolved from "
+            "PGAI_AGENT_KANBAN_ROOT_PATH and PGAI_PROJECT_NAME."
         ),
     )
     parser.add_argument(

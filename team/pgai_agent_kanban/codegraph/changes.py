@@ -108,7 +108,9 @@ _NO_RC = "none"
 # The changed file a remedy names when the root offers no file to name.
 _EXAMPLE_CHANGED = "README.md"
 # Flags every diff runs with, so the operator's git config cannot reshape the output this module parses.
-_DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative")
+# ``--inter-hunk-context=0`` overrides ``diff.interHunkContext``, which would otherwise join nearby hunks and
+# carry the unchanged lines between them into one hunk, even under ``-U0``.
+_DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative", "--inter-hunk-context=0")
 # The directory a read's copy of the root's index is made in, inside the cache directory.
 _INDEX_COPY_PREFIX = "git-index-"
 _INDEX_FILE = "index"

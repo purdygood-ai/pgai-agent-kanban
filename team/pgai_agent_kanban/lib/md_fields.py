@@ -9,7 +9,11 @@ Those files carry their fields as level-2 headings with the value beneath:
 
 Every section is read by ``pgai_agent_kanban.task_status.read_section``,
 the one section reader, with its ``end_at_subheading`` reading: a ``###``
-subheading ends the body as the next ``##`` heading does. The reader's
+subheading ends the body as the next ``##`` heading does. It also skips
+closed fenced code blocks (``closed_fences``): a ``## `` line inside a code
+sample is never a section, for reading or writing, while a fence that is
+never closed hides nothing. A task README is read with
+``skip_code_blocks=False``, the reading it has always had. The reader's
 docstring carries the section rules (heading match, inline
 ``## Heading: value``, blank lines, missing versus empty, CRLF). This
 module adds the value step on top. ``status.md`` is not read here: its
@@ -59,9 +63,11 @@ Command line
       (:func:`set_value_line`).
 
 The render commands exit 1 with one plain stderr line when FILE cannot be
-read. ``-h`` or ``--help`` prints this text and exits 0.
+read; a byte in FILE that is not UTF-8 is printed back as it was. The file
+readers (:func:`read_field`, :func:`read_body`) read such a byte as U+FFFD.
+``-h`` or ``--help`` prints this text and exits 0.
 
-Public API:
+Public API (each takes ``skip_code_blocks``, default True):
     field_value(text, heading) -> str
     read_body(path, heading) -> str | None
     read_field(path, heading) -> str
@@ -106,6 +112,16 @@ PathLike = Union[str, "os.PathLike[str]"]
 # ``##`` heading does.
 _SECTION_READING = {"end_at_subheading": True}
 
+
+def _reading(skip_code_blocks: bool) -> dict[str, bool]:
+    """This module's section reading, skipping closed code blocks when asked."""
+    return {**_SECTION_READING, "closed_fences": skip_code_blocks}
+
+
+def _searched(text: str, skip_code_blocks: bool) -> str:
+    """*text* as the writers search it: closed code blocks masked when asked, offsets kept."""
+    return task_status.mask_closed_fences(text) if skip_code_blocks else text
+
 # A value line wholly wrapped in ** or __ — group 2 is the text inside.
 _BOLD_VALUE_RE = re.compile(r"^(\*\*|__)(.+?)\1$")
 
@@ -142,7 +158,7 @@ def _unbold(value: str) -> str:
     return m.group(2).strip() if m else value
 
 
-def field_value(text: str, heading: str) -> str:
+def field_value(text: str, heading: str, *, skip_code_blocks: bool = True) -> str:
     """Return the value of the ``## <heading>`` field in *text*.
 
     The value is the first non-blank line of the section body, stripped,
@@ -151,12 +167,15 @@ def field_value(text: str, heading: str) -> str:
     Args:
         text:    Markdown file contents.
         heading: Heading name without the ``## `` prefix.
+        skip_code_blocks: A ``## `` line inside a closed fenced code block
+                 is not a heading (the intake-file reading); False reads
+                 every line, as a task README is read.
 
     Returns:
         The value, or ``""`` when the heading is absent or its section is
         empty.
     """
-    body = task_status.read_section(text, heading, **_SECTION_READING)
+    body = task_status.read_section(text, heading, **_reading(skip_code_blocks))
     if not body:
         return ""
     for line in body.splitlines():
@@ -167,16 +186,17 @@ def field_value(text: str, heading: str) -> str:
 
 
 def _read_text(path: PathLike) -> str | None:
+    """The text of the file at *path*, a byte that is not UTF-8 read as U+FFFD; None when unreadable."""
     if not os.path.isfile(path):
         return None
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8", errors="replace") as handle:
             return handle.read()
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         return None
 
 
-def read_body(path: PathLike, heading: str) -> str | None:
+def read_body(path: PathLike, heading: str, *, skip_code_blocks: bool = True) -> str | None:
     """Return the ``## <heading>`` section body of the file at *path*.
 
     Returns:
@@ -188,10 +208,10 @@ def read_body(path: PathLike, heading: str) -> str | None:
     text = _read_text(path)
     if text is None:
         return None
-    return task_status.read_section(text, heading, **_SECTION_READING)
+    return task_status.read_section(text, heading, **_reading(skip_code_blocks))
 
 
-def read_field(path: PathLike, heading: str) -> str:
+def read_field(path: PathLike, heading: str, *, skip_code_blocks: bool = True) -> str:
     """Return the ``## <heading>`` field value of the file at *path*.
 
     Returns:
@@ -201,7 +221,7 @@ def read_field(path: PathLike, heading: str) -> str:
     text = _read_text(path)
     if text is None:
         return ""
-    return field_value(text, heading)
+    return field_value(text, heading, skip_code_blocks=skip_code_blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +229,7 @@ def read_field(path: PathLike, heading: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def set_status_text(text: str, value: str) -> str:
+def set_status_text(text: str, value: str, *, skip_code_blocks: bool = True) -> str:
     """Return *text* with its ``## Status`` field set to *value*.
 
     Present heading (any case or spacing, an inline ``: value`` included):
@@ -222,16 +242,20 @@ def set_status_text(text: str, value: str) -> str:
     the first line that starts with ``# `` (the file title), or at the very
     start when there is no title line.
 
+    A ``## Status`` inside a closed fenced code block is neither read nor
+    written unless *skip_code_blocks* is False.
+
     Args:
         text:  Full file contents.
         value: New status (``open``, ``running``, ``done`` ...). Surrounding
                whitespace is stripped.
+        skip_code_blocks: Skip closed fenced code blocks (the default).
 
     Returns:
         The rewritten contents.
     """
-    if task_status.read_section(text, "Status") is not None:
-        return task_status.replace_section(text, "Status", value)
+    if task_status.read_section(text, "Status", closed_fences=skip_code_blocks) is not None:
+        return task_status.replace_section(text, "Status", value, closed_fences=skip_code_blocks)
     lines = text.splitlines(keepends=True)
     insert_idx = 0
     for i, line in enumerate(lines):
@@ -242,7 +266,7 @@ def set_status_text(text: str, value: str) -> str:
     return "".join(lines)
 
 
-def set_value_line(text: str, heading: str, value: str) -> str:
+def set_value_line(text: str, heading: str, value: str, *, skip_code_blocks: bool = True) -> str:
     """Return *text* with the value line of ``## <heading>`` set to *value*.
 
     Present heading: the first non-blank body line is replaced by *value*,
@@ -258,25 +282,33 @@ def set_value_line(text: str, heading: str, value: str) -> str:
     ``\n## <heading>\n\n<value>\n`` is appended after the text's final
     newline.
 
+    A ``##`` line inside a closed fenced code block is neither the field
+    nor the insertion point unless *skip_code_blocks* is False; the sample
+    is kept byte for byte.
+
     Args:
         text:    Full file contents.
         heading: Heading name without the ``## `` prefix, e.g. ``"PM Task"``.
         value:   New value. Surrounding whitespace is stripped.
+        skip_code_blocks: Skip closed fenced code blocks (the default).
 
     Returns:
         The rewritten contents.
     """
     value = value.strip()
-    m = _section_regex(heading).search(text)
+    searched = _searched(text, skip_code_blocks)
+    m = _section_regex(heading).search(searched)
     if m is None:
-        other = re.search(r"^##\s+(?!Status\b)", text, re.M | re.IGNORECASE)
+        other = re.search(r"^##\s+(?!Status\b)", searched, re.M | re.IGNORECASE)
         if other is not None:
             pos = other.start()
             return text[:pos] + f"## {heading}\n\n{value}\n\n" + text[pos:]
         suffix = "" if text.endswith("\n") else "\n"
         return text + suffix + f"\n## {heading}\n\n{value}\n"
 
-    heading_line, body, separator = m.group(1), m.group(2), m.group(3) or "\n"
+    # Masking keeps offsets: the spans found in *searched* index *text*.
+    heading_line, body = text[m.start(1) : m.end(1)], text[m.start(2) : m.end(2)]
+    separator = text[m.start(3) : m.end(3)] or "\n"
     if _inline_value(heading_line, heading):
         name_end = re.match(r"##\s+" + re.escape(heading), heading_line, re.IGNORECASE)
         heading_line = heading_line[: name_end.end()] if name_end else heading_line
@@ -307,14 +339,18 @@ _USAGE = (
 
 
 def _render(path: str, rewrite) -> int:
-    """Print *rewrite* applied to the text of *path*; write nothing."""
+    """Print *rewrite* applied to the text of *path*; write nothing.
+
+    A byte that is not UTF-8 is printed back as it was (``surrogateescape``
+    both ways), so the caller that commits the output keeps it.
+    """
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8", errors="surrogateescape") as handle:
             text = handle.read()
-    except (OSError, UnicodeDecodeError) as exc:
+    except OSError as exc:
         print(f"cannot read {path}: {exc}", file=sys.stderr)
         return 1
-    sys.stdout.buffer.write(rewrite(text).encode("utf-8"))
+    sys.stdout.buffer.write(rewrite(text).encode("utf-8", errors="surrogateescape"))
     return 0
 
 
@@ -333,7 +369,7 @@ def main(argv: list | None = None) -> int:
                 text = handle.read()
         except OSError:
             return EXIT_FIELD_ABSENT
-        if task_status.read_section(text, rest[1], **_SECTION_READING) is None:
+        if task_status.read_section(text, rest[1], **_reading(True)) is None:
             return EXIT_FIELD_ABSENT
         print(field_value(text, rest[1]))
         return 0

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # halt_scope.sh — single-source halt scope detection for dashboard scripts.
 #
-# Provides five functions:
+# Provides six functions:
 #
 #   dashboard_halt_scope_projects <KANBAN_ROOT>
 #   dashboard_halt_scope <KANBAN_ROOT> <PGAI_DEV_TREE_PATH> [<EXPLICIT_PROJECT>]
 #   dashboard_halt_rows <KANBAN_ROOT> [<EXPLICIT_PROJECT>]
 #   dashboard_halt_row_text <state> <scope> <described_event>
+#   dashboard_halt_label   (dashboard_halt_scope rows on stdin)
 #   dashboard_halt_describe_event <KANBAN_ROOT> <PGAI_DEV_TREE_PATH> <event>
 #
 # The <PGAI_DEV_TREE_PATH> argument holds its place for existing callers and
@@ -27,8 +28,10 @@
 #
 # dashboard_halt_scope — FULL ENUMERATION, not first-wins.
 # -----------------------------------------------------------------------
-# Writes ZERO OR MORE lines to stdout, one per ACTIVE (halted or draining)
-# scope, each a tab-separated triple:
+# Writes ZERO OR MORE lines to stdout, one per stop in force (a project with
+# a HALT and a pending HALT-AFTER gets two lines, the halted one first), or
+# one unknown line per scope that could not be read, each a tab-separated
+# triple:
 #
 #   state<TAB>scope<TAB>event
 #
@@ -46,10 +49,12 @@
 #   normal<TAB><TAB>
 #
 # Detection (every call checks ALL of the following — no early return):
-#   1. Global kanban root ($KANBAN_ROOT/HALT and HALT-AFTER) — GLOBAL scope.
-#      Checked via halt_state.py when available; file-existence fallback
-#      otherwise. Always checked, regardless of EXPLICIT_PROJECT.
-#   2. Per-project directories ($KANBAN_ROOT/projects/<name>/HALT[AFTER]):
+#   1. Global kanban root ($KANBAN_ROOT/HALT) — GLOBAL scope, one file test.
+#      Always checked, regardless of EXPLICIT_PROJECT. HALT-AFTER is for one
+#      project: a $KANBAN_ROOT/HALT-AFTER is not a stop and gives no row.
+#   2. Per-project directories ($KANBAN_ROOT/projects/<name>/HALT[AFTER]),
+#      checked via halt_state.py (one call per scope) when available;
+#      file-existence fallback otherwise:
 #      a. When EXPLICIT_PROJECT is non-empty: check only that project.
 #      b. When EXPLICIT_PROJECT is empty: every project
 #         dashboard_halt_scope_projects lists, in its (alphabetical) order.
@@ -58,7 +63,8 @@
 # GLOBAL and one or more per-project sentinels MAY all be active
 # simultaneously — every active line is emitted. This is the whole point:
 # an operator must see a global HALT and a project's own HALT-AFTER at the
-# same time, never just the first one a first-wins search happened to find.
+# same time, and a project's HALT and the HALT-AFTER pending beside it,
+# never just the first one a first-wins search happened to find.
 #
 # Usage from callers (loop over every active row — do not assume one line):
 #   while IFS=$'\t' read -r _hs_state _hs_scope _hs_event; do
@@ -70,7 +76,6 @@
 # the literal project name — never a generic placeholder):
 #   halted   + GLOBAL     → "HALT GLOBAL"
 #   halted   + <project>  → "HALT <project>"
-#   draining + GLOBAL     → "HALT-AFTER GLOBAL <described-event>"
 #   draining + <project>  → "HALT-AFTER <project> <described-event>"
 #   unknown  + <scope>    → "HALT <scope>: unknown"
 #   nothing active        → no halt display at all (no "normal" line ever
@@ -86,8 +91,9 @@
 #
 #   state<TAB>scope<TAB>described_event
 #
-# state is "halted" or "draining"; described_event is the draining token
-# already in words ("until v1.2.3", "coder"), "" otherwise. Nothing active
+# state is "halted", "draining" or "unknown" (that scope could not be
+# read); described_event is the draining token already in words
+# ("until v1.2.3", "coder"), "" otherwise. Nothing active
 # prints the one line "normal<TAB><TAB>". A facts call that did not print
 # its "approvals" line (the call failed) prints the one line
 # "unknown<TAB><TAB>": the state was not read, and no pane may show it as
@@ -98,6 +104,10 @@
 #   draining + S  → "HALT-AFTER S[ <described_event>]"
 #   unknown  + "" → "HALT: unknown";  unknown + S → "HALT S: unknown"
 #   normal        → ""
+#
+# dashboard_halt_label — every dashboard_halt_scope row summarised in one
+# label (the attention pane's [HALT:...]), by the window 0 header's
+# precedence; see its own header comment below.
 #
 # dashboard_halt_describe_event — the one shared "until vX.Y.Z" describer.
 # -----------------------------------------------------------------------
@@ -195,7 +205,7 @@ dashboard_halt_rows() {
     local _dhr_kind _dhr_state _dhr_scope _dhr_described _dhr_emitted=0
     while IFS="$_dhr_sep" read -r _dhr_kind _dhr_state _dhr_scope _dhr_described; do
         [[ "$_dhr_kind" == "halt" && -n "$_dhr_scope" ]] || continue
-        [[ "$_dhr_state" == "halted" || "$_dhr_state" == "draining" ]] || continue
+        [[ "$_dhr_state" == "halted" || "$_dhr_state" == "draining" || "$_dhr_state" == "unknown" ]] || continue
         printf '%s\t%s\t%s\n' "$_dhr_state" "$_dhr_scope" "$_dhr_described"
         _dhr_emitted=1
     done <<< "$_dhr_facts"
@@ -224,54 +234,110 @@ dashboard_halt_row_text() {
 }
 
 # ---------------------------------------------------------------------------
+# dashboard_halt_label
+# Reads dashboard_halt_scope rows (state<TAB>scope<TAB>event) on stdin and
+# prints, with no trailing newline, the one label that summarises them all,
+# by the window 0 header's precedence (fleet_halt, main_window.py):
+#   any unknown row        -> "unknown"
+#   halted GLOBAL          -> "HALT GLOBAL"
+#   any project halted     -> "HALT PROJECT"
+#   one project draining   -> "HALT-AFTER PROJECT[ <event>]"
+#   projects draining      -> "HALT-AFTER PROJECT"
+#   nothing active         -> "off"
+# The attention pane's [HALT:...] label. Always returns 0.
+# ---------------------------------------------------------------------------
+dashboard_halt_label() {
+    local _dhl_state _dhl_scope _dhl_event
+    local _dhl_unknown=0 _dhl_global_halt=0 _dhl_project_halt=0
+    local _dhl_drains=0 _dhl_drain_event=""
+    while IFS=$'\t' read -r _dhl_state _dhl_scope _dhl_event; do
+        case "$_dhl_state" in
+            unknown) _dhl_unknown=1 ;;
+            halted)
+                if [[ "$_dhl_scope" == "GLOBAL" ]]; then
+                    _dhl_global_halt=1
+                elif [[ -n "$_dhl_scope" ]]; then
+                    _dhl_project_halt=1
+                fi
+                ;;
+            draining)
+                if [[ -n "$_dhl_scope" && "$_dhl_scope" != "GLOBAL" ]]; then
+                    _dhl_drains=$(( _dhl_drains + 1 ))
+                    _dhl_drain_event="$_dhl_event"
+                fi
+                ;;
+        esac
+    done
+    if [[ "$_dhl_unknown" -eq 1 ]]; then
+        printf 'unknown'
+    elif [[ "$_dhl_global_halt" -eq 1 ]]; then
+        printf 'HALT GLOBAL'
+    elif [[ "$_dhl_project_halt" -eq 1 ]]; then
+        printf 'HALT PROJECT'
+    elif [[ "$_dhl_drains" -eq 1 ]]; then
+        printf 'HALT-AFTER PROJECT%s' "${_dhl_drain_event:+ ${_dhl_drain_event}}"
+    elif [[ "$_dhl_drains" -gt 1 ]]; then
+        printf 'HALT-AFTER PROJECT'
+    else
+        printf 'off'
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # _dhs_check_scope_python <hs_py> <hs_team> <root> <scope_name>
 #
-# Checks one root directory via halt_state.py and, when active
-# (halted/draining), prints its "state<TAB>scope<TAB>event" line. A run
-# that fails, or prints a state it does not define, prints
-# "unknown<TAB>scope<TAB>" -- an unread state is never reported as normal.
-# Prints nothing and returns 1 when normal or the root does not exist.
+# Checks one root directory via halt_state.py (one call) and prints a
+# "state<TAB>scope<TAB>event" line for each stop it lists -- the halted one
+# first. A run that fails, prints nothing, or prints a state it does not
+# define, prints the one line "unknown<TAB>scope<TAB>" -- an unread state is
+# never reported as normal. Prints nothing and returns 1 when normal or the
+# root does not exist.
 # ---------------------------------------------------------------------------
 _dhs_check_scope_python() {
     local _dcs_hs_py="$1" _dcs_hs_team="$2" _dcs_root="$3" _dcs_scope="$4"
     [[ -d "$_dcs_root" ]] || return 1
 
-    local _dcs_raw _dcs_state _dcs_event
-    _dcs_raw="$(PYTHONPATH="$_dcs_hs_team" python3 "$_dcs_hs_py" "$_dcs_root" 2>/dev/null)" \
-        || _dcs_raw="unknown	None"
-    IFS=$'\t' read -r _dcs_state _dcs_event <<< "$_dcs_raw"
-    [[ "$_dcs_event" == "None" ]] && _dcs_event=""
-    case "$_dcs_state" in
-        halted|draining|normal) ;;
-        *) _dcs_state="unknown"; _dcs_event="" ;;
-    esac
-
-    if [[ "$_dcs_state" == "halted" || "$_dcs_state" == "draining" || "$_dcs_state" == "unknown" ]]; then
-        printf '%s\t%s\t%s\n' "$_dcs_state" "$_dcs_scope" "$_dcs_event"
+    local _dcs_raw _dcs_state _dcs_event _dcs_rows=""
+    _dcs_raw="$(PYTHONPATH="$_dcs_hs_team" python3 "$_dcs_hs_py" "$_dcs_root" 2>/dev/null)" || _dcs_raw=""
+    while IFS=$'\t' read -r _dcs_state _dcs_event; do
+        [[ "$_dcs_event" == "None" ]] && _dcs_event=""
+        case "$_dcs_state" in
+            halted|draining) _dcs_rows+="${_dcs_state}"$'\t'"${_dcs_scope}"$'\t'"${_dcs_event}"$'\n' ;;
+            normal) ;;
+            *) _dcs_rows=""; _dcs_raw=""; break ;;
+        esac
+    done <<< "$_dcs_raw"
+    if [[ -z "$_dcs_raw" ]]; then
+        printf 'unknown\t%s\t\n' "$_dcs_scope"
         return 0
     fi
-    return 1
+    [[ -n "$_dcs_rows" ]] || return 1
+    printf '%s' "$_dcs_rows"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
 # _dhs_check_scope_files <root> <scope_name>
 #
-# Fallback when halt_state.py is unavailable — plain file-existence checks.
+# Fallback when halt_state.py is unavailable — plain file-existence checks,
+# a HALT line first and then a HALT-AFTER line, each when its file exists.
 # Same output contract as _dhs_check_scope_python above.
 # ---------------------------------------------------------------------------
 _dhs_check_scope_files() {
-    local _dcf_root="$1" _dcf_scope="$2"
+    local _dcf_root="$1" _dcf_scope="$2" _dcf_found=1
 
     if [[ -f "${_dcf_root}/HALT" ]]; then
         printf 'halted\t%s\t\n' "$_dcf_scope"
-        return 0
-    elif [[ -f "${_dcf_root}/HALT-AFTER" ]]; then
+        _dcf_found=0
+    fi
+    if [[ -f "${_dcf_root}/HALT-AFTER" ]]; then
         local _dcf_content
         _dcf_content="$(head -1 "${_dcf_root}/HALT-AFTER" 2>/dev/null | tr -d '[:space:]')"
         printf 'draining\t%s\t%s\n' "$_dcf_scope" "$_dcf_content"
-        return 0
+        _dcf_found=0
     fi
-    return 1
+    return "$_dcf_found"
 }
 
 # ---------------------------------------------------------------------------
@@ -301,6 +367,7 @@ dashboard_halt_scope() {
     local _dhs_out
 
     # --- Step 1: global kanban root (GLOBAL scope) — ALWAYS checked ---
+    # The root HALT alone: a HALT-AFTER at the kanban root is not a stop.
     #
     # Every capture below is followed by "|| true": _dhs_check_scope_python
     # / _dhs_check_scope_files return 1 (with no output) for the extremely
@@ -315,17 +382,8 @@ dashboard_halt_scope() {
     # the opposite of "full enumeration". "|| true" makes a "not active"
     # result a normal, zero-exit-status outcome so the loop below always
     # runs to completion regardless of the caller's own shell options.
-    if [[ "$_dhs_use_python" -eq 1 ]]; then
-        _dhs_out="$(_dhs_check_scope_python "$_dhs_hs_py" "$_dhs_hs_team" "$_dhs_kanban_root" "GLOBAL" || true)"
-    else
-        if [[ -d "$_dhs_kanban_root" ]]; then
-            _dhs_out="$(_dhs_check_scope_files "$_dhs_kanban_root" "GLOBAL" || true)"
-        else
-            _dhs_out=""
-        fi
-    fi
-    if [[ -n "$_dhs_out" ]]; then
-        printf '%s\n' "$_dhs_out"
+    if [[ -f "${_dhs_kanban_root}/HALT" ]]; then
+        printf 'halted\tGLOBAL\t\n'
         _dhs_emitted=1
     fi
 

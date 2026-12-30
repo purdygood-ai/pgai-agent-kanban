@@ -391,6 +391,8 @@ _csw_file_bug() {
     overwatch_deposit_bug check-stale-worktrees "${project_name}" \
         "$(_csw_bug_slug "${task_id}")" \
         "Stale worktree of finished task ${task_id} carries commits" <<EOF
+**Severity:** medium
+
 ## Status
 open
 

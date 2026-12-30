@@ -20,6 +20,15 @@
 #   no match) is the real run's refusal, and "would delete" is printed only
 #   when the real run would delete.
 #
+# WHAT A DELETE DOES:
+#   A task's folder moves to the project's archive (archive/<project>/tasks/,
+#   with a ledger row; archive.sh restores it, and archive.sh --help says
+#   how) and its queue line moves to the archive's queue file, marked [x], so
+#   a restored task needs reset.sh to run again. An unfinished task deleted
+#   with --force is retired (## State WONT-DO) first. A delete that stopped
+#   after the folder moved is finished by the same command run again. An
+#   intake file is removed, not archived.
+#
 # KEY RESOLUTION:
 #   The key is resolved against the project's tasks/ directory first, then
 #   bugs/, priority/, and requirements/ (intake items).
@@ -62,7 +71,9 @@ if argparse_has help; then
         "" \
         "Guard: deletion is refused unless the item is in a terminal state:" \
         "DONE, WONT-DO or DUPLICATE (or the retired SUPERSEDED, read as WONT-DO)." \
-        "Use --force to bypass the guard (data-loss risk: no undo available)." \
+        "Use --force to bypass the guard; an unfinished task is retired (WONT-DO) first." \
+        "A deleted task moves to the project's archive, and archive.sh restores it" \
+        "(archive.sh --help says how); a deleted intake file is removed, with no undo." \
         "Use --dry-run to preview: it applies the same guard and refusals as the" \
         "real run and removes nothing."
     exit 0

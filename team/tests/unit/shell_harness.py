@@ -63,6 +63,18 @@ tool-lookup path PGAI_PROVIDER_TOOL_PATH) are carried into a
 root.  ``extra_env`` is still layered on top.  Omitting ``base_env`` keeps the inherited behavior above
 unchanged for every existing caller.
 
+PROCESS CONTRACT
+----------------
+Every process a script starts carries one marker variable, its name made
+from *tmp_path* (``run_bash_marker``), so two calls of one test get the
+same environment. When the time limit fires, or any other exception stops
+the call, run_bash() SIGKILLs every process that carries the marker -- a
+subshell, a ``setsid`` child, a hand-off that outlived the script -- waits
+for them with a limit, and raises as before; ``subprocess.run`` alone would
+end only the bash it started. A call that ends in time starts nothing
+more. The script stays in pytest's process group: a run stopped with a
+signal to the group still reaches it.
+
 USAGE
 -----
 Invoke a shell function after sourcing a library:
@@ -91,6 +103,7 @@ Run a full script:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
@@ -98,6 +111,12 @@ from pathlib import Path
 from collections.abc import Mapping
 
 from tests.fixtures.scrubbed_subprocess_env import inherited_test_run_env
+from tests.fixtures.session_guard import EXIT_CLEAN, guarded_processes, kill_marked
+
+# Prefix of the marker variable every process of a run_bash() script carries.
+RUN_BASH_MARKER_PREFIX = "PGAI_TEST_RUN_BASH_"
+# How long the end of a stopped script may wait on processes that outlast SIGKILL.
+_END_SCRIPT_LIMIT_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -125,6 +144,26 @@ def _team_root() -> Path:
     (e.g. test_lock_contention_staleness_reap.py's ``_repo_root()``).
     """
     return Path(__file__).resolve().parents[2]
+
+
+def run_bash_marker(tmp_path: Path) -> str:
+    """The ``NAME=VALUE`` environment entry every process of a run_bash() script for *tmp_path* carries.
+
+    The name is made from *tmp_path* alone, so every call of one test gets the same environment.
+    """
+    digest = hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]
+    return f"{RUN_BASH_MARKER_PREFIX}{digest}=1"
+
+
+def _end_script(marker: str, stopped_by: BaseException) -> None:
+    """SIGKILL every process carrying *marker*; a survivor is named in a note on *stopped_by*."""
+    if not Path("/proc/self/environ").exists():
+        stopped_by.add_note("run_bash: /proc is not available, so processes the script started may still run")
+        return
+    if kill_marked(marker, stall_seconds=_END_SCRIPT_LIMIT_SECONDS) != EXIT_CLEAN:
+        stopped_by.add_note(
+            f"run_bash: these processes of the stopped script outlived SIGKILL: {guarded_processes(marker)}"
+        )
 
 
 def run_bash(
@@ -162,7 +201,8 @@ def run_bash(
         Optional string to pass to the subprocess on stdin.
     timeout:
         Maximum seconds to wait for the subprocess to finish.
-        Default: 30 seconds.  Raise ``subprocess.TimeoutExpired`` if exceeded.
+        Default: 30 seconds.  Raise ``subprocess.TimeoutExpired`` if exceeded,
+        after every process of the script has been ended (PROCESS CONTRACT).
     cwd:
         Working directory for the subprocess.  Defaults to this file's own
         self-located team/ directory (see CWD CONTRACT above) rather than
@@ -190,7 +230,9 @@ def run_bash(
     Raises
     ------
     subprocess.TimeoutExpired
-        If the subprocess does not finish within *timeout* seconds.
+        If the subprocess does not finish within *timeout* seconds.  Every
+        process carrying the script's marker is ended first; this holds for
+        any other exception that stops the call too.
 
     Notes
     -----
@@ -209,18 +251,25 @@ def run_bash(
             env.setdefault(name, value)
     if extra_env:
         env.update(extra_env)
+    marker = run_bash_marker(tmp_path)
+    name, _, value = marker.partition("=")
+    env[name] = value
 
     resolved_cwd = cwd if cwd is not None else _team_root()
 
-    result = subprocess.run(
-        ["bash", "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-        input=stdin,
-        cwd=str(resolved_cwd),
-    )
+    try:
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            input=stdin,
+            cwd=str(resolved_cwd),
+        )
+    except BaseException as stopped_by:
+        _end_script(marker, stopped_by)
+        raise
     return BashResult(
         stdout=result.stdout,
         stderr=result.stderr,

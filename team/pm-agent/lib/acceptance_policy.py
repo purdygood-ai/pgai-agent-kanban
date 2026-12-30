@@ -47,21 +47,44 @@ apply_acceptance_policy(role, acceptance_criteria, constraints, runner_config=No
     is replaced by ``runner_config.targeted_criterion()``, every such
     constraint by ``runner_config.targeted_constraint()``, and that
     constraint is appended to the constraints unless an identical one is
-    already present. Only a mention that asks for a run counts: text that
-    forbids a run ("do not run x.sh", "never run x.sh", "x.sh must not be
-    run") or speaks of the runner's file ("do not modify x.sh", "edit
-    x.sh", "x.sh stays untouched") is left as written. A runner with a
+    already present. Only a line that asks for a run and says nothing else
+    counts: every word of it is a word of the runner's command (whole or
+    its last path part), an option, or a word about running it
+    (``RUN_REQUEST_WORDS``), and it holds no negation. A line that forbids
+    a run ("do not run x.sh"), speaks of the runner's file ("edit x.sh")
+    or says anything more ("pyproject.toml lists pytest", "the import
+    skips blank rows and pytest passes") is left as written. A runner with a
     targeted flag runs in full when the text asks for it without that
     flag. A runner whose template has no flag before
     ``{files}`` takes files as plain arguments, so it runs in full when
     the text names its script with no file list after it: the next word
     that is not an option is not a path, a file name, a glob or a
     ``<...>``/``{...}`` placeholder, or the code span closes first.
+    Which mentions of the runner's name count follows the runner's place
+    in the command, so a new test runner needs no new word here. The name
+    is the test program itself when it is the first word of the command
+    or of its part after ``&&`` (settings such as ``CI=1`` skipped), the
+    word after ``python -m`` or ``python3 -m``, or the word after a
+    launcher (``npx``, ``bunx``, ``uvx``, ``exec``, ``dlx``, or ``run``
+    unless the command begins with ``npm``, ``pnpm``, ``yarn`` or
+    ``bun``, where ``run`` names a script). A test program's name, and a
+    name holding anything but letters and digits (``run-unit-tests.sh``,
+    ``test:unit``), is recognized anywhere in the text. Any other name is
+    a subcommand or target of another program (``run`` in ``npx vitest
+    run``, ``unit`` in ``make unit``), as is a name in
+    ``PLAIN_WORD_RUNNERS`` (``test``, ``run``, ``unit`` and the rest,
+    including a project script such as ``bin/run``): it is mentioned only
+    where it directly follows the word before it in the command (``npm
+    test``, ``make unit``), or stands in a code span that opens with the
+    command's first word (`` `npm run test` ``); any other use of the word
+    is ordinary prose and is left as written.
 
     With a pre-merge command configured, a criterion or constraint that
     names that command is never rewritten, however it is worded around
     the command; the command must appear whole and not be followed by a
-    further option (``--pre-merge --base x`` is a different run).
+    further option. A criterion with a further option is another run: with
+    its value apart (``--pre-merge --base x``) it is left as written; in one
+    word (``--pre-merge --base=x``) it is rewritten as above.
     ``runner_config.pre_merge_criterion()`` is then placed last in the
     acceptance criteria, exactly once: every plan criterion naming the
     command is dropped and the canonical text appended after the
@@ -121,6 +144,25 @@ _LABEL_EXTENSION_RE = re.compile(r"\.[A-Za-z0-9]+$")
 _LABEL_PREFIX_RE = re.compile(r"^run[-_]", re.IGNORECASE)
 _LABEL_SUFFIX_RE = re.compile(r"[-_]tests?$", re.IGNORECASE)
 
+# Runner names that are also plain English words. Such a name counts as a
+# mention of the runner only beside the command around it (``npm test``),
+# never on its own ("a test covers it"), wherever it stands in the command.
+PLAIN_WORD_RUNNERS = frozenset({"test", "tests", "check", "spec", "verify", "run", "unit", "integration"})
+
+# Words after which the next word is the program a command runs
+# (``npx vitest``, ``uv run pytest``, ``bundle exec rspec``).
+LAUNCHERS = frozenset({"npx", "bunx", "uvx", "exec", "dlx", "run"})
+
+# Commands whose ``run`` names one of the project's scripts, not a program
+# (``npm run unit``), so ``run`` is no launcher after them.
+SCRIPT_RUNNING_COMMANDS = frozenset({"npm", "pnpm", "yarn", "bun"})
+
+# A Python interpreter, whose ``-m`` names the program it runs.
+_PYTHON_RE = re.compile(r"python[0-9.]*", re.IGNORECASE)
+
+# A setting written before a command (``CI=1``).
+_SETTING_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
+
 FIELD_ACCEPTANCE = "acceptance criterion"
 FIELD_CONSTRAINT = "constraint"
 
@@ -156,11 +198,22 @@ class TargetedRunner:
               the flag), or ``""`` when the template names none.
     flag:     the option written immediately before ``{files}``, or ``""``
               when the runner takes files as plain arguments.
+    lead:     the last path component of the word written right before the
+              runner's name (``npm`` in ``npm test``), or ``""``.
+    command:  the last path component of the command's first word, or ``""``.
+    stands_alone: True when a mention of the name anywhere in a text names
+              the runner: the name is the test program itself or holds a
+              character other than a letter or digit. False when the name
+              is a subcommand or target of another program (``run`` in
+              ``npx vitest run``), which counts only beside its command.
     """
 
     template: str
     script: str
     flag: str
+    lead: str = ""
+    command: str = ""
+    stands_alone: bool = True
 
     @classmethod
     def parse(cls, template: str) -> TargetedRunner:
@@ -180,7 +233,12 @@ class TargetedRunner:
         if tokens and tokens[-1].startswith("-"):
             flag = tokens.pop().rstrip("=")
         script = tokens[-1].rsplit("/", 1)[-1] if tokens else ""
-        return cls(template=text, script=script, flag=flag)
+        lead = tokens[-2].rsplit("/", 1)[-1] if len(tokens) > 1 else ""
+        command = tokens[0].rsplit("/", 1)[-1] if tokens else ""
+        stands_alone = not script.isalnum() or _is_program_position(tokens)
+        return cls(
+            template=text, script=script, flag=flag, lead=lead, command=command, stands_alone=stands_alone
+        )
 
     def rendered(self) -> str:
         """The command with the file list described in words."""
@@ -195,23 +253,74 @@ class TargetedRunner:
     def names_full_run(self, text: str) -> bool:
         """True when *text* asks for this runner as a full, untargeted run.
 
-        Only a mention that asks for a run counts: one inside a prohibition
-        ("do not run ...", "never run ...", "... must not be run") or one
-        that speaks of the runner's file ("do not modify ...", "edit ...")
-        is not a request (see ``_asks_for_run``). A runner with a targeted
-        flag runs in full when *text* asks for it and carries that flag
-        nowhere. A runner with no flag runs in full when a mention that asks
-        for it is not followed by a file list.
+        *text* counts only when it mentions the runner and asks for a run
+        and nothing else (see ``_only_asks_for_run``): a prohibition ("do
+        not run ..."), a line about the runner's file ("edit ...") or one
+        that says anything more ("pyproject.toml lists pytest") is not a
+        request. A runner with a targeted flag runs in full when *text* asks
+        for it and carries that flag nowhere. A runner with no flag runs in
+        full when no mention of it is followed by a file list. A plain-word
+        runner name, or one that does not stand alone, is a mention only
+        beside its command (see ``_stands_beside_command``).
         """
         if not self.script:
             return False
         script_re = _token_re(self.script, separators_interchangeable=True)
-        requests = [m for m in script_re.finditer(text) if _asks_for_run(text, m.start(), m.end())]
-        if not requests:
+        mentions = script_re.finditer(text)
+        if self.script.lower() in PLAIN_WORD_RUNNERS or not self.stands_alone:
+            mentions = (m for m in mentions if self._stands_beside_command(text, m.start()))
+        mentions = list(mentions)
+        if not mentions or not _only_asks_for_run(text, self.template):
             return False
         if self.flag:
             return not _token_re(self.flag, separators_interchangeable=False).search(text)
-        return not any(_lists_files(text[m.end() :]) for m in requests)
+        return not any(_lists_files(text[m.end() :]) for m in mentions)
+
+    def _stands_beside_command(self, text: str, start: int) -> bool:
+        """True when the word at *text[start:]* is this runner, not prose.
+
+        It is the runner when the command's word before it stands directly in
+        front (``npm test``, ``manage.py test``), in prose or in a code span,
+        or when it sits in a code span that opens with the command's first
+        word (`` `npm run test` ``, `` `bin/run` ``).
+        """
+        before = text[:start]
+        if self.lead and re.search(rf"(?<![\w-])(?:\S*/)?{re.escape(self.lead)}\s+$", before, re.IGNORECASE):
+            return True
+        if not self.command or before.count("`") % 2 == 0:
+            return False
+        span = text[before.rfind("`") + 1 :]
+        return bool(re.match(rf"\s*(?:\S*/)?{re.escape(self.command)}(?![\w-])", span, re.IGNORECASE))
+
+
+def _is_program_position(tokens: list) -> bool:
+    """True when the last of *tokens*, a command's words up to its runner, is a program.
+
+    The runner is the program the command runs when it is the first word of
+    the command, or of its part after the last ``&&``, with settings such as
+    ``CI=1`` skipped; the word after ``python -m``; or the word after a
+    launcher (``npx vitest``, ``uv run pytest``, ``bundle exec rspec``),
+    where ``run`` is no launcher in a command that begins with ``npm``,
+    ``pnpm``, ``yarn`` or ``bun``.
+    """
+    if not tokens:
+        return False
+    if RUNNER_SEPARATOR in tokens:
+        tokens = tokens[len(tokens) - tokens[::-1].index(RUNNER_SEPARATOR) :]
+    words = [t.rsplit("/", 1)[-1] for t in tokens]
+    while len(words) > 1 and _SETTING_RE.fullmatch(words[0]):
+        words.pop(0)
+    if len(words) == 1:
+        return True
+    before = [w for w in words[:-1] if not w.startswith("-")]
+    if len(words) > 2 and words[-2] == "-m" and _PYTHON_RE.fullmatch(words[-3]):
+        return True
+    if not before:
+        return False
+    launcher = before[-1].lower()
+    if launcher == "run" and before[0].lower() in SCRIPT_RUNNING_COMMANDS:
+        return False
+    return launcher in LAUNCHERS
 
 
 def _lists_files(tail: str) -> bool:
@@ -237,117 +346,69 @@ def _lists_files(tail: str) -> bool:
     return False
 
 
-# Where a clause ends: a sentence end, semicolon, colon, question or
-# exclamation mark followed by whitespace, a line break, a spaced dash, or
-# "but". A dot inside a file name ("run-unit-tests.sh") is not followed by
-# whitespace and does not end a clause.
-_CLAUSE_BREAK_RE = re.compile(r"[.;:!?](?=\s|$)|\n|\s[\u2014\u2013]\s|\bbut\b", re.IGNORECASE)
-
 # Two-word negations, read as one word ("instead of" -> "instead-of").
 _NEGATION_PHRASE_RE = re.compile(r"\b(instead|rather|refrain(?:s|ed|ing)?)\s+(of|than|from)\b", re.IGNORECASE)
 
-# A word that denies what follows it.
+# A word that denies what follows it. "without" is no negation of a run
+# ("pytest passes without warnings").
 _NEGATION_WORD_RE = re.compile(
-    r"not|never|nor|cannot|[a-z]+n't|avoid(?:s|ed|ing)?|without|skip(?:s|ped|ping)?|instead-of|rather-than"
+    r"not|never|nor|cannot|[a-z]+n't|avoid(?:s|ed|ing)?|skip(?:s|ped|ping)?|instead-of|rather-than"
     r"|refrain(?:s|ed|ing)?-from|forbid(?:s|den)?|prohibit(?:s|ed)?",
     re.IGNORECASE,
 )
 
-# A verb that asks for a runner to be run.
-_RUN_VERB_RE = re.compile(
-    r"(?:re-?)?(?:run|runs|running|ran|execut(?:e|es|ed|ing)|invok(?:e|es|ed|ing)|call(?:s|ed|ing)?"
-    r"|us(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|launch(?:es|ed|ing)?)",
-    re.IGNORECASE,
-)
-
-# A verb that acts on the runner's file rather than running it.
-_FILE_VERB_RE = re.compile(
-    r"modif(?:y|ies|ied|ying)|chang(?:e|es|ed|ing)|edit(?:s|ed|ing)?|touch(?:es|ed|ing)?"
-    r"|updat(?:e|es|ed|ing)|renam(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)"
-    r"|patch(?:es|ed|ing)?|rewrit(?:e|es|ing)|rewritten|refactor(?:s|ed|ing)?|alter(?:s|ed|ing)?"
-    r"|replac(?:e|es|ed|ing)|copy|copies|copied|mov(?:e|es|ed|ing)",
-    re.IGNORECASE,
-)
-
-# Words that, standing between a negation (or a file verb) and what it
-# would govern, show it governs something else: a joined clause ("do not
-# merge until x.sh passes") or a reversed sense ("do not forget to run").
-_CHAIN_BREAKERS = frozenset(
-    "after and because before by fail forget hesitate if neglect omit once since so that then unless until when "
-    "whenever while".split()
-)
-
-# Words after a mention that put the runner's file out of bounds.
-_FILE_STATE_RE = re.compile(
-    r"\b(?:untouched|unchanged|unmodified|off[-\s]limits|out\s+of\s+scope|read[-\s]only)\b", re.IGNORECASE
-)
-
-# Stands for the runner's own mention in a clause's word list.
-_MENTION = "\0runner"
-
-# How many words a negation reaches past ("do not, under any circumstances,
-# run x.sh"), and how many a file verb reaches past ("modify the runner
-# script team/scripts/x.sh").
-_NEGATION_REACH = 5
-_FILE_VERB_REACH = 3
-
-
-def _clause_bounds(text: str, start: int, end: int) -> tuple:
-    """The (start, end) offsets of the clause holding *text[start:end]*."""
-    lo = 0
-    for m in _CLAUSE_BREAK_RE.finditer(text, 0, start):
-        lo = m.end()
-    nxt = _CLAUSE_BREAK_RE.search(text, end)
-    return lo, nxt.start() if nxt else len(text)
-
-
-def _words(text: str) -> list:
-    """*text*'s words, lower-cased, without code-span ticks or punctuation."""
-    text = _NEGATION_PHRASE_RE.sub(r"\1-\2", text)
-    text = text.replace("\u2019", "'")
-    return [w for w in (raw.strip("`'\"()[],").lower() for raw in text.split()) if w]
-
-
-def _negation_governs(words: list) -> bool:
-    """True when a negation in *words* reaches a run verb, a file verb or the mention."""
-    for i, word in enumerate(words):
-        if not _NEGATION_WORD_RE.fullmatch(word):
-            continue
-        for nxt in words[i + 1 : i + 1 + _NEGATION_REACH]:
-            if nxt in _CHAIN_BREAKERS:
-                break
-            if nxt == _MENTION or _RUN_VERB_RE.fullmatch(nxt) or _FILE_VERB_RE.fullmatch(nxt):
-                return True
-    return False
-
-
-def _acts_on_file(words: list) -> bool:
-    """True when *words*, which end at the mention, apply a file verb to it."""
-    for word in reversed(words[-(_FILE_VERB_REACH + 2) : -1]):
-        if word in _CHAIN_BREAKERS or _RUN_VERB_RE.fullmatch(word):
-            return False
-        if _FILE_VERB_RE.fullmatch(word):
-            return True
-    return False
-
-
-def _asks_for_run(text: str, start: int, end: int) -> bool:
-    """True when the runner mention at *text[start:end]* asks for a run.
-
-    The mention's own clause is read. It is not a request when a negation
-    before it reaches a run verb, a file verb or the mention itself ("do
-    not run x.sh", "never x.sh", "do not modify x.sh"), when a file verb
-    acts on it ("edit x.sh"), or when the words after it deny a run or a
-    change ("x.sh must not be run", "x.sh stays untouched"). Any other
-    mention, a bare command included, is a request.
+# The words, besides the command's own words and options, that a line asking
+# only for a run may hold: words about running a suite and how it ends.
+RUN_REQUEST_WORDS = frozenset(
     """
-    lo, hi = _clause_bounds(text, start, end)
-    # A path glued to the front of the mention ("`team/scripts/") is part of it.
-    before = _words(re.sub(r"\S*$", "", text[lo:start])) + [_MENTION]
-    if _negation_governs(before) or _acts_on_file(before):
+    a after all also always and are as at be been before by cleanly clean code command confirm done each ends
+    entire error errors every execute executed exit exits fail failure failures final finally finish finishes
+    finishing from full fully gate gated green i.e if in integration into invoke is it its itself last local
+    locally merge merging must need no of ok on once pass passed passes passing please project project's ran
+    report reports result return returned returns run running runs should status still succeed succeeds
+    successfully suite suites test tests that the then there these they this ticket to trigger triggered unit
+    use used using verify via warnings when whole will with without work zero 0
+    """.split()
+)
+
+# Punctuation around a word of a line: code-span ticks, quotes, brackets and
+# the marks that end a clause. A word that is nothing else ("...") is no word.
+_WORD_PUNCTUATION = "*`'\"()[],.;:!?\u2018\u2019\u201c\u201d"
+
+
+def _line_words(text: str) -> list:
+    """*text*'s words, lower-cased, without the punctuation around them."""
+    text = _NEGATION_PHRASE_RE.sub(r"\1-\2", text).replace("\u2019", "'")
+    return [w for w in (raw.strip(_WORD_PUNCTUATION).lower() for raw in text.split()) if w]
+
+
+def _same_word(word: str) -> str:
+    """*word* with ``_`` read as ``-``, so a hand-typed name matches the command's."""
+    return word.replace("_", "-")
+
+
+def _only_asks_for_run(text: str, template: str) -> bool:
+    """True when the whole of *text* asks for a run of *template* and says nothing else.
+
+    It holds no negation, and each of its words is a word of the command
+    (whole, or its last path part), an option (it begins with ``-``), or a
+    word of ``RUN_REQUEST_WORDS``; a mark with no word in it, such as
+    ``...``, is passed over. A line that says anything more stays as
+    written, also when part of it asks for a run.
+    """
+    words = _line_words(text)
+    if any(_NEGATION_WORD_RE.fullmatch(w) for w in words):
         return False
-    after = text[end:hi]
-    return not (_negation_governs(_words(after)) or _FILE_STATE_RE.search(after))
+    command = set()
+    for word in _normalize(template).lower().split():
+        command.update({_same_word(word), _same_word(word.rsplit("/", 1)[-1])})
+    return all(
+        w.startswith("-")
+        or w in RUN_REQUEST_WORDS
+        or _same_word(w) in command
+        or _same_word(w.rsplit("/", 1)[-1]) in command
+        for w in words
+    )
 
 
 @dataclass(frozen=True)

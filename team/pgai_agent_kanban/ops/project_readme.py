@@ -392,7 +392,7 @@ def _flag_text(cfg_file: pathlib.Path) -> str:
     if not cfg_file.is_file():
         raise ReadmeCheckError(f"cannot read {cfg_file}: no such file; {_FLAG_KEY} was not set")
     try:
-        return cfg_file.read_text(encoding="utf-8")
+        return ini.read_text_as_written(cfg_file)
     except (OSError, UnicodeDecodeError) as exc:
         raise ReadmeCheckError(f"cannot read {cfg_file}: {exc}; {_FLAG_KEY} was not set") from exc
 

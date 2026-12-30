@@ -211,10 +211,11 @@ pre-filtered before the classification/emitter check runs (see
      bare one-shot dispatcher (e.g. a test-harness shim that emulates a
      real CLI, such as the fake ``crontab`` seam in the gated runners).
   2. The exit's nearby backward window (the same ``_WINDOW_LINES`` window
-     used for the classification/emitter check) names "usage" -- a call to
-     a ``*_usage`` helper, or a printed "Usage:" banner / "run with --help"
-     pointer -- covering the required-flag validations that sit just after
-     the parsing loop rather than inside its ``case`` body.
+     used for the classification/emitter check) holds a usage guard -- a
+     call of a ``*_usage`` helper, a printed "Usage:" banner or a pointer
+     to ``--help`` -- covering the required-flag validations that sit just
+     after the parsing loop rather than inside its ``case`` body. The word
+     "usage" in a message ("disk usage is too high") is not a guard.
 
 Separately, an ``exit N`` inside the body of a printed heredoc -- ``cat
 <<DELIM`` whose output goes to the terminal or into a variable, never to a
@@ -430,15 +431,18 @@ def _bash_keyword_in_command_position(code: str, match_start: int) -> bool:
     return last_word in _BASH_COMMAND_PRECEDING_WORDS
 
 
-# A "usage" reference in the window: a call to a *_usage helper (commonly
-# underscore-prefixed/compound, e.g. `_ship_rc_usage`, so no LEFT word
-# boundary is required -- only a following non-letter guards against
-# matching a longer word that merely contains "usage" as a substring), a
-# printed "Usage:" banner, or a "run with --help" pointer. Excludes the
-# function's own DEFINITION line (bash: `name_usage() { ... }`; python:
-# `def usage(...`) so a definition sitting inside a later exit's window is
-# not mistaken for a guard call.
-_USAGE_WORD_RE = re.compile(r"usage(?![a-z])", re.IGNORECASE)
+# A "usage" guard in the window takes one of three forms: a call of a
+# *_usage helper (commonly underscore-prefixed/compound, e.g.
+# `_ship_rc_usage`) -- in bash a word ending in "usage" in command position,
+# in Python a name ending in "usage" called with `(`; a printed "Usage:"
+# banner, the word opening a line or a string; or a pointer to `--help`.
+# The word "usage" in a message ("the provider usage limit is reached") is
+# none of them. Excludes the function's own DEFINITION line (bash:
+# `name_usage() { ... }`; python: `def usage(...`) so a definition sitting
+# inside a later exit's window is not mistaken for a guard call.
+_USAGE_HELPER_WORD_RE = re.compile(r"\w*usage(?![\w:])", re.IGNORECASE)
+_USAGE_HELPER_CALL_RE = re.compile(r"\w*usage\s*\(", re.IGNORECASE)
+_USAGE_BANNER_OR_HELP_RE = re.compile(r"(?:^|[\"'])\s*usage:|--help\b", re.IGNORECASE)
 _BASH_USAGE_DEFINITION_RE = re.compile(r"\b\w*usage\w*\s*\(\)", re.IGNORECASE)
 _PYTHON_USAGE_DEFINITION_RE = re.compile(r"\bdef\s+\w*usage\w*\s*\(", re.IGNORECASE)
 
@@ -829,8 +833,17 @@ class _Finding:
 # ---------------------------------------------------------------------------
 
 
+# The characters that end a bash word: a `#` right after one of them (or at
+# the start of the line) starts a comment; any other `#` (`$#`, `${#a[@]}`,
+# `${v#prefix}`) is part of a word.
+_BASH_WORD_BREAK_CHARS = frozenset(" \t|&;()<>")
+
+
 def _strip_bash_comment(line: str) -> str:
-    """Return *line* with any unquoted, unescaped trailing '#...' comment removed."""
+    """Return *line* with any unquoted, unescaped trailing '#...' comment removed.
+
+    As in bash, a ``#`` starts a comment only at the start of a word.
+    """
     in_single = False
     in_double = False
     i = 0
@@ -848,7 +861,7 @@ def _strip_bash_comment(line: str) -> str:
             in_double = not in_double
             i += 1
             continue
-        if c == "#" and not in_single and not in_double:
+        if c == "#" and not in_single and not in_double and (i == 0 or line[i - 1] in _BASH_WORD_BREAK_CHARS):
             return line[:i]
         i += 1
     return line
@@ -978,16 +991,20 @@ def _line_in_ranges(index: int, ranges: list[tuple[int, int]]) -> bool:
 def _window_has_usage_guard(
     window_lines: list[str], strip_code: Callable[[str], str], definition_re: re.Pattern
 ) -> bool:
-    """True when *window_lines* names "usage" as a guard for the exit under
-    inspection (a ``*_usage`` helper call, a "Usage:" banner, or a "run with
-    --help" pointer) -- excluding the helper's own DEFINITION line, which is
+    """True when *window_lines* hold a usage guard for the exit under
+    inspection (a ``*_usage`` helper call, a "Usage:" banner, or a pointer
+    to ``--help``) -- excluding the helper's own DEFINITION line, which is
     not itself a guard for whatever exit happens to fall within its
-    window."""
+    window. The word "usage" in a message is not a guard."""
     for line in window_lines:
         code = strip_code(line)
         if definition_re.search(code):
             continue
-        if _USAGE_WORD_RE.search(code):
+        if _USAGE_BANNER_OR_HELP_RE.search(code) or _USAGE_HELPER_CALL_RE.search(code):
+            return True
+        if any(
+            _bash_keyword_in_command_position(code, m.start()) for m in _USAGE_HELPER_WORD_RE.finditer(code)
+        ):
             return True
     return False
 

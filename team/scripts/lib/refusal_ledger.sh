@@ -33,17 +33,20 @@
 #       REPLACES the named project's ledger with exactly this one record
 #       (overwrite, not append -- a second call replaces the first).
 #       Returns 0 on success, non-zero (with a diagnostic on stderr) on
-#       failure (project unresolvable, kanban root unresolvable, KANBAN_ROOT
-#       does not exist as a directory, or the write itself failed). This is
+#       failure (project unresolvable, kanban root unresolvable -- neither
+#       KANBAN_ROOT nor PGAI_AGENT_KANBAN_ROOT_PATH set -- the root does not
+#       exist as a directory, or the write itself failed). This is
 #       the RAW api -- it fails loud, which is what a caller that WANTS to
 #       know whether the record landed should use.
 #
 #       Returns 3 (REFUSAL_LEDGER_UNREGISTERED_RC), with one
 #       "refusal_ledger: ..." narration line on stderr, when
-#       $KANBAN_ROOT/projects.cfg exists and does not register <project>:
+#       <kanban_root>/projects.cfg exists and does not register <project>:
 #       nothing is written and projects/<project>/ is never created for a
 #       name the registry does not know. A root with no projects.cfg at all
-#       records as before. The check is the Python module's own (its
+#       records for a <project> whose projects/<project>/ folder exists and
+#       refuses the same way for one whose folder does not, so a mistyped
+#       --project creates no folder. The check is the Python module's own (its
 #       'record --kanban-root' path), so both bindings refuse the same names.
 #
 #       The written record's context field (install|test) is stamped by
@@ -54,27 +57,28 @@
 #       PYTEST_CURRENT_TEST (set or absent) and stamps from that, so bash
 #       and Python callers of the same underlying refusal always agree.
 #
-#       Deliberately never creates KANBAN_ROOT itself: a refusal recorded
-#       from a guard that fires precisely because KANBAN_ROOT is absent
+#       Deliberately never creates the kanban root itself: a refusal recorded
+#       from a guard that fires precisely because the root is absent
 #       must not fabricate the very directory the guard is refusing on.
-#       Directories BENEATH an already-existing KANBAN_ROOT (projects/,
-#       projects/<name>/) are still created normally -- only the root is
-#       guarded.
+#       Directories BENEATH an already-existing root (projects/,
+#       projects/<name>/) are still created for a project the root's
+#       projects.cfg registers -- only the root itself is guarded here.
 #
 #   refusal_ledger_record_best_effort <error> <message> <remedy> <project> <surface>
 #       The safe entry point team/scripts/lib/error_contract.sh's
 #       pgai_emit_error_contract calls. NEVER fails and never prints to
 #       stdout -- recording is diagnostics, not a gate (team/SOP-core.md
 #       "Gates and Refusals"). It prints to stderr in exactly one case: a
-#       <project> the root's projects.cfg does not register, where the
-#       one-line "refusal_ledger: ..." narration from refusal_ledger_record
-#       is passed through so the skipped record is visible. Two cases are a
+#       <project> the root does not vouch for (refusal_ledger_record's
+#       return 3 above), where the one-line "refusal_ledger: ..." narration
+#       from refusal_ledger_record is passed through so the skipped record
+#       is visible. Two cases are a
 #       deliberate, silent no-op rather than an error:
 #         - <project> is empty (no explicit project and no ambient
 #           PGAI_PROJECT_NAME) -- a refusal raised with no project in scope
 #           goes NOWHERE rather than guessing which project's directory to
 #           write into.
-#         - anything downstream fails (KANBAN_ROOT unresolvable, the
+#         - anything downstream fails (the kanban root unresolvable, the
 #           project directory cannot be created, the write itself fails) --
 #           swallowed entirely; the caller's own refusal is never affected.
 #       Always returns 0, the unregistered-project case included.
@@ -118,7 +122,7 @@ _REFUSAL_LEDGER_SH_DIR="${BASH_SOURCE[0]%/*}"
 source "${_REFUSAL_LEDGER_SH_DIR}/path_builtins.sh"
 path_abs_dir_into _REFUSAL_LEDGER_SH_DIR "${BASH_SOURCE[0]}"
 
-# Exit status refusal_ledger_record returns when $KANBAN_ROOT/projects.cfg
+# Exit status refusal_ledger_record returns when <kanban_root>/projects.cfg
 # does not register the project -- the Python module's
 # EXIT_UNREGISTERED_PROJECT, passed straight through pp_run_ops.
 REFUSAL_LEDGER_UNREGISTERED_RC=3
@@ -155,26 +159,32 @@ refusal_ledger_record() {
     local ledger_path
     ledger_path="$(refusal_ledger_path "$project")" || return 1
 
+    # The root refusal_ledger_path resolved: KANBAN_ROOT, else
+    # PGAI_AGENT_KANBAN_ROOT_PATH (_pp_kanban_root's order).
+    local kanban_root
+    kanban_root="$(_pp_kanban_root)" || return 1
+
     # Never fabricate the kanban root as a side effect of recording a
-    # refusal. refusal_ledger_path (above) already required KANBAN_ROOT to
-    # be set to get this far, so this checks only whether the path it named
+    # refusal. refusal_ledger_path (above) already required a root to be
+    # set to get this far, so this checks only whether the path it named
     # actually exists on disk -- a refusal whose entire subject is "this
     # directory does not exist" must leave the filesystem exactly as it
     # found it. Directories beneath an existing root (projects/<name>/) are
     # still created by the Python writer below; only the root itself is
     # guarded here.
-    if [[ ! -d "${KANBAN_ROOT}" ]]; then
-        echo "refusal_ledger: KANBAN_ROOT does not exist or is not a directory: ${KANBAN_ROOT} -- refusing to create it as a side effect of recording a refusal" >&2
+    if [[ ! -d "${kanban_root}" ]]; then
+        echo "refusal_ledger: the kanban root does not exist or is not a directory: ${kanban_root} -- refusing to create it as a side effect of recording a refusal" >&2
         return 1
     fi
 
     # CENSUS CLASS CONVERT (docs/blocking-site-census.md): --kanban-root
     # makes the Python writer refuse a project the root's projects.cfg does
-    # not register -- it narrates one line on stderr and returns
+    # not register, or, with no projects.cfg, one with no projects/<name>/
+    # folder -- it narrates one line on stderr and returns
     # REFUSAL_LEDGER_UNREGISTERED_RC, writing nothing. A skipped diagnostic
     # write, never a stop: the best-effort caller below stays status-neutral.
     # CENSUS-ANCHOR: refusal-ledger-unregistered-project-02
-    pp_run_ops pgai_agent_kanban.lib.refusal_ledger record --kanban-root "${KANBAN_ROOT}" \
+    pp_run_ops pgai_agent_kanban.lib.refusal_ledger record --kanban-root "${kanban_root}" \
         "$ledger_path" "$project" "$error" "$message" "$remedy" "$surface" >/dev/null
 }
 

@@ -40,11 +40,15 @@ A task that reached the zero-progress ceiling is classified
 ``provider_refusal`` rather than ``zero_progress`` when its latest
 dispatch shows the provider never really ran it: the dispatch span (the
 "dispatched" to "returned" ledger timestamps) is under ``--min-span``
-seconds (default 60), or the last 50 lines of that dispatch's batch-log
-span class as ``refusal`` or ``billing`` against the provider-error
-signature table (``pgai_agent_kanban.lib.provider_signatures``: an
-authentication, model-not-found, usage-limit or quota signature). Anything
-else is ``zero_progress``.
+seconds (default 60), or the provider's own error lines among the last 50
+lines of that dispatch's batch-log span class as ``refusal`` or ``billing``
+against the provider-error signature table
+(``pgai_agent_kanban.lib.provider_signatures``: an authentication,
+forbidden, model-not-found, usage-limit or quota signature). Only those
+lines are classed (``provider_signatures.provider_lines``, the selection
+``agent_block_provider_lines`` makes in bash): the agent's own text in the
+span never decides the class, so a refusal word in it is not a refusal and
+does not hide a transient provider line. Anything else is ``zero_progress``.
 
 The dispatch ledger is ``<task_dir>/logs/dispatch.jsonl`` (written by the
 wake around each provider run; see overwatch_protocol.sh's
@@ -313,7 +317,7 @@ def signature_class(text: str) -> str | None:
 
 def refusal_signature(text: str) -> str | None:
     """The label of the first refusal or billing signature, in table order,
-    found in *text* (``auth``, ``model_not_found``, ``usage_limit``)."""
+    found in *text* (``auth``, ``model_not_found``, ``forbidden``, ``usage_limit``)."""
     match = provider_signatures.first_match(text, REFUSAL_CLASSES)
     return match.label if match is not None else None
 
@@ -341,16 +345,17 @@ def classify_zero_progress(
 ) -> ZeroProgressVerdict:
     """Classify a zero-progress block as ``provider_refusal`` or ``zero_progress``.
 
-    The tail searched is the latest dispatch's batch-log span. A task with
-    no usable ledger has neither a span nor a tail to read, so it is
-    ``zero_progress`` — another log (the current wake's, say) is not this
-    task's evidence.
+    The tail searched is the latest dispatch's batch-log span, and only the
+    provider's own error lines in it are classed
+    (``provider_signatures.provider_lines``). A task with no usable ledger
+    has neither a span nor a tail to read, so it is ``zero_progress`` —
+    another log (the current wake's, say) is not this task's evidence.
     """
     dispatch = latest_dispatch(task_dir)
     span = dispatch.span_seconds if dispatch is not None else None
-    tail = dispatch_tail(dispatch) if dispatch is not None else ""
+    lines = provider_signatures.provider_lines(dispatch_tail(dispatch)) if dispatch is not None else ""
     try:
-        signature = refusal_signature(tail) if signature_class(tail) in REFUSAL_CLASSES else None
+        signature = refusal_signature(lines) if signature_class(lines) in REFUSAL_CLASSES else None
     except provider_signatures.SignatureTableError as exc:
         # Best-effort like every subcommand here: the block is still written,
         # and the unreadable table is reported on stderr, naming its path.

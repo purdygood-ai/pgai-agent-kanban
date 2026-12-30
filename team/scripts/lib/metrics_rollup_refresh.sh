@@ -28,6 +28,8 @@
 #      rollup and it will already include this task. Return 0 silently.
 #   3. Present: re-run the aggregator for that version so the rollup is
 #      recomputed from every tokens.json now on disk, this task's included.
+#      A task the rollup counted whose folder was purged since stays
+#      counted from the rollup's own saved "task_figures".
 #      The existing rollup's own "workflow_type" is read and passed back
 #      through --workflow-type so a document-workflow rollup is not flipped
 #      to the aggregator's "release" default by the refresh.

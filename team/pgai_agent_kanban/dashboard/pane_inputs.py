@@ -25,7 +25,10 @@ the Python twins of those resolvers and no child process:
 folders holding them, a glob matching no hidden name, ``**`` listing a
 folder and everything below it without descending a symlinked folder, and
 a path counted only while it exists.  Which paths are listed is the
-contract; their order (set order, names sorted by code point) is not.
+contract; their order (set order, names sorted by code point) is not.  One
+Control member is left out: the wake stop file and its folder when they
+sit outside the kanban root (and the old place under the temp root), which
+no board column shows.
 Other kinds are not listed here (:class:`ValueError`).
 """
 

@@ -23,9 +23,32 @@ Environment:
                                          (canonical var).
 
 Output:
-    stdout — one line per fired job:
-        <ISO timestamp> fired (minute=<NN>): <command>
-    stderr — startup info, parse errors (prefixed with ERROR), shutdown notice.
+    Every line the scheduler writes goes to stderr; --help alone prints to
+    stdout. On stderr:
+      - one heartbeat line per fired job:
+            <ISO timestamp> fired (minute=<NN>): <command>
+      - startup info, parse errors (prefixed with ERROR), one WARNING line
+        per pseudocron.env value holding shell expansion syntax that is used
+        as written, shutdown notice.
+
+One scheduler per kanban root:
+    Before it reads pseudocron.cfg or pseudocron.env, the scheduler takes
+    the lock <kanban root>/locks/scheduler/pseudocron.lock (holder
+    pseudocron, its pid, op pseudocron-scheduler, task none) and holds it
+    for as long as it runs. A second start for the same root finds it held,
+    prints a pseudocron.already_running error naming the lock and the
+    holder's pid, and exits 3 having loaded and fired nothing. The flock is
+    on a descriptor jobs do not inherit, so the kernel drops it when the
+    scheduler ends however it ends: a lock left by a dead scheduler never
+    refuses a start. Schedulers of different roots hold different locks.
+    scripts/release-locks.sh lists the lock with its holder.
+
+Exit codes:
+    0  stopped by SIGINT or SIGTERM
+    1  the kanban root is unresolved, the config file is missing, or the
+       lock could not be taken (pseudocron.lock_unavailable)
+    3  another scheduler already runs for this kanban root
+       (pseudocron.already_running)
 
 Jobs:
     Each fired job runs as ``bash -c <command>`` in a session of its own
@@ -144,6 +167,67 @@ def crontab_text(jobs: list[tuple[int, str]], root: str) -> str:
     )
 
 
+# One env-file assignment: optional 'export ', then NAME=VALUE.
+_ENV_ASSIGNMENT = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+
+# The shell forms the start-time check flags, as the WARNING text names them.
+_SHELL_FORMS = "$NAME, $1, $$, ${...}, $(...), a backquote or a leading ~/"
+
+# A character after '$' that makes a shell expand it: a name, a digit, '$', '{' or '('.
+_EXPANDING_AFTER_DOLLAR = re.compile(r"[A-Za-z0-9_${(]")
+
+
+def _shell_would_expand(value):
+    """Return True when a shell would expand something in ``NAME=value``.
+
+    Read as a shell reads an assignment's value: a ``$`` followed by a name,
+    a digit, ``$``, ``{`` or ``(``; a backquote; or a leading ``~`` followed
+    by ``/`` or the end of the value. A single-quoted span is literal (a
+    ``'`` inside double quotes is an ordinary character, and an unclosed
+    single quote runs to the end of the value), and a backslash outside
+    single quotes keeps the character after it literal, so ``a\\$b`` is
+    not flagged.
+    """
+    if value == "~" or value.startswith("~/"):
+        return True
+    quote = ""
+    escaped = False
+    for index, char in enumerate(value):
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            continue
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+        elif char == "'" and not quote:
+            quote = "'"
+        elif char == '"':
+            quote = "" if quote == '"' else '"'
+        elif char == "`":
+            return True
+        elif char == "$" and _EXPANDING_AFTER_DOLLAR.match(value, index + 1):
+            return True
+    return False
+
+
+def _env_assignments(text):
+    """Yield ``(lineno, name, raw_value)`` for each assignment line in env text.
+
+    Blank lines, comment lines and lines of any other shape are skipped.
+    *raw_value* is everything after the ``=``, quotes included.
+    """
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _ENV_ASSIGNMENT.match(line)
+        if m:
+            yield lineno, m.group(1), m.group(2)
+
+
 def parse_env(text, source="pseudocron.env"):
     """Parse pseudocron env text into a dict of NAME -> VALUE pairs.
 
@@ -154,7 +238,10 @@ def parse_env(text, source="pseudocron.env"):
         blank lines
 
     Quoted values (single or double) have their outer quotes stripped so
-    that spaces inside are preserved.  No shell expansion is performed.
+    that spaces inside are preserved.  No shell expansion is performed: a
+    value holding ``$NAME`` or ``$(...)`` is returned as written.
+    ``unexpanded_values`` names the variables where that differs from
+    what a shell would do.
 
     Args:
         text (str): Contents of the env file.
@@ -164,21 +251,47 @@ def parse_env(text, source="pseudocron.env"):
         dict: {name: value}
     """
     env = {}
-    # Pattern matches optional 'export ', NAME=VALUE with optional quoting.
-    pattern = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        m = pattern.match(line)
-        if not m:
-            continue
-        name, value = m.group(1), m.group(2)
+    for _lineno, name, value in _env_assignments(text):
         # Strip matching outer quotes (single or double).
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
             value = value[1:-1]
         env[name] = value
     return env
+
+
+def unexpanded_values(text):
+    """List the env assignments whose value a shell would expand but pseudocron does not.
+
+    A value is listed when, outside any single-quoted span, it holds a
+    ``$`` followed by a name, a digit, ``$``, ``{`` or ``(`` (``$NAME``,
+    ``$1``, ``$$``, ``${...}``, ``$(...)``) or a backquote, or when it
+    begins with ``~`` followed by ``/`` or the end of the value. A
+    single-quoted span is literal in a shell too, so ``'$literal'`` is not
+    listed, and neither is a ``$`` or backquote behind a backslash
+    (``a\\$b``). Nothing is changed: ``parse_env`` still returns these
+    values as written.
+
+    Args:
+        text (str): Contents of the env file.
+
+    Returns:
+        list of (int, str): ``(line number, variable name)`` pairs, in file order.
+    """
+    return [
+        (lineno, name)
+        for lineno, name, value in _env_assignments(text)
+        if _shell_would_expand(value)
+    ]
+
+
+def unexpanded_value_warning(source, lineno, name):
+    """The stderr line naming one env value that is used as written, not expanded."""
+    return (
+        f"WARNING {_ts()} {source} line {lineno}: {name} holds shell expansion syntax"
+        f" ({_SHELL_FORMS}); pseudocron does not expand it, so every job"
+        f" gets the value as written. Remedy: write the literal value on line {lineno} of {source}"
+        f" (expand it once in a shell and paste the result)."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +367,80 @@ def spawn_job(command, env, cwd):
     )
 
 
+#: Exit status of a start refused because another scheduler holds this root's lock.
+EXIT_ALREADY_RUNNING = 3
+
+
+def take_scheduler_lock(root):
+    """Take this kanban root's scheduler lock, or refuse the start and exit.
+
+    The lock is ``<root>/locks/scheduler/pseudocron.lock``
+    (``ops.locks.scheduler_lock_path``), taken without waiting through
+    ``ops.locks.acquire_lock``: the record names holder ``pseudocron``, this
+    process's pid, op ``pseudocron-scheduler`` and task ``none``, and the
+    flock lives on a descriptor child processes do not inherit, so it ends
+    with this process. A dead scheduler's flock is already gone, so its
+    leftover record never refuses a start.
+
+    Args:
+        root (str): The resolved kanban root.
+
+    Returns:
+        HeldLock: The held lock; keep it for the scheduler's whole life.
+
+    Exits:
+        3 when another process holds the lock, 1 when the lock cannot be
+        taken at all; each prints a dual-channel error to stderr first.
+    """
+    from pgai_agent_kanban.lib.error_contract import emit_error_contract, shell_quote
+    from pgai_agent_kanban.ops.errors import IoError
+    from pgai_agent_kanban.ops.locks import LockContended, acquire_lock, lock_file_verdict, scheduler_lock_path
+    from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command
+
+    lock = scheduler_lock_path(root)
+    try:
+        return acquire_lock(lock, holder="pseudocron", pid=os.getpid(), op="pseudocron-scheduler", task="none")
+    except LockContended as exc:
+        pid = exc.pid or "unknown"
+        listing = installed_script_command(root, "release-locks.sh")
+        message = (
+            f"pseudocron.py refused to start: another scheduler already runs for kanban root {root}; "
+            f"its lock {lock} is held by pid {pid} ({exc.describe()}). One scheduler runs per kanban root, "
+            "so this start loaded no schedule and fired no job."
+        )
+        if pid.isdigit() and lock_file_verdict(lock, exc.record) == "held":
+            remedy = (
+                f"Leave the running scheduler (pid {pid}) in place, or stop it first with: kill {pid} "
+                f"-- then start pseudocron.py again. List the lock and its holder with: {listing}"
+            )
+        else:
+            remedy = (
+                f"The holder is not a process this host can see (another pid namespace, such as the kanban "
+                f"container). List the lock and its holder with: {listing}"
+            )
+        # BLOCK-WORTHY (docs/blocking-site-census.md): a second scheduler for
+        # one kanban root fires every job twice -- two wakes per agent each
+        # minute -- so the start is refused before anything is loaded.
+        # CENSUS-ANCHOR: pseudocron-already-running-01
+        emit_error_contract("pseudocron.already_running", message, remedy)
+        sys.exit(EXIT_ALREADY_RUNNING)
+    except IoError as exc:
+        message = (
+            f"pseudocron.py refused to start: it could not take its single-instance lock {lock} ({exc}). "
+            "Without the lock a second scheduler for this root could not be refused, so this start loaded "
+            "no schedule and fired no job."
+        )
+        remedy = (
+            f"ls -ld {shell_quote(str(lock.parent.parent))} {shell_quote(str(lock.parent))} -- make the lock "
+            "folder writable by the user that runs pseudocron.py (id -un names it), then start pseudocron.py again."
+        )
+        # BLOCK-WORTHY (docs/blocking-site-census.md): without the lock the
+        # one-scheduler rule cannot be kept, and jobs could fire twice.
+        # CENSUS-ANCHOR: pseudocron-lock-unavailable-01
+        emit_error_contract("pseudocron.lock_unavailable", message, remedy)
+        sys.exit(1)
+
+
 def _shutdown(signum, frame):  # noqa: ARG001
     print(f"pseudocron shutting down (signal {signum})", file=sys.stderr)
     sys.exit(0)
@@ -267,10 +454,12 @@ def _shutdown(signum, frame):  # noqa: ARG001
 def main():
     """Run the pseudocron scheduler in the foreground until SIGINT or SIGTERM.
 
-    Reads ``pseudocron.cfg`` (and the optional ``pseudocron.env``) from the
-    kanban root and fires each job on its schedule. ``--help``/``-h`` prints
-    usage and exits 0 before anything is read. Exit codes: 0 on a clean stop
-    by signal; 1 the kanban root is unresolved or the config file is missing.
+    Takes the kanban root's scheduler lock (:func:`take_scheduler_lock`),
+    then reads ``pseudocron.cfg`` (and the optional ``pseudocron.env``) from
+    the kanban root and fires each job on its schedule. ``--help``/``-h``
+    prints usage and exits 0 before anything is read. Exit codes: 0 on a
+    clean stop by signal; 1 the kanban root is unresolved, the config file is
+    missing or the lock cannot be taken; 3 another scheduler holds the lock.
     """
     # Argument parsing runs before anything else: --help/-h must exit 0
     # without loading the config file or installing signal handlers, so an
@@ -287,6 +476,27 @@ def main():
         print(f"ERROR pseudocron: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    # One scheduler per kanban root: the lock is taken before the schedule
+    # or the environment is read, so a refused second start loads nothing
+    # and fires nothing. It is released on every exit path below; a kill
+    # that skips them still drops the flock with the process.
+    scheduler_lock = take_scheduler_lock(root)
+    try:
+        # The stop handlers go in before the first "pseudocron starting" line,
+        # so a SIGINT or SIGTERM sent once that line is seen always takes the
+        # clean exit that releases the lock and removes its file.
+        signal.signal(signal.SIGINT, _shutdown)
+        signal.signal(signal.SIGTERM, _shutdown)
+        _run_scheduler(root)
+    finally:
+        scheduler_lock.release()
+
+
+def _run_scheduler(root):
+    """Load the schedule and environment of *root* and fire jobs until a signal stops it.
+
+    The SIGINT/SIGTERM handlers (:func:`_shutdown`) are installed by :func:`main` before this runs.
+    """
     cfg_path = os.path.join(root, "pseudocron.cfg")
     env_path = os.path.join(root, "pseudocron.env")
 
@@ -314,20 +524,21 @@ def main():
             env_text = fh.read()
         extra_env = parse_env(env_text, source=env_path)
         child_env.update(extra_env)
+        flagged = unexpanded_values(env_text)
         print(
-            f"pseudocron starting: {len(extra_env)} vars loaded from {env_path}",
+            f"pseudocron starting: {len(extra_env)} vars loaded from {env_path},"
+            f" {len(flagged)} flagged as not expanded",
             file=sys.stderr,
         )
+        # One line per flagged variable; the values are still passed unchanged.
+        for lineno, name in flagged:
+            print(unexpanded_value_warning(env_path, lineno, name), file=sys.stderr)
     except FileNotFoundError:
         print(
             f"pseudocron starting: env file not found ({env_path});"
             " jobs run with the scheduler's own environment and nothing laid over it",
             file=sys.stderr,
         )
-
-    # Register signal handlers.
-    signal.signal(signal.SIGINT, _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
 
     # Main loop.
     while True:

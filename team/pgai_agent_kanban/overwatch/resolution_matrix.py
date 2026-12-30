@@ -109,11 +109,14 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.cm.approval_gate import gate_retired  # noqa: E402
 from pgai_agent_kanban.cm.ship_policy_report_inputs import all_findings  # noqa: E402
 from pgai_agent_kanban.reports.tester_report import TesterReport, parse_report  # noqa: E402
-from pgai_agent_kanban.lib import ini, project_cfg  # noqa: E402
+from pgai_agent_kanban.lib import project_cfg  # noqa: E402
 from pgai_agent_kanban.lib.branch_prefix import release_tag_name  # noqa: E402
 from pgai_agent_kanban.lib.dataclass_records import from_known_fields  # noqa: E402
+from pgai_agent_kanban.lib.ledger_filename_contract import NUMBER_FIELD as _BUG_NUMBER_FIELD  # noqa: E402
+from pgai_agent_kanban.lib.task_id_shape import TASK_SEQUENCE_FIELD  # noqa: E402
 from pgai_agent_kanban.ops.errors import ContractError  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -413,7 +416,8 @@ class BlockEvidence:
                                "ai_main"), used as the lineage walk's
                                boundary.
         project_tasks_dir:      Path to projects/<name>/tasks, globbed for
-                               HUMAN-APPROVE-<version>-* (approval_gate_present).
+                               HUMAN-APPROVE-<version>-*; a gate that is not
+                               retired is approval_gate_present.
         attempt:                Explicit override for the attempt number.
                                Takes precedence over reading it from
                                release_state_path.
@@ -670,9 +674,10 @@ def load_trigger_rows(
     """Load the matrix file's ``triggers`` list, keyed by trigger number.
 
     The file is found exactly as :func:`load_matrix` finds it. A file with
-    no ``triggers`` key yields ``{}``: every CM trigger HALT then takes the
-    fact matrix path it took before trigger rows existed, and none is
-    cleared. A file that cannot be read or parsed raises MatrixError as
+    no ``triggers`` key yields ``{}``: every numbered CM trigger HALT then
+    takes the fact matrix path it took before trigger rows existed, and none
+    is cleared (a CM HALT naming no trigger is still handled like trigger 4
+    by the resolution stage). A file that cannot be read or parsed raises MatrixError as
     load_matrix does.
 
     Raises:
@@ -850,13 +855,26 @@ def find_regression_source_finding(findings: list, cargo_ids) -> tuple | None:
 # (config-style names such as "last_run_ai_main"). Order matters only
 # for the BUG-id alternative, which must be tried before the bare
 # _BUG_ID_ONLY_RE so a trailing slug is captured as part of one token.
+# A BUG id's number is the ledger number field, read whole: a five-digit
+# BUG-NNNN is never read as its first four digits and a stray digit.
 _IDENTIFIER_RE = re.compile(
-    r"BUG-\d{4}(?:-[A-Za-z0-9._-]+)?"
+    rf"BUG-{_BUG_NUMBER_FIELD}(?![0-9])(?:-[A-Za-z0-9._-]+)?"
     r"|v\d+\.\d+\.\d+"
     r"|[A-Za-z][A-Za-z0-9_.-]*/[A-Za-z0-9_./-]+"
     r"|[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+"
 )
-_BUG_ID_ONLY_RE = re.compile(r"BUG-\d{4}")
+_BUG_ID_ONLY_RE = re.compile(rf"BUG-{_BUG_NUMBER_FIELD}(?![0-9])")
+_VERSION_ONLY_RE = re.compile(r"v\d+\.\d+\.\d+")
+
+# What may sit beside an identifier for the declaration to name it whole.
+# Nothing that continues a token may touch it on the left; a version may
+# follow a "/" (rc/v1.0.1 names v1.0.1). On the right, no token character
+# and no "." that is followed by one (a full stop ends a sentence; .0
+# lengthens a version); a bare BUG id may be followed by "-" and its slug.
+_WHOLE_LEFT = r"(?<![A-Za-z0-9_./-])"
+_WHOLE_LEFT_VERSION = r"(?<![A-Za-z0-9_.-])"
+_WHOLE_RIGHT = r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
+_WHOLE_RIGHT_BUG_ID = r"(?![A-Za-z0-9_/]|\.[A-Za-z0-9_])"
 
 
 def extract_identifiers(*texts: str | None) -> list:
@@ -866,7 +884,7 @@ def extract_identifiers(*texts: str | None) -> list:
 
     This is the vocabulary intent_entry_fully_explains() is built on: an
     INTENT.md entry only counts as explaining a block when every one of
-    these exact tokens is reproduced verbatim in its declaration text —
+    these exact tokens is named whole in its declaration text —
     never a generic keyword or thematic match (Lane B's match test: the
     finding's evidence is fully explained by the declaration — a partial
     or thematic resemblance is not a match). Requiring exact reproduction of specific,
@@ -880,15 +898,30 @@ def extract_identifiers(*texts: str | None) -> list:
         if not text:
             continue
         for match in _IDENTIFIER_RE.finditer(text):
-            token = match.group(0)
+            # A full stop that ends the sentence is not part of the name.
+            token = match.group(0).rstrip(".")
             if token not in seen:
                 seen.append(token)
     return seen
 
 
+def _names_whole(declaration: str, token: str) -> bool:
+    """True when *declaration* names *token* whole, not inside a longer one.
+
+    v1.0.10 does not name v1.0.1, a BUG id with one more digit does not
+    name the shorter one, and feature/foo-bar does not name feature/foo. A
+    version inside a branch name (rc/v1.0.1 names v1.0.1) and a BUG id
+    followed by "-" and its slug do; so does a token followed by a comma or
+    a full stop.
+    """
+    left = _WHOLE_LEFT_VERSION if _VERSION_ONLY_RE.fullmatch(token) else _WHOLE_LEFT
+    right = _WHOLE_RIGHT_BUG_ID if _BUG_ID_ONLY_RE.fullmatch(token) else _WHOLE_RIGHT
+    return re.search(left + re.escape(token) + right, declaration) is not None
+
+
 def intent_entry_fully_explains(declaration: str, identifiers: list) -> bool:
-    """True when *declaration* verbatim-reproduces every token in
-    *identifiers* — the Lane B match test.
+    """True when *declaration* names every token in *identifiers* whole —
+    the Lane B match test (see :func:`_names_whole` for what "whole" means).
 
     False when *identifiers* is empty: an entry cannot "fully explain" a
     block with no extractable identifying evidence, so an empty identifier
@@ -897,7 +930,7 @@ def intent_entry_fully_explains(declaration: str, identifiers: list) -> bool:
     """
     if not identifiers:
         return False
-    return all(token in declaration for token in identifiers)
+    return all(_names_whole(declaration, token) for token in identifiers)
 
 
 def find_lane_b_declaration(identifiers: list, declarations: list) -> int | None:
@@ -1067,42 +1100,17 @@ def _cfg_key_chain(kanban_root: str, project_root: str | None, section: str, key
     return "", ""
 
 
-def _ini_parse_error(cfg_path: str) -> Exception | None:
-    """Return the :func:`ini.load` error for *cfg_path*, or None when it parses.
-
-    None as well when the file is absent. The tier walk reads line by line
-    and answers even from a file ``configparser`` refuses (a duplicate key,
-    text before the first section); this check lets each resolver below keep
-    its own verdict on such a file -- ``resolve_max_rc_retries`` refuses it,
-    the two switches read it as absent.
-    """
-    if not cfg_path or not os.path.isfile(cfg_path):
-        return None
-    try:
-        ini.load(cfg_path)
-    except ini.IniError as exc:
-        return exc
-    return None
-
-
 def _switch_key_chain(project_name: str, kanban_root: str, section: str, key: str) -> tuple:
     """Return ``(raw, source)`` for an autonomy switch's ``[section] key``.
 
-    The tier walk over ``<kanban_root>/projects/<project_name>/project.cfg``
-    (or, when that is absent, a legacy ``PROJECT.cfg`` -- as the bash
-    accessors read) and kanban.cfg, where a project.cfg or kanban.cfg that
-    cannot be parsed reads as absent: a switch falls back to its own
-    documented default rather than erroring on an unreadable file.
-    ``("", "")`` when no readable file carries a non-blank value.
+    The tier walk (:func:`_cfg_key_chain`) over
+    ``<kanban_root>/projects/<project_name>/project.cfg`` (or, when that is
+    absent, a legacy ``PROJECT.cfg`` -- as the bash accessors read) and
+    kanban.cfg, each read line by line as the bash accessors read it: a
+    line that is not a setting is skipped, the first value of a key counts.
+    ``("", "")`` when no file carries a non-blank value.
     """
-    project_root: str | None = os.path.join(kanban_root, "projects", project_name)
-    kanban_cfg = os.path.join(kanban_root, "kanban.cfg")
-    if _ini_parse_error(os.path.join(project_root, "project.cfg")) is not None:
-        project_root = None
-    raw, source = _cfg_key_chain(kanban_root, project_root, section, key)
-    if source == kanban_cfg and _ini_parse_error(kanban_cfg) is not None:
-        return "", ""
-    return raw, source
+    return _cfg_key_chain(kanban_root, os.path.join(kanban_root, "projects", project_name), section, key)
 
 
 # ---------------------------------------------------------------------------
@@ -1122,8 +1130,9 @@ def resolve_max_rc_retries(project_name: str, kanban_root: str) -> int:
 
     Raises CeilingConfigError, naming both file paths checked, when the key
     is absent from BOTH sources or when either source's value is not a
-    valid non-negative integer, and naming the file when a project.cfg or
-    kanban.cfg the walk consulted cannot be parsed. Never silently
+    valid non-negative integer. Each file is read line by line, as the bash
+    resolver reads it: a line that is not a setting is skipped and the
+    first value of a key counts. Never silently
     substitutes a hardcoded default — see this module's docstring above.
     """
     project_root = os.path.join(kanban_root, "projects", project_name)
@@ -1131,16 +1140,6 @@ def resolve_max_rc_retries(project_name: str, kanban_root: str) -> int:
     kanban_cfg = os.path.join(kanban_root, "kanban.cfg")
 
     raw, source = _cfg_key_chain(kanban_root, project_root, "release", "max_rc_retries")
-    # A legacy PROJECT.cfg has no sections, so it is never put through the
-    # INI parse check; the walk stopped there, so kanban.cfg was not consulted.
-    if source and source != kanban_cfg:
-        consulted: tuple = (source,) if source == project_cfg_path else ()
-    else:
-        consulted = (project_cfg_path, kanban_cfg)
-    for cfg_path in consulted:
-        exc = _ini_parse_error(cfg_path)
-        if exc is not None:
-            raise CeilingConfigError(f"Cannot parse config file '{cfg_path}': {exc}") from exc
 
     if raw:
         if not raw.isdigit():
@@ -1171,8 +1170,8 @@ def resolve_overwatch_resolve(project_name: str, kanban_root: str) -> bool:
          (or a legacy PROJECT.cfg's bare key when project.cfg is absent)
       2. <kanban_root>/kanban.cfg [release] overwatch_resolve
 
-    Absent from both sources, or a config file that cannot be read or
-    parsed, resolves to False — the opposite fail-safe direction from
+    Absent from both sources, or from a config file that cannot be read,
+    resolves to False — the opposite fail-safe direction from
     resolve_max_rc_retries()/CeilingConfigError: this key gates OVERWATCH's
     autonomous-resolution authority, so silence must mean "off", never an
     error and never "on".
@@ -1215,8 +1214,8 @@ def resolve_block_triage(project_name: str, kanban_root: str) -> bool:
          (or a legacy PROJECT.cfg's bare key when project.cfg is absent)
       2. <kanban_root>/kanban.cfg [overwatch] block_triage
 
-    Absent from both sources, or a config file that cannot be read or
-    parsed, resolves to True — the shipped kanban.cfg_example default, so
+    Absent from both sources, or from a config file that cannot be read,
+    resolves to True — the shipped kanban.cfg_example default, so
     an upgraded install whose kanban.cfg predates the key behaves the same
     as a fresh one.
 
@@ -1465,25 +1464,33 @@ def git_tag_exists(dev_tree_path: str, tag: str) -> bool:
 SCRIPT_COMMIT_TRAILER_KEY = "Kanban-Script-Commit"
 
 
+# A task ID inside a merge commit's subject line: git's own subject for a
+# merge of a task's feature branch ("Merge branch 'ai_feature/<TASK-ID>' into
+# ...") carries it. The legacy CLAUDE- prefix is matched by the role part.
+_TASK_ID_IN_SUBJECT_RE = re.compile(rf"\b[A-Z][A-Z0-9]*-[0-9]{{8}}-{TASK_SEQUENCE_FIELD}-[a-z0-9]")
+
+
 def operator_commit_in_rc_lineage(dev_tree_path: str, rc_branch: str, base_branch: str) -> bool:
-    """True when the RC branch's mainline carries a non-merge commit that no
-    kanban script made.
+    """True when the RC branch's mainline carries a commit that neither a task
+    merge nor a kanban script made.
 
     Walks --first-parent of *rc_branch* since it diverged from *base_branch*
-    (git log --first-parent <rc_branch> --not <base_branch>), reading each
-    commit's parents and its SCRIPT_COMMIT_TRAILER_KEY trailer. Every
-    task's contribution to an RC branch under this kanban's workflow
-    (roles/CM.md "The release lifecycle" / roles/CODER.md "Git Operates
-    Locally for CODER") lands as a --no-ff merge commit of a feature/<TASK-ID>
-    branch — a commit with exactly two parents. The kanban's own scripts
-    also commit directly on the RC branch (the measured-pace refresh at RC
-    open, the release-notes Status stamp), and each such commit carries the
-    script-commit trailer. Any other commit with a parent count other than
-    two (one, for a direct commit; more than two only in pathological
-    octopus-merge cases this kanban never produces) sitting directly on the
-    RC branch's mainline is the deterministic signal that something
-    bypassed the feature-branch-and-merge convention — i.e. an operator
-    commit.
+    (git log --first-parent <rc_branch> --not <base_branch> --), reading each
+    commit's parents, its subject line and its SCRIPT_COMMIT_TRAILER_KEY
+    trailer. Every task's contribution to an RC branch under this kanban's
+    workflow (roles/CM.md "The release lifecycle" / roles/CODER.md "Git
+    Operates Locally for CODER") lands as a --no-ff merge of a
+    feature/<TASK-ID> branch: a commit with exactly two parents whose subject
+    line is git's own "Merge branch '<prefix>feature/<TASK-ID>' ...", naming
+    the task ID. Only such a merge is passed over. A two-parent commit whose
+    subject names no task ID — a merged pull request, an operator's merge of
+    main into the RC branch — is the operator's work; a task ID in the text
+    below the subject does not count, since a pull request's title and
+    description stand there. The kanban's own scripts also commit directly
+    on the RC branch (the measured-pace refresh at RC open, the release-notes
+    Status stamp), and each such commit carries the script-commit trailer.
+    Any other commit on the RC branch's mainline (a direct one-parent
+    commit, an operator's merge) is an operator commit.
 
     The trailer is read by git's own trailer parser, so it counts only in
     the message's closing trailer block, with a non-empty value; the key
@@ -1496,15 +1503,19 @@ def operator_commit_in_rc_lineage(dev_tree_path: str, rc_branch: str, base_branc
         [
             "log",
             "--first-parent",
-            f"--format=%x1e%P%x1f%(trailers:key={SCRIPT_COMMIT_TRAILER_KEY},valueonly,separator=%x2C)",
+            f"--format=%x1e%P%x1f%(trailers:key={SCRIPT_COMMIT_TRAILER_KEY},valueonly,separator=%x2C)%x1f%s",
             rc_branch,
             "--not",
             base_branch,
+            "--",
         ],
     )
     for record in stdout.split("\x1e")[1:]:
-        parents, _, script_step = record.partition("\x1f")
-        if len(parents.split()) == 2 or script_step.strip():
+        parents, _, rest = record.partition("\x1f")
+        script_step, _, subject = rest.partition("\x1f")
+        if script_step.strip():
+            continue
+        if len(parents.split()) == 2 and _TASK_ID_IN_SUBJECT_RE.search(subject):
             continue
         return True
     return False
@@ -1593,11 +1604,15 @@ def _fact_shipped_or_tagged(evidence: BlockEvidence) -> bool:
 def _fact_approval_gate_present(evidence: BlockEvidence) -> bool:
     """Fail-closed default: True (insufficient evidence to prove no gate
     exists — the matrix row requires False).
+
+    Only a gate that is not retired counts: a gate of an earlier, canceled
+    cut of the version carries ``## Retired`` and holds no release, as the
+    release's own gate check reads it.
     """
     if not evidence.project_tasks_dir or not evidence.target_version:
         return True
     pattern = os.path.join(evidence.project_tasks_dir, f"HUMAN-APPROVE-{evidence.target_version}-*")
-    return len(glob.glob(pattern)) > 0
+    return any(not gate_retired(gate) for gate in glob.glob(pattern))
 
 
 def _fact_operator_commits_in_lineage(evidence: BlockEvidence) -> bool:

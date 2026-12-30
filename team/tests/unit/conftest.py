@@ -40,6 +40,26 @@ hierarchy.  This file adds only what is specific to the unit scope:
                         and stops it in a finally block, asserting the port is
                         free before returning.  Never binds port 8300.
 
+  - process_holder    — keeps a process alive for the test and ends it at
+                        teardown; from tests/fixtures/process_holder.py.
+
+  - private_tmux      — a tmux server of the test's own, on its own socket;
+                        from tests/fixtures/private_tmux.py.
+
+  - throwaway_repo    — a git repository of the test's own with a bare remote
+                        beside it; from tests/fixtures/throwaway_repo.py.
+                        throwaway_repo_template is the session's one build of
+                        it, which throwaway_repo copies.
+
+  - recording_shims   — stand-ins on PATH that record how they were called;
+                        from tests/fixtures/recording_shims.py.
+
+  - fixed_clock       — one instant that stands still, for Python and bash;
+                        from tests/fixtures/fixed_clock.py.
+
+  The deadline wait (wait_until) is a plain function: import it from
+  tests/fixtures/deadline_wait.py.
+
   Re-exported helpers (plain functions/dataclass, not pytest fixtures --
   imported here so test modules can pull them from this conftest's module
   namespace the same way they already reach the fixtures above, without a
@@ -95,6 +115,12 @@ from tests.fixtures.two_project import two_project_root  # noqa: F401
 from tests.fixtures.log_stub import log_stub_fragment  # noqa: F401
 from tests.fixtures.log_stub import log_stub_capture  # noqa: F401
 from tests.fixtures.api_server import api_server  # noqa: F401
+from tests.fixtures.process_holder import process_holder  # noqa: F401
+from tests.fixtures.private_tmux import private_tmux  # noqa: F401
+from tests.fixtures.throwaway_repo import throwaway_repo  # noqa: F401
+from tests.fixtures.throwaway_repo import throwaway_repo_template  # noqa: F401
+from tests.fixtures.recording_shims import recording_shims  # noqa: F401
+from tests.fixtures.fixed_clock import fixed_clock  # noqa: F401
 from tests.fixtures.binary_guard import BinaryGuard  # noqa: F401
 from tests.fixtures.binary_guard import require_binary  # noqa: F401
 from tests.fixtures.binary_guard import require_docker_daemon  # noqa: F401

@@ -27,7 +27,7 @@ Library function
                                flipping ``status = ready``.
 
     Refusals (raises WorkflowGeneratorError):
-    - ``name`` is one of the shipped types: release, document, testing-only.
+    - ``name`` is one of the shipped types: release, document, testing-only, feature.
     - Target directory already exists and ``force=False``.
 
     When ``force=True`` and the directory exists, it is removed and recreated
@@ -56,7 +56,7 @@ CLI entry point
 Shipped-type refusal
 --------------------
     The generator refuses to scaffold over names that ship with the
-    framework (``release``, ``document``, ``testing-only``) to prevent
+    framework (``release``, ``document``, ``testing-only``, ``feature``) to prevent
     accidental overwrite on upgrade.  Operators should use org-prefixed
     names (e.g. ``acme-deploy``) to avoid the restriction.
 """
@@ -90,7 +90,7 @@ class WorkflowGeneratorError(ValueError):
 #: Names that ship with the framework.  These are the only names the generator
 #: refuses; all other names are accepted including names that contain hyphens
 #: or underscores.
-SHIPPED_WORKFLOW_TYPES: frozenset[str] = frozenset({"release", "document", "testing-only"})
+SHIPPED_WORKFLOW_TYPES: frozenset[str] = frozenset({"release", "document", "testing-only", "feature"})
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +358,7 @@ def create_new_workflow(
     ----------
     name:
         The workflow type name.  Must not be one of the shipped types
-        (``release``, ``document``, ``testing-only``).  Use an org-prefixed
+        (``release``, ``document``, ``testing-only``, ``feature``).  Use an org-prefixed
         name (e.g. ``acme-deploy``) to avoid naming collisions on upgrade.
     description:
         Human-readable description written into the manifest.

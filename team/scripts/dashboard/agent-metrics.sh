@@ -90,8 +90,9 @@
 # Exit codes:
 #   0  Report printed (also when metrics files are missing or malformed for
 #      a project -- that block renders '(no metrics yet)')
-#   1  Usage error: unknown argument, more than one span flag, --window or
-#      --last not a positive integer, or --since not of the form vX.Y.Z
+#   1  Usage error: unknown argument, a --project with no value or an empty
+#      one, more than one span flag, --window or --last not a positive
+#      integer, or --since not of the form vX.Y.Z
 #
 # Read-only: never writes kanban state, never builds or refreshes a code
 # graph, and never runs git. The arithmetic and rounding live in
@@ -137,6 +138,15 @@ while [[ $_i -lt ${#_args[@]} ]]; do
     --project)
       _next=$(( _i + 1 ))
       PROJECT_NAME="${_args[$_next]:-}"
+      if [[ -z "$PROJECT_NAME" || "$PROJECT_NAME" == --* ]]; then
+        source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would report on every project
+        PGAI_PROJECT_NAME="" pgai_emit_error_contract "dashboard_agent_metrics.project_needs_value" \
+          "agent-metrics.sh: --project needs a value (see agent-metrics.sh --help)" \
+          "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+        # CENSUS-ANCHOR: dashboard-agent-metrics-project-needs-value-01
+        exit 1
+      fi
       _i=$(( _i + 1 ))
       ;;
     --window)

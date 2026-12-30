@@ -100,8 +100,9 @@ indexed file calls greet``). Where a file the graph does not read could add a
 hit (a file not indexed, a partly read file whose unread lines name the
 subject, or a submodule or nested repository the build did not enter), a line
 starting ``incomplete:`` says which. A subject that is not in the
-graph prints ``not indexed: <reason>`` (and ``similar: ...`` when there are
-near names); a graph that is not offered prints ``unavailable: <reason>``.
+graph prints ``not indexed: <reason>``, then for ``callers`` and ``tests-for``
+the call sites the graph knows of the name, one hit line each (and
+``similar: ...`` when there are near names); a graph that is not offered prints ``unavailable: <reason>``.
 The coverage line names every source language, for example
 ``coverage: python 100% rust 0% (142 files not indexed)``.
 
@@ -514,6 +515,7 @@ def _question_lines(result: dict[str, Any]) -> list[str]:
             lines.append(f"build it: {result['remedy']}")
     elif outcome == query.Outcome.NOT_INDEXED.value:
         lines.append(f"not indexed: {result['reason']}")
+        lines.extend(_hit_line(hit) for hit in result["hits"])
         if result["suggestions"]:
             lines.append("similar: " + ", ".join(result["suggestions"]))
     else:

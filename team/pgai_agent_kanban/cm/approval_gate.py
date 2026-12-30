@@ -18,10 +18,14 @@ it counts is anything but DONE.
 
 Which gates count
 -----------------
-- A candidate is a task folder under the tasks directory whose name has the
-  approval-gate shape (``HUMAN-APPROVE-`` then the version, its ``v``
-  optional, then ``-NNN``; ``kanban_approval_gate_id_pattern`` in
-  ``team/scripts/lib/task_ids.sh``) and whose version is the RC's. Its state
+- A candidate is a task folder under the tasks directory, or under the
+  project's archive (``archive/<project>/tasks/``, where ``delete.sh`` moves
+  a task), whose name has the approval-gate shape (``HUMAN-APPROVE-`` then
+  the version, its ``v`` optional, then ``-NNN``;
+  ``kanban_approval_gate_id_pattern`` in ``team/scripts/lib/task_ids.sh``)
+  and whose version is the RC's. A deleted gate therefore holds or releases
+  the RC as it did before the delete, and a live folder wins over an
+  archived one of the same ID. Its state
   is its ``status.md`` ``## State``, upper-cased; a folder without a
   ``status.md`` reads ``MISSING`` and a State with no value ``NONE``, so a
   gate that cannot be read is never met.
@@ -60,6 +64,8 @@ Which gates count
   cutoff, or a Created At on or after that day) belong to the current cut;
   when none is, an earlier cut's gate cannot be told apart and every gate
   counts, each as a gate of uncertain cut.
+- A gate whose README.md is missing or cannot be read cannot be placed
+  either: it counts in every branch above, as a gate of uncertain cut.
 - A gate of uncertain cut fails closed, and the refusal ("The refusal"
   below) names it as possibly of an earlier cut, retired by the cancel.
 - When no candidate belongs to the current cut, none counts: the current
@@ -72,9 +78,13 @@ Retiring
 --------
 A cancel appends a ``## Retired`` section to each gate README of the
 cancelled version that has none, naming the moment and the cancelled RC
-branch. The gate's ``status.md`` and its State are left as they are: only a
-person approves or rejects a gate. A materializer run never reuses a retired
-gate folder for a new cut.
+branch; a gate without a README.md gets one holding only that section, and a
+README.md that exists but cannot be read is named among the cancel's
+failures. The README is rewritten through ``atomic_write``, so it keeps its
+mode and a linked README stays a link. The gate's ``status.md`` and its
+State are left as they are: only a person approves or rejects a gate. A materializer run never reuses a retired
+gate folder for a new cut. The materializer retires the same way the gates of an unfinished plan run it replaces
+(``pm_materialize.retire_unfinished_runs``), naming that run in place of the RC branch.
 
 Standing: one rule for every reader
 -----------------------------------
@@ -122,7 +132,9 @@ Usage (CLI):
     folder-name order, then ``unmet=<id>:<STATE>[,<id>:<STATE>...]`` naming
     each counted gate that is not DONE, or ``unmet=none``. Narration goes to
     stderr, flushed before the first stdout line. Exits 0 whatever it reads,
-    a missing tasks directory included; 2 is a usage error.
+    a missing tasks directory included; 1 when the tasks directory exists but
+    cannot be listed (its error, message and remedy on stderr, nothing on
+    stdout); 2 is a usage error.
 
     python3 -m pgai_agent_kanban.cm.approval_gate standing [--release-state <path>] <tasks_dir> <gate_id>...
 
@@ -138,7 +150,8 @@ Usage (CLI):
     ``error=``, ``message=`` and ``remedy=`` lines carrying the refusal
     (:func:`gate_refusal`; the next step is :func:`requeue_step` with
     ``--release-task``, else :func:`rerun_step` for ``cm/release.sh``).
-    Exits 0 whatever it reads; 2 is a usage error.
+    Exits 0 whatever it reads; 1 when the tasks directory cannot be listed,
+    as ``check`` does; 2 is a usage error.
 
 Usage (import):
     from pgai_agent_kanban.cm.approval_gate import approval_gate_check
@@ -175,6 +188,8 @@ from pgai_agent_kanban.cm.ship_policy_report_inputs import (  # noqa: E402
     _task_id_created,
     current_open_cutoff,
 )
+from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
+from pgai_agent_kanban.lib.error_contract import format_error_contract  # noqa: E402
 from pgai_agent_kanban.task_status import first_value_line, read_section  # noqa: E402
 
 __all__ = [
@@ -264,6 +279,7 @@ class _Gate:
     open_task: str = ""
     created_at: datetime.datetime | None = None
     retired: bool = False
+    unreadable: bool = False
     stamps: list[tuple[datetime.date, int]] = dataclasses.field(default_factory=list)
 
 
@@ -293,11 +309,15 @@ def _section_value(text: str, heading: str) -> str:
 
 
 def _read_gate(name: str, seq: int, task_dir: str) -> _Gate:
-    """The candidate gate at *task_dir*, with its README's open task, creation moment and dated ids."""
+    """The candidate gate at *task_dir*, with its README's open task, creation moment and dated ids.
+
+    A README.md that is missing or cannot be read marks the gate ``unreadable``: nothing places it in a cut.
+    """
     gate = _Gate(name, seq, task_dir)
     try:
         text = pathlib.Path(task_dir, "README.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
+        gate.unreadable = True
         return gate
     gate.open_task = _section_value(text, OPEN_TASK_SECTION)
     gate.created_at = _parse_moment(_section_value(text, CREATED_AT_SECTION))
@@ -371,7 +391,8 @@ def approval_gate_check(tasks_dir: str, active_rc: str, release_state: str | Non
     docstring, "Which gates count". *release_state* is the project's
     release-state.md, which scopes the gates to the RC's current cut; None
     counts every gate of the version. Reads only; never raises for a
-    missing *tasks_dir*."""
+    missing *tasks_dir*, and raises the ``OSError`` for one that exists but
+    cannot be listed."""
     result = ApprovalGateCheck()
     candidates = [
         _read_gate(name, int(GATE_ID_RE.match(name).group("seq")), task_dir)
@@ -418,6 +439,15 @@ def approval_gate_check(tasks_dir: str, active_rc: str, release_state: str | Non
                         "of it is on record as closed, and without the open's task id an earlier cut's gate "
                         f"cannot be told apart; every gate counts: {', '.join(g.task_id for g in candidates)}"
                     )
+        unread = [gate for gate in candidates if gate.unreadable and gate not in current]
+        if unread:
+            current = [gate for gate in candidates if gate in current or gate in unread]
+            result.uncertain += [gate.task_id for gate in unread]
+            result.notes.append(
+                f"approval gate(s) {', '.join(gate.task_id for gate in unread)} have a README.md that is missing "
+                f"or cannot be read, so whether they are of {active_rc}'s current cut or an earlier one cannot "
+                "be told; they count"
+            )
         earlier = [gate.task_id for gate in candidates if gate not in current]
         counted = current
         if earlier and current:
@@ -435,16 +465,44 @@ def approval_gate_check(tasks_dir: str, active_rc: str, release_state: str | Non
 
 
 def _version_gate_dirs(tasks_dir: str, version: str) -> list[tuple[str, str]]:
-    """``(gate id, folder)`` for every approval-gate folder of *version* under *tasks_dir*, by name."""
+    """``(gate id, folder)`` for every approval-gate folder of *version*, by name.
+
+    The live folders under *tasks_dir* come first, then the project's
+    archived ones (``archive/<project>/tasks/``), so a deleted gate decides
+    as it did before the delete; a live folder wins over an archived one of
+    the same ID. The archive costs one directory listing, and only the
+    folders of matching gates are looked at.
+
+    A *tasks_dir* that does not exist holds no gate. One that exists but
+    cannot be listed raises the ``OSError``, so a caller refuses it as
+    unreadable rather than reading it as holding no gate; only the archive
+    is skipped when it is absent or cannot be listed.
+    """
+    # Imported here: the archive package is loaded only when a gate check
+    # runs, never by a reader that asks the standing of a gate it holds no
+    # check for.
+    from pgai_agent_kanban.archive.layout import archive_layout_for_tasks_dir
+
     wanted = version.strip().lower().removeprefix("v")
-    found = []
+    archive = archive_layout_for_tasks_dir(tasks_dir)
+    listed: list[tuple[str, list[str]]] = []
     if os.path.isdir(tasks_dir):
-        for name in sorted(os.listdir(tasks_dir)):
+        listed.append((tasks_dir, os.listdir(tasks_dir)))
+    if archive is not None:
+        try:
+            listed.append((str(archive.tasks), os.listdir(archive.tasks)))
+        except OSError:
+            pass
+    found: dict[str, str] = {}
+    for folder, names in listed:
+        for name in names:
             match = GATE_ID_RE.match(name)
-            task_dir = os.path.join(tasks_dir, name)
-            if match and match.group("version") == wanted and os.path.isdir(task_dir):
-                found.append((name, task_dir))
-    return found
+            if name in found or not match or match.group("version") != wanted:
+                continue
+            task_dir = os.path.join(folder, name)
+            if os.path.isdir(task_dir):
+                found[name] = task_dir
+    return sorted(found.items())
 
 
 def gate_retired(task_dir: str) -> bool:
@@ -461,30 +519,40 @@ def retire_gates(
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Retire every approval gate of *version* under *tasks_dir* that is not yet retired.
 
+    A gate already deleted into the project's archive is retired there, so
+    the next cut of the version does not count it either.
+
     Appends a ``## Retired`` section to each gate's README naming the moment
     (*now*, default the current UTC time) and *rc_branch*; status.md is
-    never touched. Returns ``(retired, failures)``: ``(gate id, State)`` for
-    each gate retired, in folder-name order, and one sentence per gate whose
-    README could not be written. A gate already retired, or without a
-    README, is left alone.
+    never touched. A gate without a README.md gets one holding only that
+    section. Returns ``(retired, failures)``: ``(gate id, State)`` for each
+    gate retired, in folder-name order, and one sentence per gate whose
+    README could not be read or written, or the one sentence naming
+    *tasks_dir* when it cannot be listed. A gate already retired is left
+    alone.
     """
     moment = (now or datetime.datetime.now(datetime.UTC)).isoformat(timespec="seconds")
     retired: list[tuple[str, str]] = []
     failures: list[str] = []
-    for gate_id, task_dir in _version_gate_dirs(tasks_dir, version):
+    try:
+        gates = _version_gate_dirs(tasks_dir, version)
+    except OSError as exc:
+        return retired, [f"could not list the approval gates of {version} in {tasks_dir}: {exc}"]
+    for gate_id, task_dir in gates:
         readme = pathlib.Path(task_dir, "README.md")
-        if not readme.is_file() or gate_retired(task_dir):
+        if gate_retired(task_dir):
             continue
         try:
-            text = readme.read_text(encoding="utf-8", errors="replace")
+            try:
+                text = readme.read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                text = ""
             block = (
                 f"## {RETIRED_SECTION}\n{moment} -- retired when {rc_branch} was cancelled; "
                 f"no later cut of {version} counts this gate.\n"
             )
             separator = "" if not text or text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
-            scratch = readme.with_name(f".{readme.name}.retire-{os.getpid()}")
-            scratch.write_text(text + separator + block, encoding="utf-8")
-            os.replace(scratch, readme)
+            atomic_write(readme, text + separator + block, prefix=f".{readme.name}.retire-")
         except OSError as exc:
             failures.append(f"could not retire approval gate {gate_id} ({readme}): {exc}")
             continue
@@ -629,7 +697,8 @@ def main(argv: list[str] | None = None) -> int:
         prog="python3 -m pgai_agent_kanban.cm.approval_gate",
         description=(
             "Print the approval gates that hold an RC's release and name each one that is not DONE, "
-            "or how every reader treats named gates. Reads only; exits 0 whatever it reads."
+            "or how every reader treats named gates. Reads only; exits 0 whatever it reads, "
+            "1 when the tasks directory cannot be listed."
         ),
     )
     modes = parser.add_subparsers(dest="mode", required=True, metavar="{check,refusal,standing}")
@@ -673,7 +742,27 @@ def main(argv: list[str] | None = None) -> int:
         for gate_id, value in gate_standing(args.tasks_dir, args.gate_ids, args.release_state).items():
             print(f"{gate_id} {value}")
         return 0
-    result = approval_gate_check(args.tasks_dir, args.active_rc, args.release_state)
+    try:
+        result = approval_gate_check(args.tasks_dir, args.active_rc, args.release_state)
+    except OSError as exc:
+        rerun = ["check", *(["--release-state", args.release_state] if args.release_state else [])]
+        rerun += ["--", args.tasks_dir, args.active_rc]
+        q_tasks = shlex.quote(args.tasks_dir)
+        command = " ".join(["python3", shlex.quote(str(pathlib.Path(__file__).resolve())), *map(shlex.quote, rerun)])
+        # BLOCK-WORTHY: verification unable to run -- a tasks folder that
+        # cannot be listed may hold the RC's approval gate, so no answer is
+        # given rather than "no gate"; the release callers refuse on exit 1.
+        print(
+            format_error_contract(
+                "approval-gate.tasks-unreadable",
+                f"the approval gates of {args.active_rc} cannot be read: {args.tasks_dir} cannot be listed "
+                f"({type(exc).__name__}: {exc}). No gate was checked.",
+                f"ls -ld {q_tasks} && {command}",
+            ),
+            file=sys.stderr,
+        )
+        # CENSUS-ANCHOR: approval-gate-tasks-unreadable-01
+        return 1
     for note in result.notes:
         print(note, file=sys.stderr)
     sys.stderr.flush()

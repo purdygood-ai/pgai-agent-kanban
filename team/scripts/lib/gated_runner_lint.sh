@@ -533,6 +533,43 @@ gated_runner_sentinel_finding() {
     "kind=sentinel-${kind}" "path=${path}"
 }
 
+# gated_runner_sentinel_check_once <live-root> <snapshot-file>
+#   Runs the sentinel_leak check -- the live root's HALT / HALT-AFTER /
+#   DEFER-LOW-BUGS set against the pre-suite snapshot
+#   (pgai_sentinel_leak_check, sentinel_leak_check.sh) -- through
+#   gated_runner_run_instance_check, once per run: called from the main
+#   flow after pytest and from every exit hook before the snapshot is
+#   removed and the findings file written, so a run stopped by a signal or
+#   a pre-merge run compares too, and a run that ends by itself prints the
+#   difference once. Reports and records; never removes a sentinel. A
+#   no-op when <snapshot-file> is empty or absent (the run exited before
+#   the snapshot was taken) or the check is not sourced. Returns 0.
+gated_runner_sentinel_check_once() {
+  local live_root="${1:-}" snapshot="${2:-}"
+  [[ -z "${_GATED_RUNNER_SENTINEL_CHECKED:-}" ]] || return 0
+  [[ -n "$snapshot" && -f "$snapshot" ]] || return 0
+  declare -F pgai_sentinel_leak_check >/dev/null 2>&1 || return 0
+  _GATED_RUNNER_SENTINEL_CHECKED=1
+  echo "Checking the live kanban root for leaked HALT / HALT-AFTER / DEFER-LOW-BUGS files..."
+  gated_runner_run_instance_check "sentinel_leak" PGAI_SENTINEL_LEAKS_FOUND \
+    gated_runner_sentinel_finding -- _gated_runner_sentinel_leak_check "$live_root" "$snapshot"
+  return 0
+}
+
+# _gated_runner_sentinel_leak_check <live-root> <snapshot-file>
+_gated_runner_sentinel_leak_check() {
+  if ! pgai_sentinel_leak_check "$1" "$2"; then
+    # Non-deterministic (exempt) per docs/coding-standards.md -- which test
+    # resolved the live root instead of its synthetic board is not computable
+    # at detection time; pgai_sentinel_leak_check already printed each path.
+    echo "Next diagnostic step: the '[pgai-sentinel]' lines above name each added," >&2
+    echo "changed or removed sentinel; find the fixture that armed or cleared it" >&2
+    echo "with PGAI_AGENT_KANBAN_ROOT_PATH / KANBAN_ROOT still pointing at the live" >&2
+    echo "install rather than its own synthetic board, and restore the file by hand." >&2
+    return 1
+  fi
+}
+
 # gated_runner_scratch_sweep_finding <lint-name> <path>
 #   <path> is one entry under the temp root's tests/ subtree the post-suite
 #   sweep could not remove.
@@ -1073,13 +1110,21 @@ gated_runner_presuite_snapshot_cleanup() {
 # ---------------------------------------------------------------------------
 # gated_runner_tmux_socket_sweep
 #
-#   Removes stale private tmux sockets that test runs left in the current
-#   user's tmux directory ($TMUX_TMPDIR/tmux-<uid>, /tmp when TMUX_TMPDIR is
-#   unset): only files named pgai-*, only sockets with no live server, and
-#   only ones at least a minute old, so a server another run is still
-#   starting is left alone. It never kills a server and never touches a
-#   socket under any other name. Prints one "[gated-runner]
-#   tmux_socket_sweep: ..." line. Wired into each runner's exit hook; like
+#   First ends the private tmux servers a killed test run left running: a
+#   server on a socket named pgai-test-<pid>-<hex> whose <pid> is no live
+#   process, looked for in the current user's tmux directory
+#   ($TMUX_TMPDIR/tmux-<uid>, /tmp when TMUX_TMPDIR is unset) and in the
+#   per-test tmux directories (tmx-*/tmux-<uid> under the framework
+#   fallback temp root FALLBACK_TEMP_ROOT, or under PGAI_TEST_TMUX_ROOT when
+#   set), is ended (tmux kill-server) and
+#   its socket removed. A server whose <pid> is a live process is never
+#   ended, and no server on a socket under any other name is ever ended.
+#   Then removes the stale private tmux sockets test runs left in the
+#   user's tmux directory: only files named pgai-*, only sockets with no
+#   live server, and only ones at least a minute old, so a server another
+#   run is still starting is left alone. Prints one "[gated-runner]
+#   tmux_socket_sweep: ..." line carrying both counts ("ended N leftover
+#   pgai-test-* server(s)"). Wired into each runner's exit hook; like
 #   gated_runner_pytest_basetemp_cleanup it always returns 0, because a
 #   cleanup step must never change a runner's own exit code. The rules live
 #   in pgai_agent_kanban.testing.tmux_sockets.
@@ -1096,6 +1141,50 @@ gated_runner_tmux_socket_sweep() {
   line="$(pp_run_ops pgai_agent_kanban.testing.tmux_sockets sweep 2>&1)" \
     || line="tmux_socket_sweep: skipped (${line:-the sweep exited non-zero})"
   echo "[gated-runner] ${line}"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# gated_runner_left_process_stop <folder>
+#
+#   Ends every process the run's tests left running from <folder> -- the
+#   unit run's scratch root, the integration run's pytest basetemp: a
+#   process one of whose command-line arguments is <folder> or a path in
+#   it (pgai_agent_kanban.lib.process_reap --cmdline-under, SIGTERM, then
+#   SIGKILL after a few seconds). The whole command line is compared, a
+#   folder whose name only begins like <folder> does not count, and no
+#   process is chosen by its name; the runner itself and the processes
+#   that started it are never signaled. A safety net, not a licence: a
+#   test that leaves a process behind is still at fault, so each ended
+#   process gets one "[gated-runner] left_process_stop: ended a process a
+#   test left running: pid=<pid> ... command=<command line>" line. A scan
+#   that could not read the process list prints one line saying so. Wired
+#   into each runner's exit hook before <folder> is removed; an empty or
+#   absent <folder> is a silent no-op, and like the other cleanup steps it
+#   always returns 0: it never changes a runner's own exit code.
+# ---------------------------------------------------------------------------
+gated_runner_left_process_stop() {
+  local folder="${1:-}" out rc=0 line
+  [[ -n "$folder" && -d "$folder" ]] || return 0
+  if ! declare -F pp_run_ops >/dev/null 2>&1; then
+    # shellcheck source=pp_run_ops.sh
+    source "${_GATED_RUNNER_LINT_LIB_DIR}/pp_run_ops.sh" 2>/dev/null || {
+      echo "[gated-runner] left_process_stop: skipped (pp_run_ops.sh not found beside gated_runner_lint.sh)"
+      return 0
+    }
+  fi
+  out="$(pp_run_ops pgai_agent_kanban.lib.process_reap --cmdline-under "$folder" --grace 5 2>&1)" || rc=$?
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if [[ "$line" == pid=* ]]; then
+      echo "[gated-runner] left_process_stop: ended a process a test left running: ${line}"
+    else
+      echo "[gated-runner] left_process_stop: ${line}"
+    fi
+  done <<< "$out"
+  if [[ -z "$out" ]] && (( rc != 0 )); then
+    echo "[gated-runner] left_process_stop: the scan for processes left running from ${folder} exited ${rc}"
+  fi
   return 0
 }
 

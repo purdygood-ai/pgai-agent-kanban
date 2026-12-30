@@ -19,9 +19,9 @@
 # Type of release or absent (get_workflow_type_from_readme,
 # wake_driver_task_setup.sh, reads an absent field as release). cancel-rc,
 # open-doc, finalize and CM tasks of any other workflow type are never
-# marked. Nor is a scripted operation while a HALT-AFTER file is present at
-# project scope or at the kanban root (pgai_halt_after_resolve_scope_root,
-# halt_after_invoke.sh): that task goes to the agent as before.
+# marked. Nor is a scripted operation while the project has a HALT-AFTER
+# file (pgai_halt_after_resolve_scope_root, halt_after_invoke.sh; one at
+# the kanban root is ignored): that task goes to the agent as before.
 #
 # Public entry points
 # -------------------
@@ -30,12 +30,15 @@
 #       the most recent load_config read (config_get), is exactly true;
 #       1 otherwise. Kanban-wide only: project.cfg is never consulted, so a
 #       scripted_cm line there has no effect. Absent, empty or false reads
-#       as false silently; any other value reads as false and logs one
-#       WARNING naming the key, the value and the accepted set the first
-#       time this process meets it -- a wake batch is one process, so one
-#       warning per batch. Returns 1 when config_get is not defined (no
-#       loader sourced). Call it directly, never in $( ): the once-only
-#       flag lives in this shell.
+#       as false silently. Any other value (True, on, yes) is refused the
+#       first time this process meets it: the dual-channel error
+#       wake_cm_scripted.scripted_cm.not_a_boolean, naming the key, the
+#       value and the file, with a sed remedy that writes false into the
+#       [release] section, goes to stderr and to LOG_FILE when that is set;
+#       the value reads as false, so every CM task goes to the agent and the
+#       wake goes on. A wake batch is one process, so one refusal per batch.
+#       Returns 1 when config_get is not defined (no loader sourced). Call
+#       it directly, never in $( ): the once-only flag lives in this shell.
 #
 #   wd_cm_scripted_is_operation <role> <subagent> <cm-operation> <readme>
 #       Returns 0 when the task is a scripted operation by definition
@@ -140,9 +143,9 @@ WD_CM_SCRIPTED_OPERATION=""
 # The ## Model a scripted task carries (scripted_run.py's SCRIPTED_MODEL).
 _WD_CM_SCRIPTED_MODEL="none (scripted)"
 
-# Set once wd_cm_scripted_key_enabled has warned about an invalid value in
-# this process, so a wake batch logs that warning exactly once.
-_WD_CM_SCRIPTED_KEY_WARNED=""
+# Set once wd_cm_scripted_key_enabled has refused a value other than true or
+# false in this process, so a wake batch prints that refusal exactly once.
+_WD_CM_SCRIPTED_KEY_REFUSED=""
 
 # _wd_cm_scripted_log <line>
 # One line through the wake's log() when it is defined, else to stderr.
@@ -162,15 +165,29 @@ wd_cm_scripted_key_enabled() {
     true) return 0 ;;
     false | "") return 1 ;;
   esac
-  [[ -z "$_WD_CM_SCRIPTED_KEY_WARNED" ]] || return 1
-  _WD_CM_SCRIPTED_KEY_WARNED=1
-  # Not a refusal: an unrecognised value reads as the default false, which
-  # keeps every CM task on the agent dispatch, so it warns once and the
-  # wake continues.
-  local cfg="${_CONFIG_LOADER_CFG_PATH:-kanban.cfg}" cfg_q fix
-  cfg_q="$(printf '%q' "$cfg")"
-  fix="sed -i 's/^[[:space:]]*scripted_cm[[:space:]]*=.*/scripted_cm = false/' ${cfg_q}"
-  _wd_cm_scripted_log "WARNING: [release] scripted_cm = '${value}' in ${cfg} is not an accepted value (accepted: true|false); reading it as false, so every CM task is dispatched to the agent. Set it with: ${fix}"
+  [[ -z "$_WD_CM_SCRIPTED_KEY_REFUSED" ]] || return 1
+  _WD_CM_SCRIPTED_KEY_REFUSED=1
+  local cfg="${_CONFIG_LOADER_CFG_PATH:-kanban.cfg}" message fix
+  if declare -F _config_loader_section_remedy >/dev/null; then
+    fix="$(_config_loader_section_remedy "$cfg" release scripted_cm false)"
+  else
+    fix="sed -i 's/^[[:space:]]*scripted_cm[[:space:]]*=.*/scripted_cm = false/' $(printf '%q' "$cfg")"
+  fi
+  message="wd_cm_scripted_key_enabled: [release] scripted_cm in ${cfg} is '${value}', which is not an accepted value; it must be true or false ('True', 'on' and 'yes' are not accepted spellings), so it reads as false and every CM task is dispatched to the agent."
+  if ! declare -F pgai_emit_error_contract >/dev/null; then
+    _wd_cm_scripted_log "${message} Set it with: ${fix}"
+    return 1
+  fi
+  # CONVERT (docs/blocking-site-census.md): the refused value reads as the
+  # default false, which keeps every CM task on the agent dispatch, so the
+  # wake goes on; the refusal reaches the batch log as well as stderr.
+  # CENSUS-ANCHOR: wake-cm-scripted-key-01
+  if [[ -n "${LOG_FILE:-}" ]]; then
+    pgai_emit_error_contract "wake_cm_scripted.scripted_cm.not_a_boolean" "$message" "$fix" 2>&1 \
+      | tee -a "$LOG_FILE" >&2 || true
+  else
+    pgai_emit_error_contract "wake_cm_scripted.scripted_cm.not_a_boolean" "$message" "$fix" || true
+  fi
   return 1
 }
 

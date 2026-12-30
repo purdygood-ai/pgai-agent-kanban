@@ -18,19 +18,26 @@
 #       canonical dev tree when it is on the task's source or feature branch
 #       and clean (wd_devtree_park, wake_driver_devtree.sh; any other tree is
 #       left alone) and creates an isolated worktree on the feature
-#       branch, appending worktree guidance to role_reminder. The task's
+#       branch, appending worktree guidance to role_reminder (and, when the
+#       task's artifacts/block-evidence/ holds dirty*.patch, one line naming
+#       the saved patches). It passes the task's folder (the folder of
+#       task_status), so the uncommitted changes of a registered worktree
+#       the create replaces are saved there first. The task's
 #       Block Record 'resume:' field picks how the feature branch is set up:
 #       'branch' attaches the worktree to an existing feature branch and its
 #       commits unchanged; 'fresh' creates the branch anew from the source
-#       branch (create_task_worktree, worktree.sh). A task with no Block
+#       branch (create_task_worktree, worktree.sh) -- unless the existing
+#       branch holds commits of its own (ops unmerged_branch_commits) or that
+#       check fails, when it is attached as in 'branch' mode and the log
+#       says it was kept. A task with no Block
 #       Record resumes in the mode its ## Resume Mode section names -- the
 #       wake writes 'branch' there when its time budget stops a dispatch
 #       (requeue_after_budget_stop, wake_task_budget.sh) and when its
 #       stale-active sweep returns an orphaned task to BACKLOG keeping a
 #       feature branch holding unmerged commits (reconcile_stale_active,
 #       wake_reconcile_sweeps.sh), and an operator reset writes it when it
-#       keeps such a branch (reset_item, ops/write.py) -- and starts fresh
-#       when it has no such section either. For tester:
+#       keeps such a branch (reset_item, ops/write.py) -- and starts fresh,
+#       under the same keep rule, when it has no such section either. For tester:
 #       loads the workflow plugin and (when git_mode != none) parks the
 #       canonical dev tree when it is on the RC branch and clean, and creates
 #       a detached worktree at the RC branch
@@ -250,7 +257,8 @@ wd_setup_task_worktree() {
       # Resume mode from the task's Block Record 'resume:' field. 'branch'
       # attaches the worktree to the existing feature branch so the commits a
       # previous attempt made are kept; 'fresh' creates the branch anew from
-      # the source branch, deleting a stale one first. A record that cannot
+      # the source branch, deleting a stale one first when it holds no
+      # commits of its own (the keep check below). A record that cannot
       # be read is treated as 'branch', the mode that never deletes a branch;
       # the reader's own dual-channel diagnostic flows to stderr.
       #
@@ -291,6 +299,35 @@ wd_setup_task_worktree() {
         fi
       fi
 
+      # A fresh start never deletes a feature branch that holds commits of
+      # its own. Whatever path returned the task to BACKLOG -- task-status.sh,
+      # OVERWATCH's reset-to-backlog, an early operator return -- may have
+      # left the mode at 'fresh' (or recorded none) over finished work, so
+      # the existing branch is tested here with the reset path's
+      # committed-work test, ops unmerged_branch_commits: it prints
+      # "<count> <tip>" when the branch holds commits no other local branch,
+      # tag or remote-tracking ref reaches (the dev tree's HEAD never counts), and nothing
+      # otherwise. Such a branch, or one whose check fails, is attached as in
+      # branch mode; a branch with nothing of its own is still re-created
+      # from the source branch, and an absent one is still created.
+      if [[ "$_resume_mode" == "fresh" && -n "$_dev_tree" ]] \
+        && git -C "$_dev_tree" rev-parse --verify --quiet "refs/heads/${_task_feature_branch}" >/dev/null 2>&1; then
+        local _uc_out="" _uc_exit=0 _uc_count="" _uc_tip=""
+        set +e
+        _uc_out="$(pp_run_ops pgai_agent_kanban.ops unmerged_branch_commits "$_dev_tree" "$_task_feature_branch")"
+        _uc_exit=$?
+        set -e
+        if [[ $_uc_exit -ne 0 ]]; then
+          log "task ${task_id}: WARNING: could not check feature branch ${_task_feature_branch} for commits of its own (exit ${_uc_exit}); keeping it and attaching it unchanged instead of re-creating it"
+          _resume_mode="branch"
+        elif [[ -n "$_uc_out" ]]; then
+          read -r _uc_count _uc_tip _ <<< "$_uc_out" || true
+          [[ "$_uc_count" =~ ^[0-9]+$ ]] || _uc_count="an unknown number of"
+          log "task ${task_id}: keeping feature branch ${_task_feature_branch} at ${_uc_tip}: it holds ${_uc_count} commit(s) of its own that no other branch, tag or remote-tracking ref reaches; it is attached unchanged instead of re-created"
+          _resume_mode="branch"
+        fi
+      fi
+
       # Create the isolated worktree for this task.
       # Capture ONLY stdout (the resolved worktree path). Do NOT use 2>&1
       # here — that merges stderr into the captured value, allowing git
@@ -301,7 +338,7 @@ wd_setup_task_worktree() {
       # messages at the source (>/dev/null 2>/dev/null).
       local _ct_exit=0
       set +e
-      _task_worktree_path="$(create_task_worktree "$task_id" "$_task_source_branch" "$_task_feature_branch" "$_dev_tree" "$_resume_mode")"
+      _task_worktree_path="$(create_task_worktree "$task_id" "$_task_source_branch" "$_task_feature_branch" "$_dev_tree" "$_resume_mode" "${task_status%/*}")"
       _ct_exit=$?
       set -e
       if [[ $_ct_exit -ne 0 || -z "$_task_worktree_path" ]]; then
@@ -328,6 +365,18 @@ wd_setup_task_worktree() {
 
 Feature branch for this task: ${_task_feature_branch}
 Your working directory is an isolated git worktree at ${_task_worktree_path} that is already checked out on the feature branch. Do NOT run 'git checkout -b' — the branch is already active. All git operations (commit, merge, branch -d) happen inside this worktree."
+
+      # Uncommitted work an earlier session left is saved as dirty*.patch
+      # (by this create, a forced reset or OVERWATCH's triage); the session
+      # is told where. Globbing only: no process start.
+      local _wt_evidence="${task_status%/*}/artifacts/block-evidence" _wt_patch _wt_saved=""
+      for _wt_patch in "${_wt_evidence}"/dirty*.patch; do
+        if [[ -f "$_wt_patch" ]]; then _wt_saved+="${_wt_saved:+, }${_wt_patch##*/}"; fi
+      done
+      if [[ -n "$_wt_saved" ]]; then
+        role_reminder="${role_reminder}
+Uncommitted work of an earlier session of this task is saved in ${_wt_evidence} as ${_wt_saved} (dirty*.patch; untracked.txt beside it lists the untracked files it holds). Before you start, apply what your branch does not hold yet in this worktree with 'git apply <patch>'."
+      fi
     else
       # No worktree (git_mode=none): keep the existing git checkout-b reminder.
       role_reminder="${role_reminder}

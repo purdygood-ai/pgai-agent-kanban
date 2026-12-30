@@ -11,19 +11,22 @@
 # Fail-closed contract
 # --------------------
 # Any of the following conditions cause wf_load_plugin to return non-zero
-# and set WF_LOAD_ERROR to a human-readable message naming the type:
+# and set WF_LOAD_ERROR to a human-readable message naming the type, or
+# naming the option for the two option errors:
 #   - workflow_type value not found in any scanned plugin directory
 #   - manifest (workflow.cfg) missing or unreadable
 #   - manifest [workflow] status = scaffold
 #   - manifest missing required fields
 #   - plugin workflow.sh missing or not sourced cleanly
+#   - an option it does not know, or --workflows-dir with no value after it
+# It leaves the caller's errexit setting as it found it, so a caller that
+# turned errexit off reads the return code on its next line.
 #
 # wf_load_plugin itself never defaults to release behavior: every unknown or
-# broken workflow_type fails it. What a failure means is the caller's choice,
-# and today's callers fall back to release behavior rather than block:
+# broken workflow_type fails it. What a failure means is the caller's choice:
 # discovery_step_requirements.sh logs a WARNING and uses semver eligibility,
-# pm-agent.sh uses semver, and pm_materialize.py emits the CM bookends when
-# it finds no manifest.
+# pm-agent.sh uses semver, and pm_materialize.py refuses the plan before it
+# writes any ticket.
 #
 # Workflows root resolution order
 # --------------------------------
@@ -34,7 +37,7 @@
 #
 # Public API
 # ----------
-#   wf_load_plugin [--workflows-dir DIR] <workflow_type>
+#   wf_load_plugin [--workflows-dir DIR] [--] <workflow_type>
 #       Discover, validate, and source the plugin. Returns 0 on success,
 #       non-zero on any failure (error in WF_LOAD_ERROR). Sets WF_PLUGIN_DIR
 #       to the sourced plugin directory on success.
@@ -323,7 +326,7 @@ _wf_parse_manifest() {
 }
 
 # ---------------------------------------------------------------------------
-# wf_load_plugin [--workflows-dir DIR] <workflow_type>
+# wf_load_plugin [--workflows-dir DIR] [--] <workflow_type>
 #
 # Main entry point. Resolves the workflows root, finds the plugin directory
 # for <workflow_type>, validates its manifest, sources its workflow.sh, and
@@ -333,7 +336,11 @@ _wf_parse_manifest() {
 #   --workflows-dir DIR   Optional. Explicit workflows root (overrides the
 #                         two-tier env/path resolution). Used by tests and
 #                         the generator.
+#   --                    Optional. Ends the options: every word after it
+#                         is read as the type, one starting with `-`
+#                         included. Pass it when the type is free text.
 #   workflow_type         Required. The workflow type string to resolve.
+#                         Given more than once, the last one is used.
 #
 # On success:
 #   - Returns 0
@@ -344,7 +351,8 @@ _wf_parse_manifest() {
 #
 # On failure:
 #   - Returns non-zero
-#   - WF_LOAD_ERROR describes the failure (includes the workflow_type name)
+#   - WF_LOAD_ERROR describes the failure (includes the workflow_type name,
+#     or the option for an unknown option or a --workflows-dir with no value)
 #   - WF_PLUGIN_DIR is empty
 #   - wf_* stubs remain active (calling them returns non-zero)
 # ---------------------------------------------------------------------------
@@ -370,6 +378,10 @@ wf_load_plugin() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --workflows-dir)
+                if [[ $# -lt 2 ]]; then
+                    WF_LOAD_ERROR="wf_load_plugin: --workflows-dir needs a value (a workflows directory)"
+                    return 1
+                fi
                 _workflows_dir="$2"
                 shift 2
                 ;;
@@ -378,11 +390,17 @@ wf_load_plugin() {
                 shift
                 ;;
             --)
+                # Every word after `--` is a positional, read as the type even
+                # when it starts with `-`; as before `--`, the last one wins.
                 shift
+                if [[ $# -gt 0 ]]; then
+                    _workflow_type="${!#}"
+                fi
                 break
                 ;;
             -*)
                 echo "wf_load_plugin: unknown option: $1" >&2
+                WF_LOAD_ERROR="wf_load_plugin: unknown option: $1 (a workflow type starting with '-' goes after '--')"
                 return 1
                 ;;
             *)
@@ -399,13 +417,11 @@ wf_load_plugin() {
 
     WF_TYPE="$_workflow_type"
 
-    # Resolve the workflows root.
+    # Resolve the workflows root. The `||` keeps a failed resolve from ending
+    # a caller under errexit without touching the caller's own errexit setting.
     local _root=""
     local _root_exit=0
-    set +e
-    _root="$(_wf_resolve_workflows_root "$_workflows_dir")"
-    _root_exit=$?
-    set -e
+    _root="$(_wf_resolve_workflows_root "$_workflows_dir")" || _root_exit=$?
     if [[ $_root_exit -ne 0 || -z "$_root" ]]; then
         WF_LOAD_ERROR="workflow type '${_workflow_type}': cannot resolve workflows root (no valid directory found)"
         return 1

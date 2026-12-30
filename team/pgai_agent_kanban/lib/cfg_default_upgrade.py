@@ -215,7 +215,7 @@ def upgrade_cfg_defaults(
         return outcomes
 
     path = pathlib.Path(cfg_path)
-    original = path.read_text(encoding="utf-8")
+    original = ini.read_text_as_written(path)
     text = original
     applied = set()
     for outcome in pending:

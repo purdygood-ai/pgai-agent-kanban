@@ -44,7 +44,9 @@
 #   Asked to build an image that is not a kanban image name -- missing under
 #   "build", or under "rebuild" at all -- it builds and pulls nothing and
 #   refuses (exit 1). A build that fails stops the caller (exit 1) before
-#   anything is started, naming the flavor and container-build.sh's exit.
+#   anything is started, naming the flavor and container-build.sh's exit; its
+#   remedy is the build, with --dev-tree and an example checkout path when
+#   no configured checkout holds docker/build.sh.
 #   Inside an agent wake a build never runs: the container tier is
 #   operator-only, so the caller's whole command prints one SKIPPED line and
 #   exits 0 having built and started nothing (lib/container_tier.sh). A
@@ -103,6 +105,8 @@ _CONTAINER_IMAGE_REPOSITORY="pgai-kanban"
 _CONTAINER_IMAGE_DEFAULT_TAG="latest"
 _CONTAINER_IMAGE_FALLBACK_FLAVOR="debian"
 _CONTAINER_IMAGE_CATALOG="pgai_agent_kanban.container.image_catalog"
+# The example checkout path container-build.sh's no-checkout remedy names.
+_CONTAINER_IMAGE_EXAMPLE_DEV_TREE="/srv/develop/pgai-agent-kanban"
 
 container_image_kanban_tag() {
     local image="$1" repo tag
@@ -153,8 +157,9 @@ _container_image_default_flavor() {
     local answer="" repo_root="${_KANBAN_ROOT}"
     pgai_docker "${ENGINE}" images --no-trunc --format '{{.Repository}}|{{.Tag}}|{{.ID}}|{{.CreatedAt}}' \
         >"${_WORK}/images.out" 2>"${_WORK}/images.err" || return 0
-    # From a checkout the flavor order is that checkout's; from an install
-    # there is none, and a tie between tags on one image goes by name.
+    # From a checkout the flavor order is that checkout's; from an install it
+    # is the order the install's config/container-images.txt declares. A tie
+    # between tags on one image that names no declared flavor goes by name.
     script_dir_is_checkout "${_SCRIPT_DIR}" && repo_root="${_SCRIPT_DIR%/team/scripts}"
     answer="$(pp_run_ops "${_CONTAINER_IMAGE_CATALOG}" default-tag --repo-root "${repo_root}" \
         --images "${_WORK}/images.out" 2>/dev/null)" || return 0
@@ -289,11 +294,17 @@ container_image_ensure() {
     container_tier_require_outside_wake "${command[@]}"
     echo "${_SCRIPT_NAME}: ${note}: $(_container_image_quoted "${builder}" "${build_args[@]}")"
 
-    local rc=0
+    local rc=0 checkout
     bash "${builder}" "${build_args[@]}" || rc=$?
     if [[ "${rc}" -ne 0 ]]; then
         message="${_SCRIPT_NAME} refused: building flavor ${flavor} for image '${IMAGE}' failed (container-build.sh exit ${rc}; its output above names the failing step). Nothing was started."
         remedy="$(_container_image_quoted "${builder}" "${build_args[@]}")"
+        # With no checkout to build from, container-build.sh refused before any
+        # build; the remedy names one with --dev-tree, as its own remedy does.
+        checkout="$(resolve_global_dev_tree "${_KANBAN_ROOT}/kanban.cfg" 2>/dev/null)"
+        if [[ -z "${checkout}" || ! -f "${checkout%/}/docker/build.sh" ]]; then
+            remedy+=" $(_container_image_quoted --dev-tree "${_CONTAINER_IMAGE_EXAMPLE_DEV_TREE}")"
+        fi
         # BLOCK-WORTHY: an unusable build -- the image asked for could not be built, so nothing starts.
         pgai_emit_error_contract "${prefix}.build_failed" "${message}" "${remedy}"
         # CENSUS-ANCHOR: container-image-ensure-build-failed-01

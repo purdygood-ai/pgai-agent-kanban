@@ -13,6 +13,12 @@ lane, know these rough edges:
   than on the production lane. A task may leave partial work in its
   worktree; the worktree teardown contains it, and a reset re-derives the
   change from scratch.
+- **Provider errors in the wake log.** Only the result text of a Codex run
+  reaches the wake log, not its raw event stream. Every `error` and
+  `turn.failed` event of that stream is copied into the result text — its
+  JSON line, then an `ERROR: <message>` line — so a usage limit records the
+  provider pause and a 429 or 5xx stream error takes the transient retry,
+  as on the Claude lane.
 - **Authentication switching.** Hot-switching between API-key and OAuth
   authentication requires operator attention. Verify the lane authenticates
   (run one small task and watch the wake log) before leaving it unattended.

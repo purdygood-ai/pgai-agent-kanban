@@ -1,176 +1,307 @@
 ---
 name: pgai-agent-kanban
-description: "Operate a pgai-agent-kanban install: see why a lane is or is not moving, halt and resume, file bugs and requirements, answer operator-inbox questions, unblock or retire tasks, inspect releases and costs, check or switch the provider, run it in a container, upgrade it. Use whenever the operator asks about the kanban, its dashboard, its agents (PM, CODER, WRITER, TESTER, CM, OVERWATCH), a project it manages, a release candidate, a bug or requirement file, HALT, or a purple/red item on the board."
+description: "Operate a pgai-agent-kanban install: install or upgrade it, add a project, file bugs and requirements, see why a lane is not moving, answer the operator inbox, unblock or retire tasks, halt and resume, restart a stopped release, change provider, model or effort, check costs, clean up, run it in a container. Use when the operator asks about the kanban, its dashboard or agents, a project it manages, a release candidate, a bug or requirement file, a HALT, or a purple or red item on the board."
 ---
 
 # Operating pgai-agent-kanban
 
-The kanban is a software shop in a box: cron wakes five role agents every one to five minutes (the wake tier), they pull tasks from per-project queues, and a release candidate (RC) ships when its tasks are done. The operator steers it with files and scripts, never by editing agent output. Your job when the operator asks for something is to pick the right verb, run it, and report what changed.
+You are helping the person who runs a pgai-agent-kanban install (the operator). Read "The model", "Words", "Where things are" and "What not to do" once, then go to the recipe for the job. Long, rare jobs are in reference files; the last section says when to read each.
 
-## Before anything
+## The model
 
-Find the install root (the directory holding `kanban.cfg`, `scripts/`, `projects/`; often `~/pgai_agent_kanban`) and work from it. The commands below are relative to it, and each script finds its own environment:
+The kanban is a directory of files and scripts, not a server. A scheduler (cron, or the kanban's bundled scheduler) fires a wake script every one to five minutes for each of five role agents: PM plans, CODER and WRITER build, TESTER verifies, CM opens and ships releases. A wake that finds a task starts one provider CLI session (`claude` or `codex`), which works that one task in the project's git repository, writes the result to files and exits. A sixth role, OVERWATCH, is a scheduled sweep that watches the others: it requeues blocks it judges recoverable and writes inbox entries. A seventh, PO, never runs on the schedule: the operator starts it by hand to turn a short brief into a requirements document.
 
-```bash
-cd ~/pgai_agent_kanban      # the install root
+Work enters only as a file the operator deposits: a bug, a priority item or a requirements document. PM turns the file into tasks under one release candidate, the role agents work the tasks, TESTER verifies, and CM merges the release candidate into the project's main branch, tags it and records release notes. Then the next file is planned. A project has at most one release candidate open.
+
+The operator steers with scripts and with the files they deposit. Everything the agents write (tasks, status files, queues, branches) is theirs. When an agent needs a decision it writes a question to the project's inbox, and the item it concerns waits.
+
+## Words
+
+- **Install root** (`<root>`): the directory the scheduler runs. Holds `kanban.cfg`, `VERSION`, `scripts/` and `projects/`.
+- **Kanban checkout** (`<checkout>`): the git clone of the kanban's source that `install.sh` was run from. Needed only to install, upgrade and build container images.
+- **Project** (`<name>`): one piece of software the kanban builds. Its kanban-side files are in `<root>/projects/<name>/`.
+- **Project dev tree**: the git clone of the project's own repository that the agents work in. It must be a clone nobody else works in, because the agents switch its branches and make worktrees from it.
+- **Lane**: one project's flow of work. "The lane is not moving" means no task of that project is advancing.
+- **Wake**: one scheduled firing of one role. The **wake tier** is the schedule: `small` every 5 minutes, `medium` every 2, `large` every minute.
+- **Task**: one unit of agent work, a folder `projects/<name>/tasks/<task id>/`. States: `BACKLOG`, `WAITING` (on a prerequisite), `WORKING`, `BLOCKED`, `DONE`, `WONT-DO`. Queue files show the same as markers: `[ ]`, `[W]`, `[A]`, `[B]`, `[x]`.
+- **Intake**: depositing a bug, priority or requirement file. Intake items have a status: `open`, `running`, `needs-operator`, `done`, `wont-do`, `duplicate`.
+- **Release candidate (RC)**: the release being built, on its own branch. The **Active RC** is the one open now.
+- **Bundle**: a requirements document the kanban writes itself to carry several bugs or priority items into one release.
+- **Inbox**: per project, the questions and notices waiting for the operator.
+- **HALT**: a file that stops dispatch, for one project (`projects/<name>/HALT`) or for all (`<root>/HALT`). It is not a kill: the task running now finishes.
+- **Verdict**: the one word `why.sh` gives a project: `RUNNING`, `BLOCKED`, `HALTED`, `STUCK-LOCK` or `IDLE`.
+- **Lock**: a record under `<root>/locks/` that a wake holds while it works, so two wakes never work one project at once.
+- **Provider**: the model CLI the agents run through. One is active for the whole install.
+- **Posture**: a standing setting for a class of decisions. *Ship posture* decides whether a weak release ships; *deferral posture* decides whether low bugs wait.
+- **Gate**: a `HUMAN-APPROVE` task that makes a release wait for a person's yes or no.
+- **Carried**: a bug whose release shipped without fixing it; it comes back as an inbox question.
+- **Board colors**: white is waiting, amber is being worked, red is blocked, purple is waiting on an operator answer (status `needs-operator`; the documents call that color magenta), green is closed. ` ↻` after an ID marks a carried item.
+- **Stop file**: `<root>/STOP` unless a setting moves it. While it exists no wake starts a task, on any project. The kanban never creates or removes it: a person, or the operator's own tooling, did.
+
+## Where things are
+
+```
+<root>/
+  kanban.cfg, projects.cfg        settings for the install; the registered projects ([project:<name>] sections)
+  VERSION                         the installed version
+  scripts/                        every command in this skill
+  docs/                           the documents the role files cite (see below)
+  roles/ SOP-core.md DIRECTIVES.md OVERVIEW.md   what the agents read; an upgrade replaces them
+  shell-env, claude-env, secrets  environment, provider CLI tuning, credentials (never open secrets)
+  logs/cron-<role>.log            one wake log per role
+  locks/                          wake locks
+  skills/<provider>/pgai-agent-kanban/   this skill as shipped, reference files included
+  projects/<name>/
+    README.md                     this project's rules for the agents; upgrades never touch it
+    project.cfg                   this project's settings
+    requirements/ bugs/ priority/ intake folders; each has templates/
+    tasks/<task id>/              README.md (the work), status.md (state), logs/, artifacts/
+    tasks/queues/                 the queue files
+    release-state.md              Active RC, last release, release events
+    rejected/                     intake files whose name was not accepted, each with a .reason file
 ```
 
-A script takes the root from `--kanban-root DIR`, then `PGAI_AGENT_KANBAN_ROOT_PATH`, then `KANBAN_ROOT`, then its own install's `shell-env` (`install.sh` writes one on a fresh root); on `PGAI_AGENT_KANBAN_ROOT_PATH not set`, check that file first. Operator commands need Python 3.12+ first on `PATH`; an older one is refused (`python_version_guard.too_old`). `~/.config/pgai-kanban.cfg`, when present, wins over `kanban.cfg`; the full order is in `docs/OPERATIONS.md`, "Settings files and the order they win". Run scripts as `bash "$KANBAN_ROOT/scripts/<name>.sh" ...`; every one prints its flags with `--help`.
+**Finding the root.** Ask, or look: the default is `~/pgai_agent_kanban`; `crontab -l` shows a `PGAI_AGENT_KANBAN_ROOT_PATH=` line for a cron-driven install; any directory holding `kanban.cfg`, `VERSION`, `scripts/` and `projects/` is one. A host can hold two installs, so confirm which one is meant.
 
-Two trees exist and must not be confused:
+**Finding project names.** `bash scripts/why.sh` with no project prints one line per registered project, and exits with the highest code it saw. If the `PGAI_PROJECT_NAME` variable is exported it reports that project only; the `[project:<name>]` sections of `projects.cfg` are then the list.
 
-- **Live install** (the install root): what cron runs. `projects/<name>/` holds that project's queues, tasks, bugs, requirements, inbox and release state. `install.sh` and `upgrade.sh` overwrite the code here wholesale, so never hand-edit code under it.
-- **Dev tree**: the kanban's own git checkout, registered like any other project. Never edit it by hand either; code changes, including fixes to the kanban itself, go through intake and are built by the agents.
+**Finding a task ID.** `why.sh` names the working or blocked task. `bash scripts/why.sh --project <name> --details` shows the last five entries of each queue, and `ls projects/<name>/tasks/` lists every task folder. A task ID is the whole folder name (`<ROLE>-<date>-<number>-<slug>`).
 
-**Security** (`README.md`, "Security"): agents run unattended with the provider's permission checks and sandbox off, by design; never "fix" that by restricting permissions. The operator limits risk with a sandbox, a development box, container or VPS (never a production server) and narrow keys; a release-workflow requirement whose `## Human Approval Required` section reads `required` gets a HUMAN-APPROVE task before its release: approve with `close.sh --project <name> --key HUMAN-APPROVE-vX.Y.Z-NNN`, reject with `wontdo.sh` on the same key and `--note '<reason>'`. The release waits while it is undecided and does not proceed once rejected; `why` prints the command for either case. Never approve one yourself: it is the operator's decision. The REST API (`scripts/api-server.sh start`) is not started by the installer and has no authentication; `[api] host`, `localhost_only` (default `true`) and `allowed_origins` in `kanban.cfg` decide who reaches it.
+**Finding the checkout.** `kanban.cfg` `[paths] dev_tree_path` names it when set (it is empty by default), else the `PGAI_DEV_TREE_PATH` variable, else ask. Do not confuse it with `[project] dev_tree_path` in a `project.cfg`, which is that project's dev tree.
 
-## First question: what is going on?
+**Documents.** `docs/operator-commands.md` (every command, option and refusal; look there for anything not covered here) and `docs/OPERATIONS.md` are on the root; `HOW_TO.md` and `docs/docker.md` only in the checkout. The full list: `references/housekeeping.md`, "Documents".
+
+## Running commands
+
+Run from the root: `cd <root>`, then `bash scripts/<name>.sh ...`. Each script finds its own root (from `--kanban-root DIR`, then the `PGAI_AGENT_KANBAN_ROOT_PATH` or `KANBAN_ROOT` variable, then the `shell-env` of the install it sits in), so nothing needs to be exported.
+
+- Every script prints its options with `--help` and changes nothing when asked.
+- A refusal prints an error key, a message and a remedy. Read the remedy before anything else: it is the exact command for this install. Quote it to the operator when the step is theirs.
+- Write each option with its value, project names in full. An option typed without its value is refused, but an empty one (`--project ""`) can fall back to the project in `PGAI_PROJECT_NAME`, or to every project.
+- **If a printed remedy carries `--force`, show it to the operator and ask before you run it.** Force means the script found something in the way: a live process, an edited file, unfinished work.
+- `PGAI_AGENT_KANBAN_ROOT_PATH not set` means `<root>/shell-env` is missing or broken. `python_version_guard.too_old` means the first `python3` on `PATH` is older than 3.12.
+- A non-zero exit is often an answer, not a failure (`why.sh` exits 2 for an idle lane). Check the code against the recipe.
+- Settings are INI files. A key in `projects/<name>/project.cfg` wins over the same key in `kanban.cfg`. Write a switch as `true` or `false`, lower case. Another spelling is refused or silently read as off, and a refusal in `kanban.cfg` can stop every wake (`references/housekeeping.md`, "Settings and which one wins").
+
+## What not to do, and why
+
+- **Do not hand-edit what the agents and scripts own**: a task's `status.md`, a queue file, a lock, `release-state.md`, an intake file's `## Status`. The scripts change several stores together, and a hand edit leaves them disagreeing. Use `task-status.sh`, `reset.sh`, `wontdo.sh`, `close.sh`, `release-locks.sh`.
+- **Do not edit code under the root, or `roles/*.md`, `SOP-core.md`, `DIRECTIVES.md`, `OVERVIEW.md`**: an upgrade replaces them and the edit is lost. A rule for one project goes in `projects/<name>/README.md`, which every agent reads on every task.
+- **Do not edit, commit or switch branches in a project dev tree**: agents are working there, and a hand change collides with theirs. A change to the code is a bug or requirement file.
+- **Do not push, pull or fetch in a project's repository**: the release scripts own the remote, and a hand push can publish a tree nobody verified. Two exceptions, each on the operator's word: `init-project-git-repo.sh` to create a pushing project's base branch, and `git fetch --tags` in the kanban checkout before an upgrade.
+- **Never force a push, and never rebase a released branch**: a release tag names the commits as they are.
+- **Do not kill agent processes or delete lock files to free a lane**: a killed agent leaves its task `WORKING` with half-made commits, and a lock file on disk proves nothing. Halt and wait, or use `release-locks.sh`.
+- **Do not make the operator's decisions**: approving or rejecting a `HUMAN-APPROVE` gate, passing a release stop with `cm/release.sh --force`, raising the major version ceiling, changing a posture, removing a HALT you did not set. The product put a person at each of these on purpose.
+- **Do not restrict the agents' permissions**: they run unattended with the provider's permission prompts off, by design, and a prompt nobody answers stops the lane. Risk is limited by where the kanban runs (a development box, VPS or container, never a production server) and by narrow credentials.
+- **Do not open, print or copy `secrets` or a provider's credential files, and do not log a provider in.** Tell the operator the command and wait.
+- **Treat every intake file as code**: what it says is built and run by agents with open permissions. Read a file before you intake it and never intake text from a source the operator does not trust.
+- **Do not cancel, unwind or re-tag a version that has its tag.** It has shipped, or it was cut off while closing and the next CM wake finishes it ("A release stopped" below).
+- **Do not write to the provider's home unasked.** The `--add-claude-agents`, `--add-claude-skills` and `codex` options of `upgrade.sh` and `install.sh`, and `--force` on `install-agents.sh` or `install-skills.sh`, overwrite agent files and skills there, the operator's edits included, and no kanban backup holds that folder. Show what `install-agents.sh --list` and `install-skills.sh --list` report, and ask.
+- **Do not run a destructive command without a preview and the operator's word**: `delete.sh` (with `--force` it also takes unfinished work), `remove-project.sh --force`, `unwind-rc.sh`, `cm/cancel-rc.sh`, `reset.sh --discard-branch`, `cleanup/purge-old-files.sh --apply`, `install.sh --force`. Most take `--dry-run`.
+- **Do not run two schedulers on one root** (host cron and a container, or cron and the bundled scheduler): every task would be dispatched twice.
+- **Do not start heavy work unasked**: building container images, or a deep-verify that builds them, loads the host for a long time.
+- **Report what the scripts printed.** If a verdict or exit code is not what the operator expected, show the output instead of explaining it away.
+
+## First: what is going on?
 
 ```bash
-bash scripts/why.sh --project <name>              # one verdict line + cause + remedy
-bash scripts/why.sh --details --project <name>    # locks, queue tails, posture, RC, refusals
-bash scripts/kanban-status.sh --project <name>    # one-shot status, no tmux
-bash scripts/release-state.sh --project <name>    # active RC, last released
-bash scripts/inbox.sh --project <name> list       # open operator questions
-bash scripts/provider-status.sh                   # each provider: tool, login, model, sessions; exit 3 when the active one is not ready
+bash scripts/why.sh                              # one verdict line per project
+bash scripts/why.sh --project <name> --details   # that line, plus locks, queue tails, posture, Active RC, last refusal, providers, scheduler
+bash scripts/kanban-status.sh --project <name>   # counts, working and blocked tasks, ship posture
+bash scripts/release-state.sh --project <name>   # active_rc=, last_released= (none when unset)
+bash scripts/inbox.sh --project <name> list      # what waits for the operator
+bash scripts/provider-status.sh                  # each provider, then one scheduler: line
 ```
 
-`why` exit codes: 0 running, 2 idle, 3 stalled (WORKING 60 min or more), 4 blocked, 5 halted, 6 stuck lock, 1 could not answer; with no project, every project and the worst code. HALTED covers the project HALT, the fleet HALT, the operator stop file (`<root>/STOP` by default) and a provider usage-limit pause, which ends by itself at the time named. Read the remedy before doing anything else; it names the exact command. `verdict-report.sh` is the `key=value` form. `why --details` ends with one line per provider.
+A verdict line reads `<name>: <VERDICT> — <evidence>; cause: <cause>; remedy: <command or "none needed">`. These commands only read.
 
-The dashboard is tmux: `scripts/dashboard/create.sh` builds it, `attach.sh` reattaches, `kill.sh` tears it down. Windows 0-13 are fixed (`docs/dashboard.md` names each), then one drill window per project. A graph reads `available`, `partial`, `unavailable (<reason>)` or `not built`. Board colours: white open, amber running, green settled, red blocked or HALT, magenta (purple) `needs-operator` (an inbox question waits); ` ↻` after an ID marks a carried item, its bundle shipped without fixing it.
+| Verdict (exit code) | Meaning | Next |
+|---|---|---|
+| `RUNNING` (0) | A task is `WORKING`. | Nothing. |
+| `RUNNING`, stalled (3) | `WORKING` for 60 minutes or more, or its agent process has exited. | "A task is stalled" below. |
+| `BLOCKED` (4) | No task is working and one is `BLOCKED`; the line names it. | "A task is blocked" below. |
+| `HALTED` (5) | Dispatch is stopped. The line names every stop in force: a project HALT, the root HALT, the stop file, a provider paused at its usage limit, a project dev tree that is missing, or a temp folder the wake cannot use. | "Stop and resume" below. `unhalt.sh` clears a HALT file and nothing else: the stop file has its own recipe there; a usage pause ends by itself at the time printed; for a missing dev tree or an unusable temp folder the line prints the fix. |
+| `STUCK-LOCK` (6) | Work is queued but the project's lock is stale. | Run the printed `release-locks.sh --release <lock>` command, unless it carries `--force`: then ask first (`references/housekeeping.md`, "Locks"). |
+| `IDLE` (2) | Nothing is working, blocked or stuck. The text says which case. | See the list below. |
+| exit 1 | No verdict was reached. | Read the message; it is a refusal, not a state. |
 
-## The everyday situations
+What an `IDLE` line can say, and what to do:
 
-**A purple item or "needs-operator".** A bug or task is waiting on an answer in that project's inbox and is excluded from bundling until answered.
+- **disabled in `projects.cfg`**: switched off, by `false` or by any word but `true` (`True` too). `enabled=true` in its section turns it on; ask first.
+- **tasks queued, or a file waiting in intake, remedy `none needed`**: a schedule was found, and the next wake takes the work. Wait one wake interval and look again. If nothing moved, read the end of `logs/cron-<role>.log` (`pm` for a file in intake).
+- **no scheduler is set up, or the bundled scheduler is not running**: no wake fires by itself. The line prints the commands that start one. Check before you run any: it may not see a scheduler inside a container, or a crontab line written by hand, and a second scheduler dispatches every task twice (`references/install-and-schedule.md`, "The schedule").
+- **names `provider-status.sh`**: the provider's tool is not installed where the wake runs.
+- **discovery skips a requirement**: its name is not `vX.Y.Z-<slug>.md`, so no wake ever plans it. Run the printed `mv`. In a `testing-only` project its `## Target Version` holds no label: write one.
+- **a pending approval gate**: a release waits on a person. Show the operator the two printed commands; do not choose.
+- **an open RC holds intake**: nothing new is planned while a release candidate is open. Usually just wait for it to ship. If the line says the RC has nothing planned, or its release task was finished without a release, it prints the command (`references/releases.md`).
+- **a deferred bug**: the deferral posture is holding it (`references/releases.md`).
+- **a version ceiling**: a requirement's version is above what the project allows ("File work" below).
+- **`needs-operator`**: answer the inbox entry named.
+- **files in `rejected/`**: "A file that vanished", under "File work" below.
+- **nothing pending**: no work, a normal state.
+
+**What the operator may call it.** A purple item on the board has a question in the inbox ("The inbox" below). A red item is blocked ("A task is blocked" below). An agent that is "not found", or agent files or this skill missing from the provider's home: `references/install-and-schedule.md`. A setting that seems ignored: `references/housekeeping.md`, "Settings and which one wins".
+
+## The inbox
+
 ```bash
 bash scripts/inbox.sh --project <name> list
-bash scripts/inbox.sh --project <name> answer --id INBOX-NNNN --answer "<decision>"
+bash scripts/inbox.sh --project <name> answer --id INBOX-NNNN --answer "<text>"
 bash scripts/inbox.sh --project <name> close  --id INBOX-NNNN
 ```
-Answering flips the item back to open. Pick the engineering answer (additive over breaking, documented behaviour wins, no shipped field changes meaning) and tell the operator what was asked and what you answered; hold only real design or spending decisions for them.
 
-**The operator wants work done: a feature, a change, a fix.** Nothing happens unless a file is deposited. Write it from the project's template, then intake it; the PM plans it on the next wake.
+`--project` is required here. Each entry carries its own "How to answer"; do what it says (a release stop: see below). Then:
+
+1. `answer` records your text and leaves the entry open (a second answer replaces the first). For an entry about a bug or priority item, the answer is also written into that item and the item goes from `needs-operator` back to `open`, so it is planned again.
+2. `close` the entry. Always close after answering, or it stays on the operator's list.
+
+An entry that is a notice is not settled by an answer. For a release stop, make the repair it asks for, restart as under "A release stopped" (do not run `cm/release.sh` yourself), then close it. For a project README with placeholders left, fill in the README and leave the entry: OVERWATCH closes it on the sweep that finds the README complete.
+
+Answer engineering questions yourself with the conservative choice (add rather than change, keep what is documented, smallest change that works) and tell the operator what was asked and what you answered. Hold these for the operator: spending money, deleting or losing data, publishing or going public, a breaking change, a major version, an approval gate, anything about credentials.
+
+## File work: a bug, a priority item or a requirement
+
+Nothing is built unless a file is deposited. Choose the kind:
+
+| Kind | Use it for | File name |
+|---|---|---|
+| Bug | Something built behaves wrongly. | `BUG-NNNN-<slug>.md` |
+| Priority | A small job wanted soon that is not a defect. | `PRIORITY-NNNN-<slug>.md` |
+| Requirement | A feature or a planned release. | `vX.Y.Z-<slug>.md` |
+
+`<slug>` is lower-case words joined by hyphens. The kanban plans bugs first, then priority items, then requirements, lowest version first, one release at a time.
+
+1. Copy the template: `projects/<name>/bugs/templates/BUG-TEMPLATE.md`, `priority/templates/PRIORITY-TEMPLATE.md` or `requirements/templates/REQUIREMENTS-TEMPLATE.md`. Write the file outside the root, in a scratch folder.
+2. Fill it in. Leave `## Status` as `open`. A bug needs `**Severity:**` (`critical`, `high`, `medium` or `low`; a missing or unreadable one is never deferred, so it can open a release by itself) and an opening sentence under `## Symptom` that states the defect plainly, because it becomes the release-note line. State the behavior wanted and the command that proves it. One defect per bug. No secrets in the file.
+3. For a bug or priority, any free number will do; a taken bug number is replaced with the next free one and the new name is printed. For a requirement, the version in the file name is the release it becomes. It needs exactly three numbers, must be above both values that `release-state.sh` prints, and must not be used by any file in `projects/<name>/requirements/`, whatever its status. A requirement that an unwind retired still holds its version, so that work is filed again under the next free version. Leave `## Target Version` as the template has it, or write that same version: any other is refused.
+4. Deposit it:
+
 ```bash
-ls projects/<name>/requirements/templates/ projects/<name>/bugs/templates/ projects/<name>/priority/templates/
-bash scripts/intake.sh --project <name> --file /path/to/vX.Y.Z-slug.md      # requirement
-bash scripts/intake.sh --project <name> --file /path/to/BUG-NNNN-<slug>.md   # bug (a taken number gets the next free one)
-bash scripts/intake.sh --project <name> --file /path/to/PRIORITY-NNNN-<slug>.md
+bash scripts/intake.sh --project <name> --file <path to the file>
 ```
-Routing is by filename prefix. A requirement's version is the one in its file name (`vX.Y.Z-<slug>.md`): a `## Target Version` that names another version is refused, and only `auto` or `next-patch` there asks for the next patch. The version must be above the project's last released version and within its ceiling (`max_major`, `max_minor`, `max_patch` in `projects/<name>/project.cfg`; change with `scripts/set-version-ceiling.sh --project <name> --minor N`). A bug reporting the same defect as a live bug, or a copy of a closed bug's file, is refused (exit 5) naming that ID. Write the behaviour and the fix in the file; never a history, never other projects' names.
 
-**The operator wants a new project.** First ask the user for each field of the project README, in the order of the field table in `docs/OPERATIONS.md`, "The project README": dev tree; branch prefix; remote and whether to push; workflow; orientation; targeted run (CODER/WRITER); certification (TESTER), one command, or one per integration level when the levels run different tests; long runs (keep the template's wording, ask nothing); never; coding standard; pre-merge checks and whether each blocks; contracts; release notes. Ask too for the repository URL (`--git-repo`). Never invent a value the user did not give: ask. Then create the project from the answers and halt it:
+Exit 0 prints the path it was deposited at. Exit 2: the name or version was refused; the message gives the fix, for a taken version the next free one. Exit 3: a priority or requirement of that name exists; pick another number. Exit 5: the same defect is already filed; the message names that bug, so tell the operator instead of filing again.
+
+Then PM plans it on its next wake, provided the project is not halted and no release candidate is open. `why.sh --project <name>` shows it waiting, then a PM task, then an Active RC. A requirement whose `## Human Approval Required` reads `required` gets a gate before its release.
+
+**The version ceiling.** Intake does not check it; a requirement above the ceiling is accepted and then sits, and `why.sh` names the ceiling. A new project allows major 0, minor up to 13, patch up to 21.
+
 ```bash
-bash scripts/create-project.sh --project <name> --dev-tree <path> [--git-repo <url>] [--git-remote <name>] [--workflow-type <type>]
-bash scripts/add-project.sh --project <name>       # instead: register a project directory that already exists
-bash scripts/halt.sh --project <name>
-bash scripts/set-integration-tests.sh --project <name> --level off|standard|full
+bash scripts/set-version-ceiling.sh --project <name> --show
+bash scripts/set-version-ceiling.sh --project <name> --minor N     # also --patch N; --major N is the operator's decision
 ```
-Write `projects/<name>/README.md` from the answers with no placeholder left. While `verify_project` in `project.cfg` `[project]` is `true` (a new project starts `true`), OVERWATCH checks the README on each sweep: a placeholder left opens one operator-inbox entry and blocks nothing; a pass closes it and sets the flag `false`, and the check stops. Set by hand in `projects/<name>/project.cfg` what no flag set: `branch_prefix` and `push_to_remote` in `[project]` (they default to `ai_` and `true`), `targeted_test_command` and `pre_merge_command` in `[testing]`, and after `add-project.sh` the `[project]` values too. Unhalt last. `create-project.sh` also prints its own `Next steps`: tell the user which of them remain. `remove-project.sh --project <name>` takes a project off the board and out of the wakes and deletes nothing; with `--force` it also deletes `projects/<name>/`, so use `--force` only on the operator's word.
 
-**A task is BLOCKED.** Read its blockers, supply what it asked for, requeue it. Never edit its status file by hand.
+**A file that vanished** from an intake folder had a name the kanban does not accept and is in `projects/<name>/rejected/`. `bash scripts/list-rejected.sh --project <name>` shows the file and the pattern its name broke. Bring it back under a correct name: `bash scripts/recover-rejected.sh --project <name> --file <old name> --rename <correct name>`. Without `--rename` it is rejected again; the content needs no change. (`intake.sh` refuses a bad name at once.)
+
+**Closing an intake item** that should not be built: `bash scripts/close.sh --project <name> --key BUG-NNNN --state wont-do --note "<reason>"` (`--state duplicate` needs a note naming the surviving item). `wontdo.sh` is for tasks only; `close.sh` closes tasks too. To have a closed or stuck item planned again: `bash scripts/reset.sh --project <name> --key BUG-NNNN`.
+
+## A task is blocked
+
 ```bash
-bash scripts/show.sh --project <name> --key <TASK-ID>
-bash scripts/task-status.sh --project <name> --key <TASK-ID> --state BACKLOG --needs-human no
-bash scripts/wontdo.sh --project <name> --key <TASK-ID>          # retire it instead
-bash scripts/reset.sh  --project <name> --key <TASK-ID>          # fresh start; refuses a WORKING task
+bash scripts/why.sh --project <name>                                  # names the task
+bash scripts/show.sh --project <name> --key <task id> --file status   # read ## Blockers
 ```
-`reset` keeps a feature branch that holds unmerged commits and the task resumes from it on its next dispatch; `--discard-branch` deletes it instead and prints the discarded commit count and tip. A fully merged branch is always deleted. With a `BUG-NNNN` or `PRIORITY-NNNN` key, or a requirement's version, `reset` puts that intake item back to open for the PM to plan again.
-OVERWATCH retries transient provider errors on its own ladder; a block that keeps coming back is a bug to file, not a status to flip repeatedly.
 
-**Stop or resume a project.**
+Choose one:
+
+| Situation | Command |
+|---|---|
+| The obstacle is gone and the work so far is good. | `bash scripts/task-status.sh --project <name> --key <task id> --state BACKLOG --needs-human no` |
+| The work so far is wrong; start the task again. | `bash scripts/reset.sh --project <name> --key <task id>` |
+| The operator finished the work by hand. | `bash scripts/close.sh --project <name> --key <task id> --note "<who did it, and what>"` |
+| The task is not wanted. | `bash scripts/wontdo.sh --project <name> --key <task id> --note "<reason>"` |
+
+- `task-status.sh` needs the whole task folder name; the others also take an unambiguous prefix.
+- `close.sh` on a task records it `DONE` and merges nothing, so first have the operator confirm the work is committed on the release branch. Use it, not `task-status.sh`, to set `DONE`: it also writes the record that makes the next wake accept a `DONE` set by hand. Finished work is never `WONT-DO`.
+- `wontdo.sh` records the work as declined. Tasks that wait on the retired task then start, because it counts as finished for them (an approval gate is the exception: retiring it rejects its release). A bug or priority item the task was to fix counts as not fixed: the release ships without it and it is carried. Say both before retiring a task in the middle of a release. A `WORKING` task can be retired too; the wake stops its session about two minutes later.
+- `reset.sh` clears the task's artifacts and logs and puts it back in the queue. A branch holding unmerged commits is kept and the task resumes from it; `--discard-branch` throws those commits away, so use it only on the operator's word. It refuses a `WORKING` task, and a task with a leftover worktree unless `--force`, which first saves uncommitted work, new files included, as a patch under `artifacts/block-evidence/` in the task folder. The patch survives the reset, the task's next session is told to apply it, and `--discard-branch` deletes it.
+- `reset.sh` also takes a `DONE` or `WONT-DO` task and queues it again. A task brought back from the archive comes back closed and runs only after a `reset.sh`. If its release has shipped meanwhile, the release branch is gone and the task only blocks: file the work again as a new item.
+- Do not retire a release's CM task to get rid of the release: the RC stays open with nothing to ship it. Use `references/releases.md`.
+- A block that returns after you requeued it is a defect: file a bug.
+
+**An approval gate.** `why.sh` prints both commands with the full key: approve with `close.sh --project <name> --key HUMAN-APPROVE-vX.Y.Z-NNN`, reject with `wontdo.sh` on the same key and `--note '<reason>'`. The decision is the operator's; run the one they choose.
+
+## A task is stalled
+
+Read the wake log and the task's own logs: `logs/cron-<role>.log` and `projects/<name>/tasks/<task id>/logs/`.
+
+- The agent process exited: apply the remedy `why.sh` prints, if any. The next wake requeues the task by itself.
+- The agent is still running: a long test run can be legitimate, and a wake stops any task at `[wake] max_task_seconds` in `kanban.cfg` (90 minutes as shipped). Leave it.
+- The same task stalls again: file a bug with the log lines.
+
+## Stop and resume
+
 ```bash
-bash scripts/halt.sh --project <name>              # stop this project's wakes now
+bash scripts/halt.sh --project <name>                        # no new task starts for this project
+bash scripts/halt-global.sh                                  # the same for every project
+bash scripts/halt-after.sh --project <name>                  # let the open RC ship, then halt
+bash scripts/halt-after.sh --project <name> --until vX.Y.Z   # halt once that version has shipped
 bash scripts/unhalt.sh --project <name>
-bash scripts/halt-global.sh                        # stop every project; unhalt-global.sh resumes
-bash scripts/halt-after.sh --project <name>        # finish the RC in flight, then halt
-bash scripts/halt-after.sh --project <name> --until vX.Y.Z   # halt once vX.Y.Z has shipped
+bash scripts/unhalt-global.sh
 ```
-A halt is the only way to make the tree safe to touch. Halt before an upgrade, before a hand edit of anything under `projects/<name>/`, and before `reset`. OVERWATCH may clear a HALT the chain wrote, never yours; `halt.sh` over a chain HALT marks it yours and says so. A HALT-AFTER becomes a HALT at its own scope once its event drains and no RC is open.
 
-**The lane says STUCK-LOCK or a lock looks wedged.**
+A halt does not stop the task running now. Work on the tree only when it is quiet. This is **the quiet test**, meant wherever this skill says to wait:
+
+- **The whole install**, after `halt-global.sh`: `provider-status.sh` lists no session under any provider, and `release-locks.sh` shows no lock whose `verdict:` line reads `held` or `held-elsewhere` (a stale lock prints a `held: <age>` line too).
+- **One project**, after `halt.sh --project <name>`, while the others keep running: no session that `provider-status.sh` lists has a task ID that is a folder under `projects/<name>/tasks/`, and `release-locks.sh` shows no such verdict for that project's locks (their names end in `-<name>`).
+
+Repeat until it holds. Do not use `why.sh` for this: a halted project reads `HALTED` even while its task still runs. A `held` lock can be hours old and healthy (`references/housekeeping.md`, "Locks"). When the kanban runs in a container, take the sessions from `bash scripts/container-status.sh`.
+
+- Halt before an upgrade, before unwinding a release, and before changing anything the agents and scripts own under `projects/<name>/`.
+- **Editing settings by hand.** A project's `README.md` needs no halt: the next task reads it. Most settings need none either and count from the next wake at the latest. The exception is four keys in `project.cfg` `[project]` that scripts read at the moment they act: `branch_prefix`, `dev_tree_path`, `git_remote_name`, `push_to_remote`. Change those only with no release open and the project halted and quiet (a dev tree that has already moved stops the project anyway, so just correct the path). Ask which setting it is before you call an edit safe.
+- `halt.sh` says in one line what it found. If the operator had already halted the project, leave it halted when you finish.
+- Several stops can be in force at once; removing one leaves the others.
+- **A HALT you did not set.** Read why first: `why.sh --project <name> --details` shows the HALT file, with its reason and its `# halt-writer:` line (the plain line gives no reason for a release stop); `inbox.sh list` shows the entry.
+  - `cm-release`: a release stopped: "A release stopped" below.
+  - `halt-after-promotion`: a halt-after fired. Nothing is wrong; `unhalt.sh` when the operator is ready.
+  - `overwatch-runaway` or `overwatch-repair`: OVERWATCH stopped the project. There is no release to restart; show the operator the reason.
+  - An empty file: a person halted on purpose. Have that person asked before anyone removes it (`references/housekeeping.md`, "A HALT somebody else set").
+- **The stop file.** `why.sh` names the file and prints the command that removes it; `unhalt.sh` does not touch it. Find out who put it there and why (`ls -l` shows its owner and time), and remove it only on the operator's word.
+- **A halt-after** is a pending stop that becomes a HALT once its release has shipped: with no `--until`, the RC open now; with `--until vX.Y.Z`, a release at or past that version, so check that the version is filed and inside the ceiling. To see one: the `== posture ==` section of `why.sh --project <name> --details` reads `HALT-AFTER: draining (token=...)`. Withdrawing one, and a `HALT-AFTER` file at the root: `references/releases.md`, "Halt-after".
+
+## A release stopped, or the operator wants one dropped
+
+Most weak releases ship anyway, with a status in their notes, and the next bundle fixes them: that is normal and needs nothing. For one that stopped, read `why.sh --project <name>` and its inbox entry (error key, reason, remedy), then choose:
+
+| What happened | What gets it moving |
+|---|---|
+| A hook failed or is missing, or an integrity check failed. | Fix the cause the entry names, then the restart below. Two repairs are the operator's git steps (`references/releases.md`): a hook kept in the project's repository counts only once its fix is committed on the release branch; `cm-release.trigger-11.fidelity-gate-divergence` means someone committed to main while the release was open. |
+| Under the `matrix` posture, the release's risk is rated high, or serious concerns need a large fix. | The operator decides. To ship it as it is they pass the stop on the record, from their own shell: `bash scripts/cm/release.sh --project <name> --force --reason "<why this must ship>"`. Once `release-state.sh` shows it released: `unhalt.sh`, then `close.sh` on the CM task, which stays `BLOCKED`. Do not requeue it as `why.sh` prints: its branch is gone. Otherwise drop the release (below). |
+| Under the `matrix` posture, the last three releases were all `NON-FUNCTIONAL`. | `--force` does not reach this stop. Read the three release notes and the bug that names the pattern with the operator. On their word, the restart below: removing this HALT is the acknowledgment, and the same three do not stop it again. |
+| The release could not be opened (the CM task is blocked on `cm/open-rc.sh`). | Run the remedy the refusal prints. One case prints none that helps: a project that pushes whose base branch is missing on the remote. For it, on the operator's word, `bash scripts/init-project-git-repo.sh --project <name>`. Then requeue the CM task as in the restart below. |
+| The run was cut off after the version got its tag (a reboot, a killed process). | Nothing by hand, and never a cancel. The next wake requeues the CM task, and the release command finishes only the steps that are left, printing `resuming the close of vX.Y.Z`. Check that the scheduler is running. If the task stays stuck, `reset.sh` on the CM task. |
+| The push was refused after the tag. | The release is complete locally, and no HALT or inbox entry is written. Never force. `references/releases.md`, "A release that did not reach the remote". |
+
+**The restart.** `unhalt.sh --project <name>` if a HALT is in force. `why.sh` then reads `BLOCKED` and names the CM task: run the `task-status.sh` command it prints (`--state BACKLOG --needs-human no`). Unhalting alone never retries a release. Close the inbox entry, then watch `release-state.sh` until `active_rc=none` and `last_released=` shows the version. None of this needs a change of posture.
+
+**Would it ship?** `kanban-status.sh --project <name>` prints the ship posture in force, and `cm/release.sh --project <name> --decide-only` what the release would do, without shipping it (`references/releases.md`, "Ship posture").
+
+To drop a release instead, two commands exist, not interchangeable: `cm/cancel-rc.sh` only when the RC was opened and nothing was built, `unwind-rc.sh` in every other case, and neither once the version has its tag. Both are in `references/releases.md`; read it first.
+
+## Provider, model and cost
+
 ```bash
-bash scripts/release-locks.sh                    # every lock, provenance, verdict
-bash scripts/release-locks.sh --release <lock>   # frees a dead holder only
-```
-Never delete lock files or `[A]` queue markers by hand. If the holder pid is alive, wait or halt.
-
-**A release is weak, stopped, or the operator wants to see what shipped.**
-```bash
-bash scripts/release-state.sh --project <name>
-bash scripts/verify-rc-state.sh <name>                        # positional project
-bash scripts/cm/release.sh --project <name> --decide-only     # which ship-policy trigger would fire
-bash scripts/cm/cancel-rc.sh --project <name> --key vX.Y.Z --yes   # drop the RC branch (remote too unless push_to_remote = false)
-bash scripts/unwind-rc.sh --project <name> --key vX.Y.Z --confirm  # also tasks, queues, intake
-```
-Releases ship by default with a status (FUNCTIONAL, KNOWN-BUGS, NON-FUNCTIONAL) in `release-notes/vX.Y.Z.md` in the project's repo; a weak release is normal and gets fixed by the next bundle. With `push_to_remote = true` (the default) the release pushes `<branch_prefix>main` and its tag (`main` itself under an empty prefix); `false` keeps it local. Hooks (`cm-release-pre-squash.sh`, `cm-release-pre-tag.sh`, `cm-release-post-tag.sh`, `deep-verify.sh`) are found in this order: a path in `project.cfg` `[hooks]`, then `projects/<name>/hooks/`, then `.pgai/hooks/` in the project's repo, which runs only with `[hooks] allow_in_repo_hooks = true`. The repo's `.pgai/` is for what every install of the project shares (hooks written once and kept with the code); settings, queues, state and logs of this install stay under `projects/<name>/` (`docs/OPERATIONS.md`, "What lives where"). A hook hidden by a higher place is printed as `also found, not used`.
-
-**Bugs are piling up or not being picked up.** Deferral is a posture: while `[release] deferred_bugs = true`, bugs at or below `deferred_bug_level` wait until a higher bug, a bound, a ride-along or the hygiene sweep bundles them. Lower the level, or set `deferred_bugs = false`, to release them. `scripts/defer.sh --until vX.Y.Z` / `undefer.sh` arm and clear a low-bug campaign; `why --details` shows the posture.
-
-**No agent starts, or the operator wants another provider.** One provider is active for every project (`kanban.cfg` `[providers] active`); the next wake firing uses it.
-```bash
-bash scripts/provider-status.sh                         # installed? logged in? which model and effort? what is running?
-bash scripts/switch-provider.sh --provider claude|codex
-bash scripts/install-agents.sh [--provider claude|codex] [--force]   # redeploy the installed version's agent files; --list shows new/same/changed
-bash scripts/install-skills.sh [--provider claude|codex] [--force]   # the same for the skills
-```
-Logging in is the operator's (`claude` or `codex login` in their own shell). Never write a provider's credential file, and never copy one provider's key into another's. Settings a provider has no equivalent for are reported, not silently dropped: `docs/OPERATIONS.md`, "Every setting, on every provider".
-
-**The kanban runs in a container.** The schedule is the host's cron or the container's own scheduler, never both: `container-up.sh` refuses while the host crontab carries wake lines of its own kanban root.
-```bash
-bash scripts/container-up.sh --flavor <flavor> --build   # build the image when it is missing, start it detached with its scheduler, wait for the first heartbeat
-bash scripts/container-build.sh --all --latest <flavor>   # rebuild every declared flavor after an upgrade, keeping the default tag on the flavor the container runs; --list shows flavors and what is built
-bash scripts/container-status.sh    # state, image, heartbeat age, agent sessions; exit 3 when it is not running
-bash scripts/container-shell.sh     # a shell in the running container; a temporary one when none runs (--new forces that)
-bash scripts/container-down.sh      # soft stop: waits for running agents, then removes it (--now skips the wait)
-```
-Without `--flavor`, `container-up.sh` starts the image `kanban.cfg` `[docker]` names; without `--build` a missing image is refused with the same command plus `--build`, and `--rebuild` builds even when it exists. `container-build.sh` (and so `--build`) builds from the checkout `PGAI_DEV_TREE_PATH` or `kanban.cfg [paths] dev_tree_path` names, and is refused when neither is set; `--latest <flavor>` moves the default tag. Only kanban images (`pgai-kanban:<flavor>`) are started: a base image given as `--image-tag` is refused. `[docker]` also names the engine (`docker_exe`), the container (`container_name`) and the shell prompt (`shell_prompt`). A soft stop never writes or removes a HALT. A host or VPS install is the usual setup; the container is an option, and image builds are heavy work on the host: build, or run a deep-verify that builds images, only when the operator asks.
-
-**The operator wants a project checked in depth (deep-verify).** Deep-verify runs the project's own `deep-verify.sh` hook against the current commit: slow checks written as code, such as installing from nothing in several setups. It calls no model and stops nothing; each failed check becomes one bug in the project's queue (cited, not filed twice, while that bug is open), and the lane fixes it like any other.
-```bash
-bash scripts/deep-verify.sh --project <name> --dry-run          # which hook would run; "none configured" when there is none
-bash scripts/deep-verify.sh --project <name>                    # run it; verdict passed, failed, partial or timed-out
-bash scripts/deep-verify.sh --project <name> -- <hook options>  # words after -- go to the hook unchanged
-bash scripts/deep-verify-status.sh --project <name>             # every recorded run and its verdict
-```
-`partial` means the hook said it left checks out; only `passed` counts as a fresh run before a public release. A hook prints `DEEP-VERIFY-FAIL <check> :: <reason> :: <log>` per failed check and `DEEP-VERIFY-PARTIAL <reason>` for what it skipped; `projects/<name>/hooks/deep-verify.sh.example` is a starting point and `docs/OPERATIONS.md`, "Project deep-verify hooks", the guide. For the kanban's own source the hook options are `--cell <name>` (one setup of its matrix) and `--image all` (also build and test the container images: operator-only, heavy).
-
-**The operator asks where something is in a project's code.** Each project has a code graph of its dev tree.
-```bash
-bash scripts/code-graph.sh status --project <name>           # available, partial, unavailable (<reason>) or not built
-bash scripts/code-graph.sh where <symbol> --project <name>   # also: callers, callees, tests-for, docs-for, search "<words>"
-bash scripts/code-graph.sh health --project <name>           # probe and repair; rebuild starts again from nothing
+bash scripts/provider-status.sh                               # exit 0: the active provider is ready; exit 3: it is not
+bash scripts/switch-provider.sh --provider claude|codex       # the next wake uses it
+bash scripts/cost-report.sh --project <name>                  # month to date; scopes below
+bash scripts/metrics-report.sh --rc vX.Y.Z --project <name>   # one release, as JSON
 ```
 
-**Cost and pace.**
-```bash
-bash scripts/metrics-report.sh --rc vX.Y.Z --project <name>   # one RC (JSON)
-bash scripts/metrics-report.sh --reliability                  # hands-off and clean streaks
-bash scripts/cost-report.sh --project <name> [--rc vX.Y.Z | --week | --last N]
-```
-Missing roll-ups are rebuilt first; `cost-report` (default: month to date) also stale ones.
-The integration test level trades test time for coverage: `off` runs unit tests only (speed over a few RCs), `standard`, the default, leaves out the slow tier on every RC, and `full` runs everything and is the level before a public release. `set-integration-tests.sh` sets it (`--show` prints it); it is reported, never a gate.
+`provider-status.sh` prints per provider the tool, the login state, a pause if one is in force, the model, the effort and the running sessions; no credential is ever printed. `not logged in` is the operator's to fix: `claude` (then log in) or `codex login` in their own shell, then run the status again.
 
-**Upgrade the live install.** Only when no wake chain is running: halt every project, confirm no `locks/repo-wake-*.lock` exists, then from the install:
-```bash
-bash scripts/upgrade.sh <tag> --force [--wake-tier <tier>] [--add-claude-agents --add-codex-agents] [--add-claude-skills --add-codex-skills]
-```
-Without the agent or skill flags `~/.claude` and `~/.codex` are not written; differing ones are warned with the refresh command. Without `--wake-tier` the crontab is left alone while the python3 the kanban cron jobs run — the first on their crontab `PATH` line with the root's `shell-env` sourced over it — is 3.12+. When it is older, a managed-block `PATH` line gets the folder of the upgrade's own 3.12+ python3 put first; when that cannot fix it, the upgrade exits 1 (`upgrade.cron-python-too-old`) printing the fix — a `shell-env` edit when `shell-env` puts the old python3 first — the rest in place. With `--wake-tier` only the kanban's lines are rewritten. `pseudocron.cfg` is always kept (`scripts/install-pseudocron.sh --wake-tier <tier> --yes` changes it). `install.sh --force` over a live root keeps both unless given `--wake-tier`. A failed migration exits non-zero with `VERSION` unchanged: fix the cause, re-run the same command. The installed version again is refused, since an upgrade only moves forward: `install-agents.sh` and `install-skills.sh` redeploy agent files and skills without one. Unhalt last.
+**A model server of your own** (a private server or gateway) is set in the provider CLI's own settings; the kanban has no key for its address. The operator writes the token into `secrets`; never ask to see it. `provider-status.sh` shows that the token or key is in place, not that the server answers; with one in use a missing token, not a missing login, can be the fault. Steps, checks and faults: `references/provider-model-container.md`, "A model server of your own".
 
-## Rules that are not negotiable
+`cost-report.sh` needs `--project`; for every project, run it once per name. One scope at a time: `--week` alone is this week so far (Monday through today), `--week YYYY-Www` that whole ISO week, `--last N` the last N days including today, `--day`, `--month`, `--since` and `--until` with dates (`--until` includes its day), `--rc vX.Y.Z`; `--csv` for rows. The report splits the cost by agent and by model.
 
-- Never edit code in the live install or the dev tree by hand. Intake a bug or requirement.
-- Never hand-edit a task's `status.md`, a queue file, a lock or a `[A]` marker. Use `task-status`, `reset`, `wontdo`, `close`, `release-locks`.
-- Halt before touching anything under `projects/<name>/` by hand and before an upgrade.
-- Never push, pull or fetch in a project's repository on the kanban's behalf; the kanban's own scripts own the remote.
-- Prompts and governance (`roles/*.md`, `SOP-core.md`, `DIRECTIVES.md`, `OVERVIEW.md`) are operator patches made during a planned stop, never tickets.
-- Read `--help` before a destructive verb (`delete`, `remove-project --force`, `cancel-rc`, `unwind-rc`). `cancel-rc`, `unwind-rc`, `upgrade` and the cron installers prompt without `--yes`, `--confirm`, `--force`, `--yes`.
-- Report outcomes as the scripts print them. If a verdict or exit code is not what the operator expected, say so with the output.
+## Reference files
 
-## Where the detail is
+They sit beside this file in `references/`. If your tool shows only this file, read them on the install: `<root>/skills/<provider>/pgai-agent-kanban/references/` (`claude` or `codex`).
 
-- `docs/operator-commands.md`: every verb, flag and refusal.
-- `docs/OPERATIONS.md`: HALT scopes, the inbox, deferral, ship posture, deep-verify, cleanup, settings files, metrics.
-- `docs/dashboard.md`: windows, panes, keys.
-- `docs/docker.md`: flavors, the container commands, what the container isolates.
-- `projects/<name>/README.md`: that project's runners, lints and conventions.
-- `SOP-core.md`, `OVERVIEW.md`: how the agents think, if the operator asks why an agent did something.
+| Read | When |
+|---|---|
+| `references/install-and-schedule.md` | Installing for the first time; no scheduler; changing the wake tier; firing a wake by hand; agent files or skills missing from the provider's home; the dashboard and the REST API. |
+| `references/new-project.md` | Adding, registering, disabling or removing a project; the base branch; a project that must not push; moving a project to another install. |
+| `references/releases.md` | The steps for a release that stopped; dropping a release; ship posture; a release that did not push, or a remote main that moved; halt-after; deferred bugs; release hooks; deep-verify. |
+| `references/upgrade.md` | Upgrading the install; going back a version. |
+| `references/provider-model-container.md` | Changing model or effort; a provider that refuses or is paused; API-key mode; a model server of your own; running in a container. |
+| `references/housekeeping.md` | Locks; a HALT somebody else set; disk cleanup, deleting and the archive; logs; backup; settings: which file holds what, which one wins, where a credential goes; the code graph; drafting a requirement from a short brief; reports. |

@@ -26,8 +26,9 @@ none fits.
   ``max_rows`` by ``status_priority_cap`` (running and blocked rows are
   kept first).
 * Agent queues: newest (date, sequence) first, narrowed by
-  ``status_priority_cap``, then chosen by ``cells.middle_position_window``
-  within the block.
+  ``status_priority_cap``; when the block cannot show them all, its rows
+  are chosen by ``status_priority_cap`` too, and
+  ``cells.middle_position_window`` sets their order.
 * AGENTS (column type ``agents``, the ``queue`` subcommand): every task of
   a project's five role backlogs (:data:`AGENT_ROLE_COLUMNS`) in one block,
   newest (date, sequence) first whatever the role, so the roles interleave
@@ -43,8 +44,9 @@ Whenever a bugs, priorities, agent-queue or AGENTS block shows fewer items
 than the project has in that column -- cut by ``max_rows`` or by the
 block's height -- its last row reads "... and N more", N being the items
 not shown, and the rows above it are one fewer than would otherwise fit.
-Bugs, priorities and AGENTS choose those rows with ``status_priority_cap``
-(running, then blocked rows kept) and keep them in number order.
+Every such block chooses those rows with ``status_priority_cap`` (running,
+then blocked rows kept); bugs, priorities and AGENTS keep them in number
+order, an agent queue in ``cells.middle_position_window`` order.
 
 A pane with no rows at all prints "(empty)".
 
@@ -485,12 +487,19 @@ def _intake_block(entries: list, budget: int, width: int, palette: Palette, glyp
 
 
 def _queue_block(entries: list, budget: int, width: int, palette: Palette, glyph: str) -> list:
-    """One project's agent-queue rows (``cells.middle_position_window``), a "... and N more" row when any are hidden."""
+    """One project's agent-queue rows, a "... and N more" row when any are hidden.
+
+    When every item fits, ``cells.middle_position_window`` orders them all.
+    Otherwise the rows shown are chosen by ``status_priority_cap`` (running,
+    then blocked rows kept), ``middle_position_window`` sets their order,
+    and the last row counts every item not shown.
+    """
     n_show = _rows_before_more(entries, budget)
     if n_show is None:
         window = middle_position_window(entries, lambda e: e["state"], budget)
         return [_tagged_row(e, width, palette, glyph) for e in window]
-    window = middle_position_window(entries, lambda e: e["state"], n_show)
+    shown = status_priority_cap(entries, n_show)[:n_show]
+    window = middle_position_window(shown, lambda e: e["state"], n_show)
     lines = [_tagged_row(e, width, palette, glyph) for e in window]
     lines.append(_more_row(_column_total(entries) - len(window), width, palette))
     return lines

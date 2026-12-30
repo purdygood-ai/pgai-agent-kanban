@@ -171,6 +171,24 @@ _archive_refuse() {
 _ARCHIVE_ACCEPTED="Accepted: --project NAME, --dry-run, --count N, --restore ID, --reconcile-queues, --help."
 _ARCHIVE_HELP_REMEDY="${_ARCHIVE_SCRIPT_DIR}/archive.sh --help"
 
+# An option typed without its value is refused here, in this script's own
+# words, before the shared check would refuse it in its generic ones.
+for _archive_flag in project count restore; do
+    if argparse_missing "${_archive_flag}"; then
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an option given
+        # without its value names nothing to apply; refused, not guessed.
+        # The remedy names the project given, else one registered here.
+        source "${_ARCHIVE_LIB_DIR}/project_paths.sh"
+        _archive_given="$(operator_args_get project)"
+        _archive_refuse "archive.option_value_required" \
+            "archive.sh: --${_archive_flag} needs a value and none was given. Nothing was moved.$(pp_registered_projects_note "${_archive_given}")" \
+            "$(pp_remedy_project reads "${_archive_given}" "$(_pp_shell_quote "${_ARCHIVE_SCRIPT_DIR}/archive.sh")" \
+                --project '{project}' --dry-run --count 55)"
+        # CENSUS-ANCHOR: archive-cli-option-value-required-01
+        exit 1
+    fi
+done
+
 _archive_unknown=""
 if ! _archive_unknown="$(operator_args_validate_known "archive.sh" OPERATOR_VALID_FLAGS 2>&1)"; then
     # BLOCK-WORTHY (docs/blocking-site-census.md): an argument this script
@@ -191,26 +209,15 @@ if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
     exit 1
 fi
 
-for _archive_flag in project count restore; do
-    if argparse_missing "${_archive_flag}"; then
-        # BLOCK-WORTHY (docs/blocking-site-census.md): an option given
-        # without its value names nothing to apply; refused, not guessed.
-        _archive_refuse "archive.option_value_required" \
-            "archive.sh: --${_archive_flag} needs a value and none was given. Nothing was moved." \
-            "${_ARCHIVE_SCRIPT_DIR}/archive.sh --project pgai-agent-kanban --dry-run --count 55"
-        # CENSUS-ANCHOR: archive-cli-option-value-required-01
-        exit 1
-    fi
-done
-
 _archive_project="$(operator_args_get project)"
 if [[ -z "${_archive_project}" ]]; then
     # BLOCK-WORTHY (docs/blocking-site-census.md): archiving moves files out
     # of one project, so the project is always named; refused rather than
-    # taken from the ambient environment.
+    # taken from the ambient environment. The remedy names one registered here.
+    source "${_ARCHIVE_LIB_DIR}/project_paths.sh"
     _archive_refuse "archive.project_required" \
-        "archive.sh: --project is required; archiving moves one named project's finished items and never picks a project on its own. Nothing was moved." \
-        "${_ARCHIVE_SCRIPT_DIR}/archive.sh --project pgai-agent-kanban --dry-run"
+        "archive.sh: --project is required; archiving moves one named project's finished items and never picks a project on its own. Nothing was moved.$(pp_registered_projects_note)" \
+        "$(pp_remedy_project reads "" "$(_pp_shell_quote "${_ARCHIVE_SCRIPT_DIR}/archive.sh")" --project '{project}' --dry-run)"
     # CENSUS-ANCHOR: archive-cli-project-required-01
     exit 1
 fi

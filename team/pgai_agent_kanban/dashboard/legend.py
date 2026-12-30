@@ -13,8 +13,13 @@ prints by substituting two blocks into ``DASHBOARD_LEGEND_TEMPLATE``
   * ``{STATUS_BLOCK}`` — the status keywords joined by two spaces, each in
     its status colour when colour is on: ``running``; ``done``, ``wont-do``
     and ``duplicate``; ``blocked``; ``needs-operator``; anything else as
-    ``open``.  The colours come from the semantic palette's ``status_*``
-    keys in ``config/default_palette.txt``.  ``carried`` is drawn as the
+    ``open``.  ``running``, ``done`` and ``blocked`` take the board's
+    configured status colours (``lib.palette.dashboard_color_names``:
+    ``PGAI_DASHBOARD_COLOR_WORKING`` / ``_DONE`` / ``_BLOCKED``, else
+    kanban.cfg ``[dashboard] color_working`` / ``color_done`` /
+    ``color_blocked``, else yellow / green / red); ``needs-operator`` and
+    ``open`` the semantic palette's ``status_needs_operator`` and
+    ``status_open`` keys in ``config/default_palette.txt``.  ``carried`` is drawn as the
     marker a carried row carries (``cells.status_marker``): ``↻ carried``
     in colour, ``[carried]`` without.
 
@@ -27,28 +32,32 @@ keyword list as ``open running done blocked needs-operator carried``.
 Usage (CLI):
     python3 -m pgai_agent_kanban.dashboard.legend [--use-color true|false]
         [--template TEXT] [--status-keywords TEXT]
-        [--names TEXT] [--colors TEXT]
+        [--names TEXT] [--colors TEXT] [--kanban-root DIR]
 
     --use-color        "true" (any case) turns colour on; default false.
     --template         the legend template; default "" (the canonical one).
     --status-keywords  space-separated keywords; default "" (the canonical six).
     --names, --colors  newline-separated project names and their colours,
                        in the same order; blank lines are skipped.
+    --kanban-root      the kanban root whose kanban.cfg sets the status
+                       colours; default "" (none read, the environment and
+                       the defaults only).
 
     Prints the legend line and exits 0; ``--help`` prints usage and exits 0.
 
 Public API:
     legend_line(use_color, project_names, project_colors, template="",
-                status_keywords=()) -> str
+                status_keywords=(), status_colors=None) -> str
     main(argv=None) -> int
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 # Run by file path (``python3 .../legend.py``) or loaded from a file outside
 # its package, this module has no parent package and the interpreter puts
@@ -72,12 +81,14 @@ from pgai_agent_kanban.dashboard.column_render.cells import (  # noqa: E402
     CARRIED_GLYPH_MARKER,
     CARRIED_TEXT_MARKER,
     NEEDS_OPERATOR_PALETTE_KEY,
+    STATUS_COLOR_ROLES,
     Palette,
 )
 from pgai_agent_kanban.dashboard.column_render.multi import _project_tag_color  # noqa: E402
 from pgai_agent_kanban.lib.palette import (  # noqa: E402
     PaletteFileError,
     ansi_code,
+    dashboard_color_names,
     load_default_palette,
     resolve_semantic_color,
 )
@@ -111,16 +122,20 @@ PROJECT_TAG_GLYPH = "■"
 _GRAY_SENTINEL = "#888780"
 
 
-def _status_color(status: str, use_color: bool) -> str:
-    """Return the escape for a status keyword, "" when colour is off."""
+def _status_color(status: str, use_color: bool, status_colors: Mapping[str, str]) -> str:
+    """Return the escape for a status keyword, "" when colour is off.
+
+    *status_colors* maps the roles ``working``, ``done`` and ``blocked`` to
+    colour names (``lib.palette.dashboard_color_names``).
+    """
     if not use_color:
         return ""
     if status == "running":
-        return resolve_semantic_color("status_running", use_color)
+        return ansi_code(status_colors["working"], use_color)
     if status in ("done", WONT_DO_STATUS, DUPLICATE_STATUS):
-        return resolve_semantic_color("status_done", use_color)
+        return ansi_code(status_colors["done"], use_color)
     if status == "blocked":
-        return resolve_semantic_color("status_blocked", use_color)
+        return ansi_code(status_colors["blocked"], use_color)
     if status == NEEDS_OPERATOR_STATUS:
         return resolve_semantic_color(NEEDS_OPERATOR_PALETTE_KEY, use_color)
     return resolve_semantic_color("status_open", use_color)
@@ -139,6 +154,7 @@ def legend_line(
     project_colors: Sequence[str],
     template: str = "",
     status_keywords: Sequence[str] = (),
+    status_colors: Mapping[str, str] | None = None,
 ) -> str:
     """Return the legend line, without a trailing newline.
 
@@ -155,6 +171,9 @@ def legend_line(
             stripped, and an empty template is ``DEFAULT_TEMPLATE``.
         status_keywords: The status keywords in order; empty is
             ``DEFAULT_STATUS_KEYWORDS``.
+        status_colors: The colour names of the ``working``, ``done`` and
+            ``blocked`` roles, as ``lib.palette.dashboard_color_names``
+            returns them; None is the defaults (yellow, green, red).
 
     Raises:
         pgai_agent_kanban.lib.palette.PaletteKeyError: Colour is on and the
@@ -165,6 +184,8 @@ def legend_line(
     except PaletteFileError:
         gray_fallback = _GRAY_SENTINEL
 
+    if status_colors is None:
+        status_colors = dashboard_color_names(None, {}, STATUS_COLOR_ROLES)
     reset = ansi_code("reset", use_color)
     tag_palette = Palette(use_color=use_color)
 
@@ -190,7 +211,7 @@ def legend_line(
     for keyword in keywords:
         entry = _status_entry(keyword, use_color)
         if use_color:
-            status_parts.append(f"{_status_color(keyword, use_color)}{entry}{reset}")
+            status_parts.append(f"{_status_color(keyword, use_color, status_colors)}{entry}{reset}")
         else:
             status_parts.append(entry)
     status_block = "  ".join(status_parts)
@@ -236,6 +257,12 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="newline-separated #RRGGBB colours, one per name (default: none)",
     )
+    parser.add_argument(
+        "--kanban-root",
+        default="",
+        help="kanban root whose kanban.cfg [dashboard] color_working / color_done / color_blocked colour "
+        "the status words under the PGAI_DASHBOARD_COLOR_* variables (default: none read)",
+    )
     args = parser.parse_args(argv)
 
     print(
@@ -245,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
             _nonblank_lines(args.colors),
             template=args.template,
             status_keywords=args.status_keywords.strip().split(),
+            status_colors=dashboard_color_names(args.kanban_root, os.environ, STATUS_COLOR_ROLES),
         )
     )
     return 0

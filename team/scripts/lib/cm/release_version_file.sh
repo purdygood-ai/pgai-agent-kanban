@@ -65,7 +65,7 @@ cm_release_write_version_file() {
 
   if [[ $_version_needs_write -eq 0 ]]; then
     # File already matches; check whether it is already staged/committed.
-    git_step "git add VERSION (idempotency)" git -C "$REPO_ROOT" add "VERSION"
+    git_step "git add VERSION (idempotency)" git -C "$REPO_ROOT" add --force "VERSION"
     if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
       echo "[Step 11d] step 11d: already complete, continuing — VERSION is byte-identical and already committed (no staged changes)."
     else
@@ -88,7 +88,7 @@ cm_release_write_version_file() {
     printf '%s\n' "$_CLEAN_RELEASE_VERSION" > "$REPO_ROOT/VERSION"
     echo "  VERSION written: $_CLEAN_RELEASE_VERSION"
 
-    git_step "git add VERSION" git -C "$REPO_ROOT" add "VERSION"
+    git_step "git add VERSION" git -C "$REPO_ROOT" add --force "VERSION"
     if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
       echo "[Step 11d] step 11d: already complete, continuing — VERSION already committed from prior run (no staged changes)."
     else

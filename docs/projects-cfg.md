@@ -36,8 +36,8 @@ dashboard_max_rows=30
 
 Syntax rules:
 
-- **Section header** — `[project:NAME]` alone on its line, where `NAME` matches `^[a-z0-9][a-z0-9-]*$` (`PROJECTS_CFG_NAME_RE` in `scripts/lib/projects_cfg.sh`) and corresponds to a directory under `$KANBAN_ROOT/projects/<NAME>/`. A section with any other name, or with text after its `]`, registers no project; other section name patterns are rejected with a clear error pointing at the offending line.
-- **Fields** — one `key=value` pair per line, under the section that owns them. Keys are lowercase with underscores. Whitespace around the `=` is not required but is tolerated.
+- **Section header** — `[project:NAME]` alone on its line, where `NAME` matches `^[a-z0-9][a-z0-9-]*$` (`PROJECTS_CFG_NAME_RE` in `scripts/lib/projects_cfg.sh`) and corresponds to a directory under `$KANBAN_ROOT/projects/<NAME>/`. A section with any other name, or with text after its `]`, registers no project, and nothing is printed for it: a misspelled name shows up only as `projects_cfg_list` not listing it.
+- **Fields** — one `key=value` pair per line, under the section that owns them. Keys are lowercase with underscores. Whitespace around the `=` is not required but is tolerated, and blanks before a key are ignored.
 - **Comments** — lines beginning with `#` are ignored. Blank lines are ignored. An inline comment after a value (whitespace, then `#` or `;`: `enabled = false  # parked`) is stripped. An empty value followed by a comment (`key = # note`) reads as empty: a value that is `#` or `;`, then whitespace, then text is a comment with nothing before it. A value that begins with `#` or `;` not followed by whitespace (`dashboard_color=#378ADD`) is kept.
 - **Empty sections are valid** — a `[project:foo]` header with no fields registers the project at default values.
 - **Duplicate section names** — last definition wins.
@@ -61,7 +61,7 @@ The following fields are recognized under each `[project:NAME]` section:
 Validation rules:
 
 - **`priority`** — optional plain integer. An absent or non-integer value (`priority=abc`) reads as `999`, so the project sorts last; projects with equal priority keep their order in the file. The wake loop (`projects_cfg_list`) and the Python registry (`GET /projects`, the dashboards) order projects identically.
-- **`enabled`** — accepts `true` or `false` (any case). Any other value leaves the project disabled and prints a warning naming the value.
+- **`enabled`** — accepts `true` or `false`, exactly. Any other value, another case included (`True`, `False`, `on`), is refused once per process with an error naming the project, the value and `projects.cfg` and a `sed` remedy, and the project is skipped as disabled.
 - **`dashboard_color`** — must be `#RRGGBB` (six hex digits with a leading `#`). The forms `0xRRGGBB` and short `#RGB` are rejected.
 - **`dashboard_max_rows`** — positive integer in the range `5`–`100`. Values outside that range are clamped to the nearest endpoint with a warning. Non-integer values are rejected.
 
@@ -89,7 +89,7 @@ The three operator scripts are the supported way to mutate `projects.cfg`. All t
 
 ### Add a brand-new project
 
-`scripts/create-project.sh <name>` bootstraps a new project directory under `projects/<name>/` (with `PROJECT.cfg`, queue files, requirements/, bugs/, priority/, and an empty `release-state.md`) and registers it in `projects.cfg`. New projects are dormant by default (`max_minor=0` and `max_major=0` in `PROJECT.cfg`) until the operator raises the ceiling.
+`scripts/create-project.sh --project <name>` bootstraps a new project directory under `projects/<name>/` (with `project.cfg`, queue files, requirements/, bugs/, priority/, and an empty `release-state.md`) and registers it in `projects.cfg`. It writes `project.cfg` with `max_patch = 21`, `max_minor = 13` and `max_major = 0`, so the chain runs as soon as work arrives and a major release needs the operator to raise `max_major`. Set the ceilings at creation with `--max-patch`, `--max-minor` and `--max-major`.
 
 ```bash
 scripts/create-project.sh --project my-new-project
@@ -107,11 +107,11 @@ scripts/add-project.sh --project imported-project --priority 4
 
 ### Unregister or remove a project
 
-`scripts/remove-project.sh <name>` unregisters a project from `projects.cfg`. With `--force` it also deletes the project directory under `projects/<name>/`. It refuses to remove a project that has an active RC in flight, with or without `--force` (exit 2, `remove_project.active_rc`), and changes nothing; ship or cancel the RC first.
+`scripts/remove-project.sh --project <name>` unregisters a project from `projects.cfg`. With `--force` it also deletes the project directory under `projects/<name>/`. It refuses to remove a project that has an active RC in flight, with or without `--force` (exit 2, `remove_project.active_rc`), and changes nothing; ship or cancel the RC first.
 
 ```bash
-scripts/remove-project.sh old-project              # unregister only
-scripts/remove-project.sh old-project --force      # also rm -rf the directory
+scripts/remove-project.sh --project old-project            # unregister only
+scripts/remove-project.sh --project old-project --force    # also rm -rf the directory
 ```
 
 ### List or inspect projects

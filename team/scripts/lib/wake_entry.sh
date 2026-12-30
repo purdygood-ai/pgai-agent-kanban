@@ -442,6 +442,12 @@ else
   fi
 fi
 
+# --- Preflight: a temp root this user can write (wake_common.sh) ---
+# Run here, before the provider CLI is asked even its version, so a firing
+# refused for its temp root starts no provider process at all;
+# wake_common_preflight below finds it already checked.
+_wake_temp_root_preflight
+
 # --- AI_AUTH_MODE log and sanity check ---
 # AI_AUTH_MODE is exported by wake_common.sh from kanban.cfg [providers] ai_auth_mode
 # (default: oauth) BEFORE secrets is sourced. Log the active value so operators can

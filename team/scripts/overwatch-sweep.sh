@@ -498,7 +498,7 @@ if ! _sweep_project_list="$(projects_cfg_list 2>/dev/null)"; then
     _sweep_cfg_state="no-data"
     if [[ -e "${_sweep_projects_cfg}" ]]; then
         if [[ -f "${_sweep_projects_cfg}" && -r "${_sweep_projects_cfg}" ]]; then
-            _projects_cfg_first_data_line_format_into _sweep_cfg_state "${_sweep_projects_cfg}"
+            _projects_cfg_data_format_into _sweep_cfg_state "${_sweep_projects_cfg}"
         else
             _sweep_cfg_state="unreadable"
         fi

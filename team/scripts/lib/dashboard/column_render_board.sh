@@ -72,8 +72,9 @@
 # removed by kill.sh with the last dashboard session)
 # as board-<key hash>.json, keyed by the kanban root, the colour mode,
 # DASHBOARD_MAX_ROWS and DASHBOARD_STATUS_GLYPH -- everything besides the
-# files themselves that the gather reads, plus the project-tag glyph the
-# pre-rendered columns beside it are drawn with. Its staleness bound is
+# files themselves that the gather reads, plus the project-tag glyph and the
+# PGAI_DASHBOARD_COLOR_WORKING / _DONE / _BLOCKED overrides the pre-rendered
+# columns beside it are drawn with. Its staleness bound is
 # dashboard_snapshot_ttl_seconds; its input manifest is <snapshot>.inputs.
 # The pre-rendered columns are
 # board-<key hash>.<column type>.w<width>.txt
@@ -111,6 +112,9 @@ _COLUMN_RENDER_BOARD_LIB_DIR="${BASH_SOURCE[0]%/*}"
 column_render_board_snapshot_path() {
     local key
     key="board-snapshot ${KANBAN_ROOT} color=${USE_COLOR} max_rows=${DASHBOARD_MAX_ROWS:-} glyph=${DASHBOARD_STATUS_GLYPH:-}"
+    # The pre-rendered columns carry the status colours, so the colour
+    # overrides are part of the key; kanban.cfg's are in the input manifest.
+    key+=" colors=${PGAI_DASHBOARD_COLOR_WORKING:-},${PGAI_DASHBOARD_COLOR_DONE:-},${PGAI_DASHBOARD_COLOR_BLOCKED:-}"
     printf '%s/board-%s.json\n' "$(dashboard_snapshot_dir)" "$(_dashboard_snapshot_hash "$key")"
 }
 

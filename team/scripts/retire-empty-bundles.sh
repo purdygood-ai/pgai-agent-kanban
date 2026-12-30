@@ -28,8 +28,9 @@
 #   resolve to an existing file on disk (including a bundle with zero item
 #   lines at all). A bundle with at least one item line that resolves to a
 #   real file is reported as kept and is never modified, in either mode.
-#   A bundle already at ## Status done or running is reported as skipped
-#   and is never modified, in either mode.
+#   A bundle already at ## Status done or running (its first word, so
+#   "running (PM queued)" counts) is reported as skipped and is never
+#   modified, in either mode.
 #
 # Modes:
 #   Report mode (default, no --apply): prints one stanza per bundle file
@@ -91,14 +92,14 @@ if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
     exit 1
 fi
 
-# Reject any flag not in the declared vocabulary.
-operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
-
 # Require --project; emit error for a missing-value flag.
 if argparse_missing "project"; then
     echo "ERROR: --project requires a value" >&2
     exit 1
 fi
+
+# Reject any flag not in the declared vocabulary.
+operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
 
 PROJECT_ARG="$(operator_args_project)"
 APPLY=0; argparse_has "apply" && APPLY=1
@@ -173,8 +174,9 @@ fi
 #
 # The section is read by read_md_field: the next "##" heading that is not
 # "###" ends it, so items under a "###" subheading are counted; an absent
-# heading reads as an empty section. An item line starts "- "; its path is
-# the first (`...`) on it.
+# heading reads as an empty section. A "##" line inside a closed fenced code
+# block is a sample, not a heading; a fence never closed hides nothing. An item
+# line starts "- "; its path is the first (`...`) on it.
 # A file the reader cannot read is kept, so --apply never retires a bundle
 # it could not inspect.
 # ---------------------------------------------------------------------------
@@ -182,7 +184,7 @@ _reb_classify_items() {
     local bundle_file="$1"
     local body rc=0 line candidate total=0
     local path_re='\(`([^`]*)`\)'
-    body="$(read_md_field "$bundle_file" "Bundled Items" 2>/dev/null)" || rc=$?
+    body="$(read_md_field --closed-fences "$bundle_file" "Bundled Items" 2>/dev/null)" || rc=$?
     if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then
         echo "kept"
         echo "Bundled Items could not be read from ${bundle_file}"
@@ -225,8 +227,8 @@ for req_file in "${bundle_files[@]}"; do
 
     considered=$((considered + 1))
 
-    status="$(_disc_read_bundle_field "$req_file" "Status" 2>/dev/null || echo "open")"
-    status="${status,,}"
+    # The first word of ## Status is the status: "running (PM queued)" is running.
+    status="$(_disc_read_status_word "$req_file")"
 
     echo "file:    ${fname}"
     echo "status:  ${status}"

@@ -86,7 +86,9 @@
 # Dependencies (sourced before these run): pp_run_ops (pp_run_ops.sh),
 # pgai_emit_error_contract and pgai_format_error_contract (error_contract.sh),
 # _cm_ship_policy_file_input_bug
-# (release_ship_policy.sh). Sourced here: overwatch_deposit_bug
+# (release_ship_policy.sh), read_ship_policy_tester_task_dir
+# (release_ship_policy_report.sh), which names the TESTER task's live
+# folder, else its archived one, in each cause and printed cat command. Sourced here: overwatch_deposit_bug
 # (overwatch_config.sh, the bash path that files a bug through
 # scripts/intake.sh). No inline Python: every Python call is a module.
 
@@ -176,13 +178,15 @@ cm_verification_case() {
   fi
 }
 
-# Helper: the TESTER task's block cause for <case>, one line.
+# Helper: the TESTER task's block cause for <case>, one line, read from its
+# live folder, else the archived one (read_ship_policy_tester_task_dir).
 _cm_verification_cause() {
   local case="$1" line cause=""
   while IFS= read -r line; do
     [[ "$line" == cause=* ]] && cause="${line#cause=}"
   done < <(pp_run_ops pgai_agent_kanban.cm.verification_retry cause \
-             --task-dir "${_CM_PROJECT_ROOT}/tasks/${_TESTER_TASK_ID}" --case "$case" 2>/dev/null || true)
+             --task-dir "$(read_ship_policy_tester_task_dir "${_CM_PROJECT_ROOT}/tasks" "$_TESTER_TASK_ID")" \
+             --case "$case" 2>/dev/null || true)
   echo "${cause:-no block cause could be read for ${_TESTER_TASK_ID}}"
 }
 
@@ -212,7 +216,8 @@ cm_verification_retry_apply_decision() {
   _VERIFICATION_CASE="$(cm_verification_case "$_TESTER_STATUS" "$_TESTER_TASK_FOUND" "$_TESTER_REPORT_PATH")"
   _VERIFICATION_REQUEUED="no"
   _VERIFICATION_UNVERIFIED="no"
-  local status_path="${_CM_PROJECT_ROOT}/tasks/${_TESTER_TASK_ID}/status.md"
+  local status_path
+  status_path="$(read_ship_policy_tester_task_dir "${_CM_PROJECT_ROOT}/tasks" "$_TESTER_TASK_ID")/status.md"
 
   if [[ "$_SHIP_DECISION" == "REQUEUE-VERIFICATION" ]]; then
     _VERIFICATION_CAUSE="$(_cm_verification_cause "$_VERIFICATION_CASE")"
@@ -308,7 +313,8 @@ cm_verification_floor_unreadable_halt() {
     cm-release.trigger-2.*|cm-release.trigger-3.*) return 0 ;;
   esac
   local values="state=${_TESTER_STATUS} systemic_risk=${_TESTER_SYSTEMIC_RISK} recommendation=${_TESTER_RECOMMENDATION}"
-  local source="${_CM_PROJECT_ROOT}/tasks/${_TESTER_TASK_ID}/status.md"
+  local source
+  source="$(read_ship_policy_tester_task_dir "${_CM_PROJECT_ROOT}/tasks" "$_TESTER_TASK_ID")/status.md"
   [[ -n "${_TESTER_REPORT_PATH:-}" ]] && source="$_TESTER_REPORT_PATH"
   _SHIP_DECISION="SHIP-KNOWN-BUGS"
   # CONVERT: the no-row-matched catch-all floors to the SHIP-WITH-CONCERNS

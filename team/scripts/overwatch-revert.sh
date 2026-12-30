@@ -56,7 +56,8 @@
 #
 # Idempotency:
 #   Running twice with the same TIMESTAMP is safe. On the second run the script
-#   finds the first run's revert-completed row for that TIMESTAMP in actions.log,
+#   finds the first run's revert-completed row whose target is exactly that
+#   TIMESTAMP in actions.log (a row for TIMESTAMP/<task> does not count),
 #   logs a revert-noop entry, and exits 0 without comparing any file contents.
 #
 # Constraints:
@@ -85,7 +86,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 # ---------------------------------------------------------------------------
 # Source required libraries for project name resolution
 # ---------------------------------------------------------------------------
-_OR_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+_OR_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" && pwd)"
 # shellcheck source=lib/project_paths.sh
 source "${_OR_SCRIPT_DIR}/lib/project_paths.sh"
 # shellcheck source=lib/projects.sh
@@ -565,8 +566,10 @@ _or_append_log() {
 
 # ---------------------------------------------------------------------------
 # _or_check_idempotent <TIMESTAMP>
-# Check whether a revert for this timestamp was already completed.
-# Returns 0 (true) if a "revert-completed" entry for this TIMESTAMP exists.
+# Check whether a revert for exactly this argument was already completed.
+# Returns 0 (true) if a "revert-completed" row's target field equals
+# TIMESTAMP; a row for TIMESTAMP/<task> does not count for TIMESTAMP, so
+# the rest of a firing is still reverted after one of its tasks was.
 # Returns 1 (false) if not yet reverted.
 # ---------------------------------------------------------------------------
 _or_check_idempotent() {
@@ -576,16 +579,16 @@ _or_check_idempotent() {
 
     [[ -f "${log_file}" ]] || return 1
 
-    # Look for a revert entry that references this timestamp in its backup_path
-    # or in its reason, with action = "revert-completed". Each record is read
-    # field for field (_or_read_record), so an empty field elsewhere in the
-    # log never shifts the name, action or reason read here.
+    # Look for an overwatch-revert row with action "revert-completed" whose
+    # target is this exact argument. Each record is read field for field
+    # (_or_read_record), so an empty field elsewhere in the log never shifts
+    # the name, target or action read here.
     local line
     while IFS= read -r line || [[ -n "${line}" ]]; do
         _or_read_record "${line}"
         if [[ "${_OR_RECORD[1]}" == "overwatch-revert" ]] \
            && [[ "${_OR_RECORD[3]}" == "revert-completed" ]] \
-           && [[ "${_OR_RECORD[5]}" == *"${ts}"* ]]; then
+           && [[ "${_OR_RECORD[2]}" == "${ts}" ]]; then
             return 0
         fi
     done < "${log_file}"
@@ -1087,11 +1090,16 @@ main() {
                 ;;
             --project)
                 i=$(( i + 1 ))
-                if (( i >= ${#args[@]} )); then
-                    _or_err "--project requires an argument"
-                    _or_usage
+                project_override="${args[$i]:-}"
+                if [[ -z "$project_override" || "$project_override" == --* ]]; then
+                    source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/error_contract.sh"
+                    # BLOCK-WORTHY (docs/blocking-site-census.md): an empty --project would revert another project
+                    PGAI_PROJECT_NAME="" pgai_emit_error_contract "overwatch_revert.project_needs_value" \
+                        "overwatch-revert.sh: --project needs a value (see overwatch-revert.sh --help)" \
+                        "$(printf '%q' "$(readlink -f "${BASH_SOURCE[0]}")") --help"
+                    # CENSUS-ANCHOR: overwatch-revert-project-needs-value-01
+                    exit 1
                 fi
-                project_override="${args[$i]}"
                 ;;
             --kanban-root)
                 i=$(( i + 1 ))

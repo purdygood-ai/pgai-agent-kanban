@@ -125,6 +125,10 @@ PROJECTS_CFG_NAME_RE='^[a-z0-9][a-z0-9-]*$'
 # project section at all. The line itself is not changed, so a program that
 # prints $0 keeps its bytes.
 #
+# Every program that uses it runs awk under LC_ALL=C, so a byte that is not
+# UTF-8 (a Latin-1 letter in a comment) is matched as a byte whatever the
+# caller's locale.
+#
 # It is defined before the palette load below so that a missing or
 # malformed default_palette.txt stays a colour-only failure: every registry
 # reader in projects.sh still has its header rule.
@@ -174,8 +178,8 @@ function project_value(val) {
 # pgai_agent_kanban.lib.ini.projects_registry merges the same file, and as
 # _Registry._ini_field in pgai_agent_kanban/ops/projects.py reads it.
 #
-# Only key=value lines at the start of the line whose key is lowercase
-# letters and underscores are read; '#' lines are comments; a section of
+# Only key=value lines whose key is lowercase letters and underscores are
+# read, blanks before the key ignored; '#' lines are comments; a section of
 # another kind ends the project's section.
 #
 # Returns 0 with the value on stdout when some section of <name> sets
@@ -189,7 +193,7 @@ function project_value(val) {
 # ---------------------------------------------------------------------------
 _projects_cfg_ini_value() {
     local cfg="$1" name="$2" key="$3"
-    awk -v n="$name" -v f="$key" "${PROJECTS_CFG_AWK_HEADER}"'
+    LC_ALL=C awk -v n="$name" -v f="$key" "${PROJECTS_CFG_AWK_HEADER}"'
         /^[[:space:]]*#/ { next }
         /^[[:space:]]*$/ { next }
         (hdr = project_header($0)) != "" {
@@ -198,7 +202,7 @@ _projects_cfg_ini_value() {
             next
         }
         /^[[:space:]]*\[/ { cur = ""; next }
-        /^[a-z_]+[[:space:]]*=/ && cur == n {
+        /^[[:space:]]*[a-z_]+[[:space:]]*=/ && cur == n {
             eq = index($0, "=")
             k = substr($0, 1, eq - 1)
             v = substr($0, eq + 1)
@@ -323,7 +327,7 @@ _projects_cfg_read_raw_color() {
         esac
     else
         # Colon-legacy format: third colon-separated field
-        awk -F: -v n="$name" '
+        LC_ALL=C awk -F: -v n="$name" '
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
             {
@@ -372,7 +376,7 @@ _projects_cfg_palette_index_for() {
 
     if [[ "$fmt" == "ini" ]]; then
         # INI format: collect sections in order, sort by priority, find ordinal of <name>
-        awk -v n="$name" -v psz="$palette_size" "${PROJECTS_CFG_AWK_HEADER}"'
+        LC_ALL=C awk -v n="$name" -v psz="$palette_size" "${PROJECTS_CFG_AWK_HEADER}"'
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
             (hdr = project_header($0)) != "" {
@@ -389,7 +393,7 @@ _projects_cfg_palette_index_for() {
             # or one of another kind such as [defaults] -- is no project:
             # its keys belong to none, as in projects_cfg_list.
             /^[[:space:]]*\[/ { cur = ""; next }
-            /^[a-z_]+[[:space:]]*=/ && cur != "" {
+            /^[[:space:]]*[a-z_]+[[:space:]]*=/ && cur != "" {
                 eq = index($0, "=")
                 key = substr($0, 1, eq - 1)
                 val = substr($0, eq + 1)
@@ -425,7 +429,7 @@ _projects_cfg_palette_index_for() {
         ' "$cfg"
     else
         # Colon-legacy format: original logic
-        awk -F: -v n="$name" -v psz="$palette_size" '
+        LC_ALL=C awk -F: -v n="$name" -v psz="$palette_size" '
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
             NF >= 2 {
@@ -561,7 +565,7 @@ projects_cfg_next_color() {
 
             while IFS= read -r line; do
                 used_colors+=("$line")
-            done < <(awk -v psz="$palette_size" -v pal_str="$_awk_palette" "${PROJECTS_CFG_AWK_HEADER}"'
+            done < <(LC_ALL=C awk -v psz="$palette_size" -v pal_str="$_awk_palette" "${PROJECTS_CFG_AWK_HEADER}"'
                 BEGIN {
                     n_pal = split(pal_str, pal, " ")
                 }
@@ -578,7 +582,7 @@ projects_cfg_next_color() {
                     next
                 }
                 /^[[:space:]]*\[/ { cur = ""; next }
-                cur && /^[a-z_]+[[:space:]]*=/ {
+                cur && /^[[:space:]]*[a-z_]+[[:space:]]*=/ {
                     eq = index($0, "=")
                     key = substr($0, 1, eq - 1)
                     val = substr($0, eq + 1)
@@ -640,7 +644,7 @@ projects_cfg_next_color() {
 
             while IFS= read -r line; do
                 used_colors+=("$line")
-            done < <(awk -F: -v psz="$palette_size" -v pal_str="$_awk_palette" '
+            done < <(LC_ALL=C awk -F: -v psz="$palette_size" -v pal_str="$_awk_palette" '
                 BEGIN {
                     n_pal = split(pal_str, pal, " ")
                 }
@@ -753,12 +757,12 @@ projects_cfg_next_priority() {
 
     local max_prio
     if [[ "$fmt" == "ini" ]]; then
-        max_prio="$(awk "${PROJECTS_CFG_AWK_HEADER}"'
+        max_prio="$(LC_ALL=C awk "${PROJECTS_CFG_AWK_HEADER}"'
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
             (hdr = project_header($0)) != "" { cur = hdr; next }
             /^[[:space:]]*\[/ { cur = ""; next }
-            cur != "" && /^[a-z_]+[[:space:]]*=/ {
+            cur != "" && /^[[:space:]]*[a-z_]+[[:space:]]*=/ {
                 eq = index($0, "=")
                 key = substr($0, 1, eq - 1)
                 val = substr($0, eq + 1)
@@ -774,7 +778,7 @@ projects_cfg_next_priority() {
             }
         ' "$cfg")"
     else
-        max_prio="$(awk -F: '
+        max_prio="$(LC_ALL=C awk -F: '
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
             NF >= 2 {

@@ -38,13 +38,14 @@ The first rule that applies wins:
 1. An unknown subject                                     -> inbox
 2. A HALT subject that is absent, or the operator's (the fleet-scoped
    HALT always is), or a chain HALT beside an operator HALT -> none
-3. Any runaway trip, whatever the reason code             -> runaway
-4. By subject:
-
-   ``halt`` (a chain HALT): written by the runaway detector or an
-   OVERWATCH repair -> none (its own writer clears it); a cause check
-   passed -> verb ``clear-chain-halt``; otherwise -> verb
-   ``resolution-stage`` (the stage keys on the writer and the CM trigger).
+3. A ``halt`` subject (a chain HALT), decided before any runaway trip:
+   written by the runaway detector or an OVERWATCH repair -> none (its own
+   writer clears it); a cause check passed -> verb ``clear-chain-halt``;
+   otherwise -> verb ``resolution-stage`` (the stage keys on the writer and
+   the CM trigger). A counter still over its threshold once the HALT is
+   gone is decided on the next run, through the ``project`` subject.
+4. Any runaway trip, whatever the reason code             -> runaway
+5. By subject:
 
    ``block`` / ``needs_human``: no Block Record, or one that does not parse,
    -> inbox. A TESTER task that blocked itself (``agent_unclassified``)
@@ -74,10 +75,12 @@ The first rule that applies wins:
      owner) -> inbox.
 
    The row's decision is its verb while the task's history has used it
-   fewer than ``budget`` times, then its inbox question.
+   fewer than ``budget`` times, then its inbox question (the question of
+   the first of its ``cases`` the Block Record's evidence matches, else its
+   own).
 
    ``project`` (the project itself) -> none: only a runaway counter
-   (rule 3) decides about a project with nothing stopped.
+   (rule 4) decides about a project with nothing stopped.
 
 Usage (import)::
 
@@ -484,8 +487,9 @@ def _row_decision(
         evidence = evidence + [f"history: {decision.verb} used {used} of {decision.budget} (budget spent)"]
     record_evidence = parse_evidence(record.evidence)
     values = _template_values(inputs, record)
-    question = bc.render_note(decision.inbox, record_evidence, values)
-    answer = f"{bc.render_note(decision.answer, record_evidence, values)}; {_task_commands(inputs)}"
+    inbox_text, answer_text = decision.texts_for(record_evidence)
+    question = bc.render_note(inbox_text, record_evidence, values)
+    answer = f"{bc.render_note(answer_text, record_evidence, values)}; {_task_commands(inputs)}"
     return _inbox(
         question,
         inputs.task_id or inputs.project,
@@ -747,8 +751,9 @@ def inbox_after_verb(
         )
     record_evidence = parse_evidence(record.evidence)
     values = _template_values(inputs, record)
-    question = bc.render_note(rule.decision.inbox, record_evidence, values)
-    answer = f"{bc.render_note(rule.decision.answer, record_evidence, values)}; {_task_commands(inputs)}"
+    inbox_text, answer_text = rule.decision.texts_for(record_evidence)
+    question = bc.render_note(inbox_text, record_evidence, values)
+    answer = f"{bc.render_note(answer_text, record_evidence, values)}; {_task_commands(inputs)}"
     return _inbox(question, inputs.task_id or inputs.project, answer, WHY_VERB_NOT_CARRIED_OUT, cause, tuple(evidence))
 
 
@@ -780,10 +785,12 @@ def decide(inputs: DecisionInput, *, table: bc.ClassifierTable | None = None) ->
                 f"an operator HALT is present ({paths}): OVERWATCH never touches it, nor a chain HALT beside it",
                 (f"halt: {halt.path}; origin={halt.origin}; source={halt.source}",),
             )
+        # A chain HALT is decided before a runaway trip: the detector leaves
+        # an existing HALT alone, so deciding runaway here would keep a chain
+        # HALT whose cause has cleared for as long as the counter stays over.
+        return _decide_chain_halt(inputs, halt)
     if inputs.runaway_trips:
         return _runaway(inputs)
     if inputs.subject == SUBJECT_PROJECT:
         return _none(WHY_NOTHING_STOPPED, "no runaway counter trips and the project is decided about for nothing else")
-    if inputs.subject == SUBJECT_HALT:
-        return _decide_chain_halt(inputs, inputs.halt)
     return _decide_task(inputs, table)

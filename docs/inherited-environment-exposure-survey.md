@@ -1,6 +1,6 @@
 # Inherited-Environment Exposure Survey
 
-**The number in this document is an exposure count, not a defect count.**
+**The count this document describes is an exposure count, not a defect count.**
 It counts the places in `team/tests/` where a subprocess environment is
 built by inheriting the ambient one. Most of those places are correct as
 written and must stay that way. Nothing here is a list of things to fix.
@@ -30,40 +30,8 @@ and so does a match inside a fixture that exists precisely to prove the
 lint fires. Treat the figure as an order of magnitude with a reproducible
 definition, not as a census of live call sites.
 
-## The counts, and the tree they were measured against
-
-| Tree state | Occurrences | Files |
-|---|---|---|
-| `a84deb7` (current, after the shared helper, the two harness conversions, and the new check landed) | 160 | 109 |
-| `7f7a37d` (the tip this line of work started from) | 157 | 107 |
-
-Both rows were produced by running the two commands above; the earlier
-row was re-derived from history with `git grep` at that commit rather
-than quoted from memory.
-
-The count went **up** by three occurrences across two more files, and the
-movement is entirely accounted for:
-
-- **Two occurrences left.** Both golden-comparison harnesses —
-  `team/tests/integration/test_engine_behavior_baseline_harness.py` and
-  `team/tests/integration/test_helloworld_flow_harness.py` — now build
-  their subprocess environment explicitly, so both dropped out of the
-  set entirely.
-- **Five occurrences arrived, in four new files.** The shared helper
-  `team/tests/fixtures/scrubbed_subprocess_env.py` names the inherited
-  shape in its own docstring to explain what it exists to avoid; the
-  check's two seeded fixtures and its negative control
-  (`team/tests/fixtures/fixture_golden_comparison_inherited_env.py`,
-  `team/tests/fixtures/fixture_inherited_env_without_golden_comparison.py`)
-  contain the pattern on purpose, because a detector that cannot be
-  shown to fire is not a detector; and the check's unit test
-  (`team/tests/unit/test_lint_golden_env_coupling.py`) carries it once
-  more as test data.
-
-That is the whole story of the delta: two real sites converted, and five
-matches that are prose or deliberate bait. A rise in this number is not
-by itself bad news, which is the clearest possible demonstration of why
-it is not a defect count.
+The current figure is whatever the two commands print on the tree at hand.
+A figure quoted anywhere else names the commit it was measured at.
 
 ## Why most of these sites are correct
 
@@ -94,7 +62,7 @@ counted above and is also silent.
 
 The check is quality-class: it records a finding and the run continues.
 Both gated runners invoke it as part of the `test_anti_patterns` lint. It
-reports zero findings against the tree as measured above.
+reports a finding only for a file that holds both halves of the pairing.
 
 The remedy the finding points at is
 `tests.fixtures.scrubbed_subprocess_env.build_scrubbed_env`, the shared
@@ -107,9 +75,9 @@ instead of inheriting one. `team/TESTING.md` says when to reach for it;
 **Converting all of these sites is not the follow-up, and a blanket
 rewrite is the specific outcome this document exists to prevent.** Most
 of the counted sites have no defect behind them. Rewriting them would be
-churn measured in three figures, carrying a real regression risk in tests
+churn across a large share of the test tree, carrying a real regression risk in tests
 that currently pass, in exchange for closing an exposure that in almost
-every case cannot be reached. A reader who mistakes 160 for a backlog
+every case cannot be reached. A reader who mistakes the count for a backlog
 will either raise an alarm that is not warranted or start a rewrite that
 costs more than the class it addresses.
 
@@ -126,8 +94,8 @@ What is worth doing, in order:
 ## Re-measuring
 
 Run both commands from the repository root and record the commit they
-were run against, exactly as the table above does. A figure with no tree
+were run against alongside the figures. A figure with no tree
 state attached cannot be falsified and is worth less than no figure at
 all. If the number has moved, account for the movement before drawing a
-conclusion from it — as the delta section above shows, the direction of
-travel on its own says nothing.
+conclusion from it: new prose, deliberate lint fixtures and converted
+sites all move it, so the direction of travel on its own says nothing.

@@ -68,13 +68,13 @@ Colour is on unless ``TERM=dumb`` or ``NO_COLOR=1``. The done, working,
 blocked, waiting and label colours come from ``PGAI_DASHBOARD_COLOR_<NAME>``
 when set, else ``kanban.cfg [dashboard] color_<name>``, else green, yellow,
 red, yellow and cyan; the halt colour from ``PGAI_DASHBOARD_COLOR_HALT``,
-else red. Escape codes are ``lib.palette.ansi_code``'s.
+else red -- the rule ``lib.palette.dashboard_color_names`` holds for every
+pane. Escape codes are ``lib.palette.ansi_code``'s.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import pathlib
 import re
 import time
 from collections.abc import Mapping
@@ -82,9 +82,8 @@ from collections.abc import Mapping
 from pgai_agent_kanban.dashboard.halt_state import halt_flag_and_text
 from pgai_agent_kanban.dashboard.queue_details import AGENT_ORDER, STATE_ORDER
 from pgai_agent_kanban.dashboard.task_counts import QUEUE_ROLES, QUEUE_STATS
-from pgai_agent_kanban.lib import ini
 from pgai_agent_kanban.lib.active_provider import read_active_provider
-from pgai_agent_kanban.lib.palette import ansi_code
+from pgai_agent_kanban.lib.palette import ansi_code, dashboard_color_names
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.ops.errors import OpsError
 
@@ -103,17 +102,6 @@ __all__ = [
 
 #: Width, in characters, the compact rows' percentage is right-aligned to.
 DEFAULT_PANE_WIDTH = 36
-
-# Colour roles read from the environment, then kanban.cfg [dashboard], then
-# the default: (environment variable, kanban.cfg key or None, default name).
-_COLOR_SETTINGS: dict[str, tuple[str, str | None, str]] = {
-    "done": ("PGAI_DASHBOARD_COLOR_DONE", "color_done", "green"),
-    "working": ("PGAI_DASHBOARD_COLOR_WORKING", "color_working", "yellow"),
-    "blocked": ("PGAI_DASHBOARD_COLOR_BLOCKED", "color_blocked", "red"),
-    "waiting": ("PGAI_DASHBOARD_COLOR_WAITING", "color_waiting", "yellow"),
-    "label": ("PGAI_DASHBOARD_COLOR_LABEL", "color_label", "cyan"),
-    "halt": ("PGAI_DASHBOARD_COLOR_HALT", None, "red"),
-}
 
 # Task IDs of the form AGENT-YYYYMMDD-NNN-slug; the compact pane shows the slug.
 _TASK_ID_RE = re.compile(r"([A-Z]+)-([0-9]{8})-([0-9]+)-(.+)")
@@ -161,13 +149,7 @@ def resolve_pane_palette(kanban_root, environ: Mapping[str, str]) -> PanePalette
         The palette; see the module docstring for the precedence.
     """
     use_color = not (environ.get("TERM", "") == "dumb" or environ.get("NO_COLOR", "") == "1")
-    cfg = pathlib.Path(kanban_root) / "kanban.cfg"
-    names: dict[str, str] = {}
-    for role, (env_var, cfg_key, default) in _COLOR_SETTINGS.items():
-        name = environ.get(env_var, "")
-        if not name and cfg_key is not None:
-            name = ini.get_value(cfg, "dashboard", cfg_key)
-        names[role] = name or default
+    names = dashboard_color_names(kanban_root, environ)
 
     def code(name: str) -> str:
         return ansi_code(name, use_color)

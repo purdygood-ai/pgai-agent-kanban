@@ -9,8 +9,9 @@ Rules:
   - Parse with .strip().lower()
   - Empty string (after strip) defaults to 'rc'
   - Supported tokens: rc, pm, coder, writer, tester, cm
-  - rc:vX.Y.Z is also supported — the version suffix captures the arm-time RC
-    version.  The suffix pattern is: rc:[a-zA-Z0-9._+-]+
+  - rc:vX.Y.Z (or rc:X.Y.Z) is also supported — it pins the drain to that
+    release boundary.  The version is a whole X.Y.Z with nothing after it,
+    the only form the drain check can compare.
   - Anything else: log a warning and return None (treat as absent)
 
 The caller is responsible for logging or surfacing the None case; this module
@@ -24,8 +25,9 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_TOKENS = frozenset({"rc", "pm", "coder", "writer", "tester", "cm"})
 
-# Pattern matching a versioned rc token, e.g. rc:v0.40.0 or rc:v1.2.3-alpha
-_RC_VERSIONED_RE = re.compile(r"^rc:[a-zA-Z0-9._+\-]+$")
+# Pattern matching a versioned rc token: rc:v0.40.0 or rc:0.40.0, a whole
+# X.Y.Z version with nothing after it.
+_RC_VERSIONED_RE = re.compile(r"^rc:[vV]?\d+\.\d+\.\d+$")
 
 
 def canonical_token(content: str) -> str | None:
@@ -38,10 +40,11 @@ def canonical_token(content: str) -> str | None:
     when the reader would accept it.
 
     Applies ``.strip()`` to *content*; an empty result defaults to
-    ``'rc'``. A versioned rc token (``rc:`` followed by
-    ``[a-zA-Z0-9._+-]+``) is returned with its ``rc:`` prefix lowercased
-    and its suffix as written; any other token is lowercased and returned
-    when it is in ``SUPPORTED_TOKENS``.
+    ``'rc'``. A versioned rc token (``rc:vX.Y.Z`` or ``rc:X.Y.Z``, a whole
+    version with nothing after it) is returned with its ``rc:`` prefix
+    lowercased and its version as written; any other ``rc:`` token is not
+    one, and any other token is lowercased and returned when it is in
+    ``SUPPORTED_TOKENS``.
 
     Examples:
         >>> canonical_token('  RC\\n')
@@ -50,6 +53,8 @@ def canonical_token(content: str) -> str | None:
         'rc:v1.2.3'
         >>> canonical_token('rcc') is None
         True
+        >>> canonical_token('rc:v1.2') is None
+        True
     """
     stripped = content.strip()
 
@@ -57,13 +62,11 @@ def canonical_token(content: str) -> str | None:
     if not stripped:
         return "rc"
 
-    # Check for versioned rc token BEFORE lowercasing so the version suffix
-    # retains its original casing (e.g. "v0.40.0" not "v0.40.0" — same here,
-    # but matters if callers use mixed-case tags).
-    # Lower only the "rc:" prefix for the match check.
+    # Check for a versioned rc token BEFORE lowercasing so the version keeps
+    # the casing it was written with; only the "rc:" prefix is lowered.
     lower_prefix = stripped[:3].lower() if len(stripped) >= 3 else stripped.lower()
     if lower_prefix == "rc:" and _RC_VERSIONED_RE.match("rc:" + stripped[3:]):
-        # Return canonical form: "rc:" prefix lowercased, suffix as-is
+        # Return canonical form: "rc:" prefix lowercased, version as written
         return "rc:" + stripped[3:]
 
     normalised = stripped.lower()
@@ -74,13 +77,13 @@ def parse_token(content: str) -> "str | None":
     """Parse a HALT-AFTER file's content into a canonical event token.
 
     Applies ``.strip()`` to *content* (preserving original case for the
-    version suffix, but lowercasing the ``rc`` prefix for normalisation).
+    version, but lowercasing the ``rc`` prefix for normalisation).
     An empty result defaults to ``'rc'``.  Returns a supported lowercase token
     string on success, or ``None`` when the token is not in the supported set.
 
     In addition to the base supported tokens, this function accepts versioned
-    rc tokens of the form ``rc:vX.Y.Z`` (or any ``rc:<suffix>`` where the
-    suffix matches ``[a-zA-Z0-9._+-]+``).  The versioned token is returned
+    rc tokens of the form ``rc:vX.Y.Z`` or ``rc:X.Y.Z`` -- a whole version
+    with nothing after it.  The versioned token is returned
     as-is (after stripping surrounding whitespace) with the ``rc:`` prefix
     lowercased.  For example, ``"rc:v0.40.0"`` → ``"rc:v0.40.0"``.
 

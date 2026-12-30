@@ -10,9 +10,10 @@ file-system facts behind the flag segments come from one call to this
 module instead of one Python process per halt scope, per draining token and
 per bug file:
 
-* every active HALT / HALT-AFTER scope, with a draining token already put
-  into words by :func:`pgai_agent_kanban.halt_after.token.describe_token`;
-* how many HUMAN-APPROVE gate tasks are pending (WAITING or BACKLOG);
+* every stop in force -- each project's ``HALT`` and ``HALT-AFTER``, and
+  the kanban root's ``HALT`` -- with a draining token already put into
+  words by :func:`pgai_agent_kanban.halt_after.token.describe_token`;
+* how many HUMAN-APPROVE gate tasks are pending (WAITING or BACKLOG, and not retired by a cancel);
 * how many open bugs the deferral posture holds back, per deferral scope.
 
 The same bug reading serves two more dashboard surfaces:
@@ -21,11 +22,10 @@ needs-operator bug line) and :func:`needs_operator_keys` (the attention
 pane's NEEDS OPERATOR section), so every pane that counts bugs agrees.
 
 The deferral posture itself (is deferral on, at which level, until which
-version) is resolved before this module is called -- by the dashboard's
-bash resolver, whose answer equals
-:func:`pgai_agent_kanban.lib.defer_posture.resolve_defer_posture` -- and
-arrives here as a LEVEL argument; this module only counts the bugs a
-resolved level defers.
+version) is resolved before this module is called -- by
+:func:`pgai_agent_kanban.lib.defer_posture.scope_summaries`, through the
+dashboard's ``dashboard_defer_scopes`` -- and arrives here as a LEVEL
+argument; this module only counts the bugs a resolved level defers.
 
 Severity decision
 -----------------
@@ -49,9 +49,11 @@ Usage (CLI)
 Prints one line per fact, fields joined by the ASCII unit separator
 (0x1F, the dashboard's DFS_SEP), in this order:
 
-* ``halt<SEP>STATE<SEP>SCOPE<SEP>DESCRIBED_EVENT`` -- one per active scope
-  (STATE ``halted`` or ``draining``), in ``--halt-scope`` order; a scope
-  whose directory is missing or that is not halted prints nothing;
+* ``halt<SEP>STATE<SEP>SCOPE<SEP>DESCRIBED_EVENT`` -- one per stop in
+  force (STATE ``halted`` or ``draining``; a project with both prints the
+  ``halted`` line first), or one ``unknown`` line for a scope that cannot be
+  read, in ``--halt-scope`` order; a scope whose directory is missing or
+  that is not halted prints nothing;
 * ``approvals<SEP>N`` -- always exactly one line;
 * ``defer<SEP>NAME<SEP>N`` -- one per ``--defer-count``, in order.
 
@@ -87,8 +89,11 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.dashboard.halt_state import compute_halt_state  # noqa: E402
+from pgai_agent_kanban.dashboard.halt_state import halt_stops, read_halt  # noqa: E402
+from pgai_agent_kanban.dashboard.scan_human_approvals import collect_pending_approvals  # noqa: E402
 from pgai_agent_kanban.halt_after.token import describe_token  # noqa: E402
+from pgai_agent_kanban.lib.file_text import read_text_or_none  # noqa: E402
+from pgai_agent_kanban.lib.ledger_filename_contract import ledger_sort_key  # noqa: E402
 from pgai_agent_kanban.lib.defer_posture import (  # noqa: E402
     SEVERITY_VOCABULARY,
     severity_defer_decision,
@@ -97,7 +102,7 @@ from pgai_agent_kanban.lib.terminal_states import (  # noqa: E402
     NEEDS_OPERATOR_STATE,
     canonical_state,
 )
-from pgai_agent_kanban.task_status import read_state, section_value  # noqa: E402
+from pgai_agent_kanban.task_status import section_value  # noqa: E402
 
 __all__ = [
     "BugStatusSplit",
@@ -120,11 +125,10 @@ FIELD_SEP = "\x1f"
 #: The scope word for the kanban-root sentinels.
 GLOBAL_SCOPE = "GLOBAL"
 
-_PENDING_APPROVAL_STATES = frozenset({"WAITING", "BACKLOG"})
-
 # A bug's "## Status" is read as pgai_agent_kanban.board.read_intake_status
 # reads it for the dashboard's bug cards (the first token of
-# task_status.section_value), and its "**Severity:**" as discovery reads it
+# task_status.section_value, read through terminal_states.canonical_state, so
+# "open," and "**open**" are "open"), and its "**Severity:**" as discovery reads it
 # (_disc_bug_severity), so a count here can never disagree with either.
 _BUG_SEVERITY_RE = re.compile(r"\*\*Severity:\*\*\s*(.+)", re.IGNORECASE)
 _COMPACT_BUG_ID_RE = re.compile(r"(BUG-[0-9]+)", re.IGNORECASE)
@@ -138,16 +142,20 @@ _COMPACT_BUG_ID_RE = re.compile(r"(BUG-[0-9]+)", re.IGNORECASE)
 def halt_rows(
     scopes: Iterable[tuple[str, pathlib.Path | str]],
 ) -> list[tuple[str, str, str]]:
-    """Return ``(state, scope, described_event)`` for every active scope.
+    """Return ``(state, scope, described_event)`` for every stop in force.
 
     *scopes* is ``(scope_name, directory)`` pairs in display order --
     ``GLOBAL`` and the kanban root first, then each project and its own
-    root. A directory that does not exist, or whose state is ``normal``, is
-    skipped. *described_event* is the draining token in words
-    (``"until v1.2.3"``, ``"coder"``); it is ``""`` for a halted scope and for
-    a draining scope without a token. A scope whose sentinel cannot be read
-    at all reads as ``normal``, as the bash halt-scope helper treats a
-    failed probe.
+    root. A project gives one row per stop :func:`halt_stops` lists, the
+    ``halted`` row first, so a ``HALT-AFTER`` pending beside a ``HALT`` is
+    named too. ``GLOBAL`` gives a row for the root ``HALT`` only:
+    HALT-AFTER is for one project, so a file of that name at the kanban
+    root is no stop. A directory that does not exist, or that holds no
+    stop, gives no row. *described_event* is the draining token in words
+    (``"until v1.2.3"``, ``"coder"``); it is ``""`` for a halted row and for
+    a draining row without a token. A directory whose stops cannot be read
+    gives one ``("unknown", scope, "")`` row: an unread state is never shown
+    as no stop.
     """
     rows: list[tuple[str, str, str]] = []
     for scope, directory in scopes:
@@ -155,12 +163,18 @@ def halt_rows(
         if not root.is_dir():
             continue
         try:
-            state, event = compute_halt_state(root)
-        except Exception:  # noqa: BLE001 -- an unreadable sentinel reads as normal
+            if scope == GLOBAL_SCOPE:
+                halt = read_halt(root)
+                stops = [halt] if halt else []
+            else:
+                stops = halt_stops(root)
+        except Exception:  # noqa: BLE001 -- an unread halt state shows as unknown, never as no stop
+            rows.append(("unknown", scope, ""))
             continue
-        if state == "halted":
-            rows.append(("halted", scope, ""))
-        elif state == "draining":
+        for state, event in stops:
+            if state == "halted":
+                rows.append(("halted", scope, ""))
+                continue
             described = ""
             if event:
                 try:
@@ -177,16 +191,14 @@ def halt_rows(
 
 
 def pending_approval_count(kanban_root: pathlib.Path | str) -> int:
-    """Return how many HUMAN-APPROVE gate tasks are WAITING or BACKLOG.
+    """Return how many HUMAN-APPROVE gates are pending approval.
 
-    Scans ``projects/*/tasks/HUMAN-APPROVE-*/status.md`` under
-    *kanban_root*; the state is read by :func:`read_state`.
+    The gates ``scan_human_approvals.collect_pending_approvals`` returns --
+    the list the attention pane, the human-review window and GET /approvals
+    show: WAITING or BACKLOG, in a project the dashboard lists, and still
+    counted for its version's cut (a gate a cancel retired is not pending).
     """
-    count = 0
-    for status_file in pathlib.Path(kanban_root).glob("projects/*/tasks/HUMAN-APPROVE-*/status.md"):
-        if status_file.is_file() and read_state(status_file) in _PENDING_APPROVAL_STATES:
-            count += 1
-    return count
+    return len(collect_pending_approvals(kanban_root))
 
 
 # ---------------------------------------------------------------------------
@@ -194,24 +206,20 @@ def pending_approval_count(kanban_root: pathlib.Path | str) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _read_text(path: pathlib.Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-
-
 @dataclasses.dataclass(frozen=True)
 class _IntakeRecord:
     """One intake file as the dashboard counts it."""
 
     path: pathlib.Path
-    status: str  # first token of ``## Status``, lowercased; "" when absent
+    status: str  # first token of ``## Status`` through ``canonical_state``; "" when absent
     severity: str  # the ``**Severity:**`` value, trimmed; "" when absent
 
 
 def _intake_records(intake_dir: pathlib.Path | str) -> list[_IntakeRecord]:
-    """Return every readable ``*.md`` intake file in *intake_dir*, in file-name order.
+    """Return every readable ``*.md`` intake file in *intake_dir*, in ledger-number order.
+
+    Ordered by :func:`ledger_sort_key`: by the number a ``BUG-``/``PRIORITY-``
+    name carries (e.g. ``BUG-9999`` comes before ``BUG-10000``), then by name.
 
     README files and unreadable files are skipped; a missing directory
     yields ``[]``. Subdirectories (an archive) are not descended into.
@@ -220,18 +228,18 @@ def _intake_records(intake_dir: pathlib.Path | str) -> list[_IntakeRecord]:
     if not directory.is_dir():
         return []
     records: list[_IntakeRecord] = []
-    for item_file in sorted(directory.glob("*.md")):
+    for item_file in sorted(directory.glob("*.md"), key=lambda p: ledger_sort_key(p.name)):
         if not item_file.is_file() or item_file.name.upper().startswith("README"):
             continue
-        text = _read_text(item_file)
+        text = read_text_or_none(item_file)
         if text is None:
             continue
-        status = section_value(text, "Status").split()
+        status = section_value(text, "Status", closed_fences=True).split()
         severity = _BUG_SEVERITY_RE.search(text)
         records.append(
             _IntakeRecord(
                 path=item_file,
-                status=status[0].lower() if status else "",
+                status=canonical_state(status[0]) if status else "",
                 severity=severity.group(1).strip() if severity else "",
             )
         )
@@ -332,11 +340,17 @@ def status_facts(
     ``("halt", state, scope, described_event)`` per active halt scope, then
     ``("approvals", n)``, then ``("defer", name, n)`` per *defer_counts*
     entry ``(name, level, bugs_dirs)`` -- n summed over its bug directories.
+    n of ``approvals`` is ``unknown`` when a project folder cannot be read,
+    so the halt rows of the projects that can are still reported.
     """
     facts: list[tuple[str, ...]] = [
         ("halt", state, scope, described) for state, scope, described in halt_rows(halt_scopes)
     ]
-    facts.append(("approvals", str(pending_approval_count(kanban_root))))
+    try:
+        approvals = str(pending_approval_count(kanban_root))
+    except OSError:
+        approvals = "unknown"
+    facts.append(("approvals", approvals))
     for name, level, bugs_dirs in defer_counts:
         total = sum(len(deferred_bug_ids(bugs_dir, level)) for bugs_dir in bugs_dirs)
         facts.append(("defer", name, str(total)))

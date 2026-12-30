@@ -19,7 +19,16 @@ Coverage:
   - A squash conflict (resolve_squash_conflict, no HALT anywhere) runs the
     same drill -- one ledger entry with trigger squash-conflict, the real
     cancel-rc.sh, the task/bundle/cargo reverts -- and writes no HALT; an
-    approval gate declines it with nothing touched.
+    approval gate declines it with nothing touched. Only a generated bundle
+    is closed wont-do; an operator's own requirements file goes back to
+    open through the shared intake reset. Every cargo item, a priority
+    bundle's PRIORITY items as a bug bundle's BUG items, goes back to open.
+  - An RC built from an operator's requirements file counts its retries
+    like a bundle: at the ceiling the stage declines with the history.
+  - A hotfix pushed to the remote's RC branch is taken into the dev tree
+    before the matrix reads it, so the cancel declines on it; remote
+    commits that cannot be taken as a fast-forward decline naming the
+    remote branch; a project that does not push contacts no remote.
 
 Design:
   - All tests use pytest tmp_path for scratch — no bare /tmp paths.
@@ -44,12 +53,15 @@ import subprocess
 
 import pytest
 
-from pgai_agent_kanban.cm.bundle_family import compute_family_key
+from pgai_agent_kanban.cm.bundle_family import compute_bundle_family, compute_family_key, find_bundle_file
+from pgai_agent_kanban.lib.filename_contract import name_for_version
 from pgai_agent_kanban.overwatch.ledger import LedgerEntry, append_entry, ledger_path_for_project, parse_entries
 from pgai_agent_kanban.overwatch.resolution_stage import (
     DECLINED,
     EXECUTED,
     NO_OP,
+    REQUIREMENTS_CLOSED_WONT_DO,
+    REQUIREMENTS_RETURNED_TO_OPEN,
     cancel_landed,
     classify_halt_file,
     resolve_squash_conflict,
@@ -393,6 +405,112 @@ class TestSquashConflictRunsTheDrillWithoutAHalt:
             assert "## State\nWONT-DO" in (proj / "tasks" / tid / "status.md").read_text(encoding="utf-8")
         assert "## Status\nopen" in (proj / "bugs" / f"{bug_id}.md").read_text(encoding="utf-8")
 
+    def test_a_byte_that_is_not_utf8_in_a_bundled_bug_and_the_cm_task_does_not_stop_the_drill(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        kanban_root, proj, repo_path, version, halt_path, _task, cm_task_id, bug_id = _build_golden_fixture(tmp_path)
+        halt_path.unlink()
+        not_utf8 = b"\n## Notes\nIt\x92s slow \xff here.\n"
+        bug = proj / "bugs" / f"{bug_id}.md"
+        cm_status = proj / "tasks" / cm_task_id / "status.md"
+        for path in (bug, cm_status):
+            path.write_bytes(path.read_bytes() + not_utf8)
+
+        outcome = resolve_squash_conflict("golden_project", str(kanban_root), version, repo_root=str(repo_path))
+
+        assert outcome.status == EXECUTED, outcome.reason
+        assert not outcome.action_errors, outcome.action_errors
+        assert not halt_path.exists()
+        assert b"## Status\nopen" in bug.read_bytes()
+        assert b"## State\nWONT-DO" in cm_status.read_bytes()
+        for path in (bug, cm_status):
+            assert not_utf8 in path.read_bytes(), path
+
+    @pytest.mark.parametrize(
+        "operator_authored, first_name",
+        [(False, ""), (True, ""), (True, "v2.9.0-add-widget.md")],
+        ids=["bug-bundle", "operator-requirements", "operator-requirements-discovery-renamed"],
+    )
+    def test_drill_closes_only_a_bundle_and_returns_an_operator_requirements_file_to_open(
+        self, tmp_path: pathlib.Path, operator_authored: bool, first_name: str
+    ) -> None:
+        kanban_root, proj, repo_path, version, halt_path, _task, _cm_task, bug_id = _build_golden_fixture(tmp_path)
+        halt_path.unlink()
+        requirements = proj / "requirements"
+        if operator_authored:
+            (requirements / f"{version}-bugfix-bundle-20260727.md").unlink()
+            pm_task = "PM-20260727-001-decompose-v2-0-1-add-widget"
+            marker = proj / "tasks" / pm_task / "artifacts" / ".materialized.abc123"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("hash\n", encoding="utf-8")
+            # A file filed at auto under another version's name is renamed by
+            # discovery to the version it resolved, by the same rule.
+            req_name = name_for_version(first_name, version) if first_name else f"{version}-add-widget.md"
+            req_path = requirements / req_name
+            req_path.write_text(
+                f"# Requirements: {first_name or version} — add widget\n\n## Status\nrunning\n\n"
+                f"## Target Version\n{version}\n\n"
+                f"## PM Task\n{pm_task}\n\n## Goal\nAdd a widget.\n",
+                encoding="utf-8",
+            )
+        else:
+            req_path = requirements / f"{version}-bugfix-bundle-20260727.md"
+
+        outcome = resolve_squash_conflict("golden_project", str(kanban_root), version, repo_root=str(repo_path))
+
+        assert cancel_landed(outcome, "golden_project", version), outcome.actions_taken
+        assert not outcome.action_errors, outcome.action_errors
+        req_text = req_path.read_text(encoding="utf-8")
+        decision = (proj / "release-state.md").read_text(encoding="utf-8").split("## OVERWATCH Decision", 1)[1]
+        bug_text = (proj / "bugs" / f"{bug_id}.md").read_text(encoding="utf-8")
+        if operator_authored:
+            assert find_bundle_file(str(requirements), version) == str(req_path)
+            assert outcome.requirements_action == REQUIREMENTS_RETURNED_TO_OPEN
+            assert "## Status\nopen" in req_text and "## PM Task\nnone" in req_text, req_text
+            assert not marker.exists(), "the shared intake reset clears the PM materializer's marker"
+            assert f"requirements file {version}-add-widget returned to open" in decision, decision
+            assert "wont-do" not in decision, decision
+            assert "## Status\nassigned" in bug_text, "an operator file carries no cargo to reopen"
+        else:
+            assert outcome.requirements_action == REQUIREMENTS_CLOSED_WONT_DO
+            assert "## Status\nwont-do" in req_text, req_text
+            assert f"bundle {version}-bugfix-bundle-20260727 closed wont-do" in decision, decision
+            assert "## Status\nopen" in bug_text
+
+    def test_drill_returns_every_priority_and_bug_item_of_the_bundle_to_open(self, tmp_path: pathlib.Path) -> None:
+        kanban_root, proj, repo_path, version, halt_path, _task, _cm_task, bug_id = _build_golden_fixture(tmp_path)
+        halt_path.unlink()
+        priority_id = "PRIORITY-0007-add-export"
+        priority_dir = proj / "priority"
+        priority_dir.mkdir()
+        (priority_dir / f"{priority_id}.md").write_text(
+            f"# {priority_id}\n\n## Status\nrunning\n\n## Goal\nAdd an export.\n", encoding="utf-8"
+        )
+        (proj / "tasks" / "queues" / "priority_backlog.md").write_text(
+            f"# Priority Backlog\n\n- [x] {priority_id}\n", encoding="utf-8"
+        )
+        bundle = proj / "requirements" / f"{version}-bugfix-bundle-20260727.md"
+        bundle.write_text(
+            bundle.read_text(encoding="utf-8") + f"- {priority_id}.md (`{priority_dir / priority_id}.md`)\n",
+            encoding="utf-8",
+        )
+
+        outcome = resolve_squash_conflict("golden_project", str(kanban_root), version, repo_root=str(repo_path))
+
+        assert cancel_landed(outcome, "golden_project", version), outcome.actions_taken
+        assert not outcome.action_errors, outcome.action_errors
+        assert f"reset (open): {priority_id}" in outcome.actions_taken
+        assert f"reset (open): {bug_id}" in outcome.actions_taken
+        assert "## Status\nopen" in (priority_dir / f"{priority_id}.md").read_text(encoding="utf-8")
+        priority_queue = (proj / "tasks" / "queues" / "priority_backlog.md").read_text(encoding="utf-8")
+        assert f"- [ ] {priority_id}" in priority_queue
+        assert "## Status\nopen" in (proj / "bugs" / f"{bug_id}.md").read_text(encoding="utf-8")
+        assert "## Status\nwont-do" in bundle.read_text(encoding="utf-8")
+        ledger_text = (proj / "auto-resolutions.md").read_text(encoding="utf-8")
+        decision = (proj / "release-state.md").read_text(encoding="utf-8").split("## OVERWATCH Decision", 1)[1]
+        assert f"reset (open): {priority_id}" in ledger_text
+        assert f"reset (open): {priority_id}" in decision
+
     def test_squash_conflict_with_an_approval_gate_declines_and_touches_nothing(self, tmp_path: pathlib.Path) -> None:
         (
             kanban_root,
@@ -535,6 +653,159 @@ class TestFailClosedDeclines:
 # ---------------------------------------------------------------------------
 # The ceiling — hard-block after repeated cancel-and-rebundle attempts
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# A commit only the remote's RC branch has counts like one in the dev tree
+# ---------------------------------------------------------------------------
+
+_REMOTE_PROJECT = "remote-lane"
+
+
+def _git(repo: pathlib.Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _build_pushing_fixture(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, push: str = "true") -> tuple:
+    """The golden fixture on a registered project whose dev tree has a bare
+    remote holding its main and RC branches. Returns (kanban_root, proj,
+    repo_path, origin, version, halt_path, bug_id)."""
+    monkeypatch.delenv("PGAI_AGENT_ROLE", raising=False)
+    kanban_root, proj, repo_path, version, halt_path, _task, _cm_task, bug_id = _build_golden_fixture(
+        tmp_path, _REMOTE_PROJECT
+    )
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=ai_main", str(origin)], check=True)
+    _git(repo_path, "remote", "add", "origin", str(origin))
+    _git(repo_path, "push", "-q", "origin", "ai_main", f"ai_rc/{version}")
+    cfg = proj / "project.cfg"
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("push_to_remote = false", f"push_to_remote = {push}"))
+    (kanban_root / "projects.cfg").write_text(f"[project:{_REMOTE_PROJECT}]\npriority = 1\n", encoding="utf-8")
+    return kanban_root, proj, repo_path, origin, version, halt_path, bug_id
+
+
+def _push_hotfix(tmp_path: pathlib.Path, origin: pathlib.Path, version: str) -> str:
+    """Commit a hotfix on the RC branch in another clone and push it; return its commit."""
+    mine = tmp_path / "operator-clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(mine)], check=True)
+    _git(mine, "config", "user.email", "operator@pgai.local")
+    _git(mine, "config", "user.name", "Operator")
+    _git(mine, "checkout", "-q", f"ai_rc/{version}")
+    (mine / "hotfix.txt").write_text("fix\n", encoding="utf-8")
+    _git(mine, "add", "hotfix.txt")
+    _git(mine, "commit", "-q", "-m", "operator hotfix")
+    _git(mine, "push", "-q", "origin", f"ai_rc/{version}")
+    return _git(mine, "rev-parse", "HEAD")
+
+
+def _holds(repo: pathlib.Path, branch: str, commit: str) -> bool:
+    return (
+        subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, branch], capture_output=True)
+        .returncode
+        == 0
+    )
+
+
+class TestRemoteOnlyHotfixStopsTheCancel:
+    def test_a_hotfix_pushed_to_the_remote_rc_branch_declines_and_both_branches_keep_it(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kanban_root, proj, repo_path, origin, version, halt_path, _bug = _build_pushing_fixture(tmp_path, monkeypatch)
+        hotfix = _push_hotfix(tmp_path, origin, version)
+
+        outcome = run_resolution_stage(_REMOTE_PROJECT, str(kanban_root))
+
+        assert outcome.status == DECLINED, outcome.reason
+        assert "operator_commits_in_lineage=True" in outcome.reason
+        assert halt_path.is_file()
+        assert "## Active RC\nv2.0.1" in (proj / "release-state.md").read_text(encoding="utf-8")
+        assert _holds(repo_path, f"ai_rc/{version}", hotfix)
+        assert _holds(origin, f"ai_rc/{version}", hotfix)
+        log = (proj / "overwatch" / "actions.log").read_text(encoding="utf-8")
+        assert "operator_commits_in_lineage=True" in log
+
+    def test_without_a_hotfix_the_release_is_cancelled_and_rebundled_as_before(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kanban_root, proj, repo_path, origin, version, halt_path, bug_id = _build_pushing_fixture(tmp_path, monkeypatch)
+
+        outcome = run_resolution_stage(_REMOTE_PROJECT, str(kanban_root))
+
+        assert outcome.status == EXECUTED, outcome.reason
+        assert not halt_path.exists()
+        assert "## Status\nopen" in (proj / "bugs" / f"{bug_id}.md").read_text(encoding="utf-8")
+        assert _git(origin, "branch", "--list", f"ai_rc/{version}") == ""
+
+    def test_a_project_that_does_not_push_fetches_nothing(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kanban_root, _proj, repo_path, origin, version, _halt, _bug = _build_pushing_fixture(
+            tmp_path, monkeypatch, push="false"
+        )
+        hotfix = _push_hotfix(tmp_path, origin, version)
+
+        run_resolution_stage(_REMOTE_PROJECT, str(kanban_root))
+
+        assert subprocess.run(["git", "-C", str(repo_path), "cat-file", "-e", hotfix], capture_output=True).returncode
+        assert _holds(origin, f"ai_rc/{version}", hotfix)
+
+    def test_an_unreachable_remote_leaves_the_branch_and_the_items_as_they_were(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kanban_root, proj, repo_path, _origin, version, halt_path, bug_id = _build_pushing_fixture(
+            tmp_path, monkeypatch
+        )
+        _git(repo_path, "remote", "set-url", "origin", str(tmp_path / "no-such-remote.git"))
+
+        outcome = run_resolution_stage(_REMOTE_PROJECT, str(kanban_root))
+
+        assert outcome.status == DECLINED, outcome.reason
+        assert "RC cancel FAILED" in outcome.reason
+        assert _git(repo_path, "branch", "--list", f"ai_rc/{version}") != ""
+        assert halt_path.is_file()
+        assert "## Status\nassigned" in (proj / "bugs" / f"{bug_id}.md").read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("local_shape", ["went-apart", "checked-out"])
+    def test_remote_commits_that_cannot_be_taken_decline_naming_the_remote_branch(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, local_shape: str
+    ) -> None:
+        kanban_root, proj, repo_path, origin, version, halt_path, _bug = _build_pushing_fixture(tmp_path, monkeypatch)
+        hotfix = _push_hotfix(tmp_path, origin, version)
+        _git(repo_path, "checkout", "-q", f"ai_rc/{version}")
+        if local_shape == "went-apart":
+            (repo_path / "local.txt").write_text("local\n", encoding="utf-8")
+            _git(repo_path, "add", "local.txt")
+            _git(repo_path, "commit", "-q", "-m", "direct commit in the dev tree")
+            _git(repo_path, "checkout", "-q", "ai_main")
+
+        outcome = run_resolution_stage(_REMOTE_PROJECT, str(kanban_root))
+
+        assert outcome.status == DECLINED, outcome.reason
+        assert f"origin/ai_rc/{version}" in outcome.reason
+        assert f"origin/ai_rc/{version}" in (proj / "overwatch" / "actions.log").read_text(encoding="utf-8")
+        assert halt_path.is_file()
+        assert _git(repo_path, "branch", "--list", f"ai_rc/{version}") != ""
+        assert _holds(origin, f"ai_rc/{version}", hotfix)
+        assert not _holds(repo_path, f"ai_rc/{version}", hotfix)
+
+    @pytest.mark.parametrize("with_hotfix", [False, True], ids=["clean-remote-branch", "hotfix-on-remote"])
+    def test_a_dev_tree_without_the_rc_branch_takes_the_remotes_and_judges_it(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, with_hotfix: bool
+    ) -> None:
+        kanban_root, _proj, repo_path, origin, version, halt_path, _bug = _build_pushing_fixture(tmp_path, monkeypatch)
+        hotfix = _push_hotfix(tmp_path, origin, version) if with_hotfix else ""
+        _git(repo_path, "branch", "-D", f"ai_rc/{version}")
+
+        outcome = run_resolution_stage(_REMOTE_PROJECT, str(kanban_root))
+
+        if with_hotfix:
+            assert outcome.status == DECLINED, outcome.reason
+            assert "operator_commits_in_lineage=True" in outcome.reason
+            assert _holds(repo_path, f"ai_rc/{version}", hotfix) and _holds(origin, f"ai_rc/{version}", hotfix)
+            assert halt_path.is_file()
+        else:
+            assert outcome.status == EXECUTED, outcome.reason
+            assert not halt_path.exists()
 
 
 def _build_ceiling_fixture(tmp_path: pathlib.Path, project_name: str = "ceiling_project"):
@@ -713,6 +984,51 @@ class TestCeilingReached:
         second = run_resolution_stage("ceiling_project", str(kanban_root))
         assert second.status == DECLINED
         assert "attempt 3/3" in second.reason
+
+
+class TestOperatorRequirementsFileCountsTowardTheCeiling:
+    def test_a_third_rc_from_the_same_requirements_file_declines_at_the_ceiling(self, tmp_path: pathlib.Path) -> None:
+        kanban_root, proj, repo_path, version, halt_path, task_id, _cm_task, _bug = _build_golden_fixture(
+            tmp_path, project_name="operator_ceiling"
+        )
+        requirements = proj / "requirements"
+        (requirements / f"{version}-bugfix-bundle-20260727.md").unlink()
+        req_path = requirements / f"{version}-add-widget.md"
+        req_path.write_text(
+            f"# Requirements: {version} add widget\n\n## Status\nrunning\n\n## Target Version\n{version}\n",
+            encoding="utf-8",
+        )
+        state_dir = proj / "release-state"
+        (state_dir / f"{version}.json").unlink()
+        (state_dir / "history").mkdir()
+        # Two earlier RCs from this file, each opened as open-rc.sh opens one
+        # and then cancelled.
+        for round_number in (1, 2):
+            family = compute_bundle_family(str(requirements), version, str(state_dir))
+            assert family["attempt"] == round_number and family["cargo"] == []
+            (state_dir / "history" / f"{version}-cancelled-{round_number}.json").write_text(
+                json.dumps(
+                    dict(rc=version, attempt=round_number, outcome="cancelled", family_key=family["family_key"])
+                ),
+                encoding="utf-8",
+            )
+        family = compute_bundle_family(str(requirements), version, str(state_dir))
+        (state_dir / f"{version}.json").write_text(
+            json.dumps(
+                dict(rc=version, attempt=family["attempt"], outcome="in_progress", family_key=family["family_key"])
+            ),
+            encoding="utf-8",
+        )
+
+        outcome = run_resolution_stage("operator_ceiling", str(kanban_root))
+
+        assert family["attempt"] == 3 and family["family_key"]
+        assert outcome.status == DECLINED, outcome.reason
+        assert "ceiling reached: attempt 3/3" in outcome.reason
+        assert family["family_key"] in outcome.reason
+        assert not outcome.actions_taken and halt_path.is_file()
+        assert "## Status\nrunning" in req_path.read_text(encoding="utf-8")
+        assert "## State\nWORKING" in (proj / "tasks" / task_id / "status.md").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

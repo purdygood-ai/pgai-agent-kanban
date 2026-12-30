@@ -340,6 +340,9 @@ def resolve_project_name(ctx: OpsContext, name: str) -> str:
         Ambiguous: Two or more registered projects share the prefix.
                    ``str(exc)`` is the ``project_resolve.ambiguous`` block;
                    ``candidates`` lists the matching names.
+        Both carry ``names_no_project = True``: no project resolved, so a CLI
+        printing the block records it in no project's refusal ledger, as the
+        bash resolver's refusals are recorded in none.
         OpsError:  projects.cfg exists but cannot be parsed.
     """
     cfg = ctx.kanban_root / "projects.cfg"
@@ -372,19 +375,21 @@ def resolve_project_name(ctx: OpsContext, name: str) -> str:
         # rather than concatenated into a path, exactly as the bash resolver
         # refuses.
         # CENSUS-ANCHOR: ops-resolve-project-not-found-01
-        raise NotFound(
+        not_found = NotFound(
             format_error_contract(
                 "project_resolve.not_found",
                 f"pp_resolve_project_name: no project matches '{name}' in {cfg}.",
                 remedy,
             )
         )
+        not_found.names_no_project = True
+        raise not_found
 
     # BLOCK-WORTHY (docs/blocking-site-census.md): picking one of several
     # prefix matches would risk operating on the wrong project's data, so
     # this names them all and refuses, exactly as the bash resolver refuses.
     # CENSUS-ANCHOR: ops-resolve-project-ambiguous-01
-    raise Ambiguous(
+    ambiguous = Ambiguous(
         format_error_contract(
             "project_resolve.ambiguous",
             f"pp_resolve_project_name: '{name}' matches multiple registered projects: " f"{', '.join(matches)}.",
@@ -392,6 +397,8 @@ def resolve_project_name(ctx: OpsContext, name: str) -> str:
         ),
         candidates=matches,
     )
+    ambiguous.names_no_project = True
+    raise ambiguous
 
 
 # ---------------------------------------------------------------------------

@@ -4,5 +4,4 @@ CODER      no log yet          no log yet         :<MM> (in <TIME>)[K
 WRITER     no log yet          no log yet         :<MM> (in <TIME>)[K
 TESTER     no log yet          no log yet         :<MM> (in <TIME>)[K
 CM         no log yet          no log yet         :<MM> (in <TIME>)[K
-CLEANUP    no log yet          no log yet         Sun 4am[K
-[J
+CLEANUP    no log yet          no log yet         Sun 4am[K[J

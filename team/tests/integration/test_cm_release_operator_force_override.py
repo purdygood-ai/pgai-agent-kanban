@@ -28,6 +28,9 @@ Coverage:
   - --force does NOT reach a squash conflict (trigger-5) or a malformed
     release-notes ## Status heading (trigger-9) — both still refuse exactly
     as they do without the flag.
+  - A trigger-2 stop prints the forced-ship command; as printed it is
+    refused inside an agent wake, and with a reason of the operator's own
+    it ships.
   - The release immediately following a forced one applies the matrix
     normally with no flag present (single-use: nothing --force writes
     persists as a mode for a later invocation).
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shlex
 import subprocess
 import pytest
 from tests.fixtures.binary_guard import require_binary
@@ -481,6 +485,64 @@ def test_forced_ship_over_systemic_risk_high_writes_both_records_and_next_releas
     assert not _git_tag_exists(
         repo_path, version2
     ), f"Release tag '{version2}' must NOT exist — the second release was not forced and must HALT."
+
+
+def test_the_forced_ship_a_stop_prints_is_refused_in_a_wake_and_ships_with_a_reason(tmp_path: pathlib.Path) -> None:
+    """A trigger-2 stop prints the forced-ship command; as printed it is the operator's alone.
+
+    Asserts:
+      - the unforced release HALTs on trigger 2, and the HALT file's remedy
+        holds the command with the installed path of release.sh, the
+        project and the sample reason text;
+      - that command, run under PGAI_AGENT_WAKE_ACTIVE=1, is refused with
+        cm-release.operator-force.agent-wake-refused and cuts no tag;
+      - run by the operator with a reason of their own in place of the
+        sample text, after the HALT is cleared, it ships the release.
+    """
+    version = "v0.31.0"
+    project_name = "forced_ship_printed_command_test"
+    bare_remote = tmp_path / "bare_remote.git"
+    repo_path = tmp_path / "dev_repo"
+    _init_git_repo_with_remote(repo_path, bare_remote)
+    kanban_root = _build_kanban_root(tmp_path, project_name, repo_path, push_to_remote="false")
+    cfg = kanban_root / "projects" / project_name / "project.cfg"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "\n[release]\nship_posture = matrix\n", encoding="utf-8")
+    assert _run_cm_script(_OPEN_RC_SCRIPT, [version], kanban_root, project_name, repo_root=repo_path).returncode == 0
+    _commit_on_branch(repo_path, f"rc/{version}", "feature.txt", "feature\n", "feat: a feature", return_branch="main")
+    _build_tester_task(kanban_root, project_name, "TESTER-20260908-912-printed-command", version, systemic_risk="high")
+
+    stopped = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+
+    halt_file = kanban_root / "projects" / project_name / "HALT"
+    assert stopped.returncode != 0 and halt_file.exists(), f"stdout: {stopped.stdout}\nstderr: {stopped.stderr}"
+    halt = halt_file.read_text(encoding="utf-8")
+    sample = "write your reason here"
+    printed = f'{kanban_root}/scripts/cm/release.sh --project {project_name} --force --reason "{sample}"'
+    assert f"`{printed}`" in halt, halt
+    argv = shlex.split(printed)
+    assert argv[0] == str(kanban_root / "scripts" / "cm" / "release.sh")
+    # The test root holds no installed scripts; the same arguments go to the source copy.
+    args = argv[1:]
+
+    in_wake = _run_cm_script(
+        _RELEASE_SCRIPT, args, kanban_root, project_name, repo_root=repo_path, extra_env={"PGAI_AGENT_WAKE_ACTIVE": "1"}
+    )
+    assert in_wake.returncode != 0, f"stdout: {in_wake.stdout}\nstderr: {in_wake.stderr}"
+    assert "cm-release.operator-force.agent-wake-refused" in in_wake.stderr, in_wake.stderr
+    assert not _git_tag_exists(repo_path, version)
+
+    halt_file.unlink()
+    reason = "The high finding is a flaky lane, checked by hand."
+    shipped = _run_cm_script(
+        _RELEASE_SCRIPT,
+        [reason if arg == sample else arg for arg in args],
+        kanban_root,
+        project_name,
+        repo_root=repo_path,
+    )
+    assert shipped.returncode == 0, f"stdout: {shipped.stdout}\nstderr: {shipped.stderr}"
+    assert _git_tag_exists(repo_path, version)
+    assert f"Reason: {reason}" in _release_state_text(kanban_root, project_name)
 
 
 # ---------------------------------------------------------------------------

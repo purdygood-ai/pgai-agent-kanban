@@ -35,7 +35,10 @@ Coverage:
      ``<ROOT>/scripts/``. Step c is recorded force-deleting each RC task's
      ``<prefix>feature/<task id>`` branch and the legacy
      ``feature/CLAUDE-<task id>`` one, narrating that pattern, while a task
-     branch outside the RC is kept.
+     branch outside the RC is kept. The RC's tasks are those whose README
+     ``## Release Version`` is the unwound version, and the plan's queue
+     entries are the open lines carrying their ids; the closing restore
+     command copies the backup into ``<ROOT>/projects/<name>/``.
   3. The REST twin on its own sandbox: for the scenarios an HTTP caller can
      reach (``confirm`` true, ``force`` as given), the response's exit code,
      stdout and stderr and every on-disk effect equal the CLI's recorded
@@ -49,6 +52,13 @@ Coverage:
      skipped-unresolved-project line naming the missing piece. A registered
      project with no push_to_remote key still checks origin and deletes the
      RC branch there.
+  5. A linked worktree on the RC branch (TestUnwindWorktreeOnTheRcBranch):
+     the plan names it (a dry run leaves it and the branch in place), a
+     confirmed unwind removes it with one line and finishes, and a worktree
+     on any other branch is left alone. A locked one stops the unwind with
+     exit 2 and ``unwind_rc.worktree_remove_failed`` before the RC branch is
+     deleted locally or on the remote; after ``git worktree unlock`` the
+     next run finishes.
 
 Every root and repository is a throwaway directory under ``tmp_path``. No
 scenario configures an ``origin`` remote, so ``git ls-remote origin`` fails
@@ -937,3 +947,71 @@ class TestUnwindPushGate:
         verbs = [line.split()[3] for line in case.network_calls()]
         assert verbs == ["ls-remote"], case.network_calls()
         assert case.rc_branch_exists()
+
+
+# ---------------------------------------------------------------------------
+# 5. A linked worktree on the RC branch
+# ---------------------------------------------------------------------------
+
+
+def _worktree_paths(repo: pathlib.Path) -> list[str]:
+    listing = _git(repo, "worktree", "list", "--porcelain")
+    return [line[len("worktree ") :] for line in listing.splitlines() if line.startswith("worktree ")]
+
+
+class TestUnwindWorktreeOnTheRcBranch:
+    """unwind-rc removes each linked worktree holding the RC branch before it deletes the branch."""
+
+    def test_the_worktree_is_removed_and_the_unwind_finishes_leaving_other_worktrees(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        case = _UnwindGateCase(tmp_path, "local-only", {})
+        look, other = tmp_path / "look", tmp_path / "other"
+        _git(case.repo, "worktree", "add", "-q", str(look), f"rc/{_VERSION}")
+        _git(case.repo, "worktree", "add", "-q", str(other), "feature/CODER-20260101-099-elsewhere")
+
+        run = case.run("--confirm")
+
+        assert run.returncode == 0, _both(run)
+        assert f"     - Remove worktree:      {look}  (checked out on rc/{_VERSION})" in run.stdout.splitlines()
+        assert f"  Removed worktree {look} (it was checked out on the RC branch)." in run.stdout.splitlines()
+        assert "unwind-rc.sh complete — all steps (a-l) finished." in run.stdout
+        assert _worktree_paths(case.repo) == [str(case.repo), str(other)]
+        assert not look.exists() and other.is_dir()
+        assert not case.rc_branch_exists() and case.active_rc() == "none"
+
+    def test_a_dry_run_names_the_worktree_and_leaves_it_and_the_branch(self, tmp_path: pathlib.Path) -> None:
+        case = _UnwindGateCase(tmp_path, "local-only", {})
+        look = tmp_path / "look"
+        _git(case.repo, "worktree", "add", "-q", str(look), f"rc/{_VERSION}")
+
+        run = case.run("--dry-run")
+
+        assert run.returncode == 0, _both(run)
+        assert f"     - Remove worktree:      {look}  (checked out on rc/{_VERSION})" in run.stdout.splitlines()
+        assert run.stdout.endswith("Dry run complete.  No changes were made.\n")
+        assert str(look) in _worktree_paths(case.repo) and case.rc_branch_exists()
+
+    def test_a_locked_worktree_stops_the_unwind_and_an_unlocked_rerun_finishes(self, tmp_path: pathlib.Path) -> None:
+        case = _UnwindGateCase(tmp_path, "push-default", {})
+        look = tmp_path / "look"
+        _git(case.repo, "worktree", "add", "-q", str(look), f"rc/{_VERSION}")
+        _git(case.repo, "worktree", "lock", str(look))
+
+        stopped = case.run("--confirm")
+
+        assert stopped.returncode == 2, _both(stopped)
+        assert "error:   unwind_rc.worktree_remove_failed" in stopped.stderr, stopped.stderr
+        remedy = [line for line in stopped.stderr.splitlines() if line.startswith("remedy:")]
+        assert remedy and "worktree unlock" in remedy[0] and "unwind-rc.sh --project" in remedy[0], stopped.stderr
+        assert case.rc_branch_exists() and case.active_rc() == _VERSION
+        assert not [call for call in case.network_calls() if " push " in call], case.network_calls()
+
+        _git(case.repo, "worktree", "unlock", str(look))
+        finished = case.run("--confirm")
+
+        assert finished.returncode == 0, _both(finished)
+        assert f"  Removed worktree {look} (it was checked out on the RC branch)." in finished.stdout.splitlines()
+        assert _worktree_paths(case.repo) == [str(case.repo)]
+        assert not case.rc_branch_exists() and case.active_rc() == "none"
+        assert [call for call in case.network_calls() if " push " in call], case.network_calls()

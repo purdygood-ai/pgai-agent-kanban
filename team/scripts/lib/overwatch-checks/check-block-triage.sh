@@ -144,6 +144,11 @@
 # worktree_base, then the project's temp subtree) and passed to the
 # executor, which clears worktree residue only strictly inside it.
 #
+# Ship posture: every run resolves the project's [release] ship_posture with
+# pp_ship_posture, which files the project's one operator inbox question
+# when the key is absent or unrecognized; --dry-run resolves it with
+# --no-inbox and writes no entry.
+#
 # Config: [overwatch] block_triage (project.cfg first, then kanban.cfg,
 # resolved by pp_block_triage). false keeps triage to records and
 # diagnoses: Block Record writes and escalations still happen; no state,
@@ -179,7 +184,7 @@
 #   --dry-run  plan and narrate what would be done, logging one
 #              "block-triage-dry-run" action-log row per task that would be
 #              written (the decision wake: one "decision-wake-dry-run" row per
-#              stop); no task file, backup or evidence file is written.
+#              stop); no task file, backup, evidence file or inbox entry is written.
 #   --help     print this usage and exit 0.
 #
 # Exit codes:
@@ -242,6 +247,7 @@ _cbtr_load_libs() {
     local -a wanted=(
         "overwatch_halt_first_fix:overwatch_protocol.sh"
         "pp_block_triage:project_paths.sh"
+        "pp_ship_posture:project_paths.sh"
         "projects_cfg_list:projects.sh"
         "projects_kanban_root_into:projects.sh"
         "pgai_lock_read_provenance:lock_provenance.sh"
@@ -461,6 +467,14 @@ overwatch_check_block_triage() {
             return 1
         }
     fi
+
+    # [release] ship_posture. Resolving it files the project's one operator
+    # inbox question when the key is absent or unrecognized (a second
+    # resolution adds none); the answer itself is not used here. A dry run
+    # prints the warning and writes nothing.
+    local -a posture_args=()
+    (( dry_run == 1 )) && posture_args=(--no-inbox)
+    pp_ship_posture "${posture_args[@]}" "${project}" >/dev/null || true
 
     # [overwatch] block_triage. A refused value is a safety refusal: nothing
     # is planned or changed, and the refusal is logged.

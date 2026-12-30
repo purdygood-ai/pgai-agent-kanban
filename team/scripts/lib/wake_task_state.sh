@@ -87,14 +87,14 @@
 # entry is a well-formed done line is answered in bash, with the same log
 # lines, and starts no Python.
 #
-# Atomic writes: every status.md and queue-file writer in this file (ensure_status_file,
-# normalize_status_file, set_state, set_block, stamp_model_field, mark_backlog, both
+# Atomic writes: every status.md writer in this file (ensure_status_file,
+# normalize_status_file, set_state, set_block, stamp_model_field, both
 # promote_*) replaces its target through atomic_write.sh's pgai_atomic_write —
 # same-directory scratch file plus rename — so a concurrent reader (API, dashboard) sees the
 # complete old bytes or the complete new bytes, never an empty or half-written file, and the
-# file keeps its own mode. The module call (task_status render, ops render_marker) prints
-# the whole new file to stdout and writes nothing itself; a call that exits non-zero leaves
-# the target untouched and no scratch file behind.
+# file keeps its own mode. The module call (task_status render) prints the whole new file
+# and writes nothing; one that exits non-zero leaves the target untouched. mark_backlog
+# makes the same rename inside one module call that holds the queue file's lock.
 # The promote_* writers validate the queue entry, commit status.md, then rewrite the marker
 # through mark_backlog (see _promote_mark_pending). path_builtins.sh, atomic_write.sh and
 # pp_run_ops.sh are self-sourced below so these writers work whether this file is loaded
@@ -198,13 +198,13 @@ get_first_pending_task() {
 
 
 # Prints the ## State body uppercased, HTML comments removed (empty for an
-# empty body); returns 1 with a message on stderr when status.md has no
-# ## State heading.
+# empty body), BLOCKED for a BLOCKED with a remark after it ("BLOCKED: why");
+# returns 1 with a message on stderr when status.md has no ## State heading.
 get_state() {
   local state
-  state="$(read_md_field --drop-comments "$1" State)" \
-    || { echo "Could not parse ## State block in $1" >&2; return 1; }
-  printf '%s\n' "${state^^}"
+  state="$(read_md_field --drop-comments "$1" State)" || { echo "Could not parse ## State block in $1" >&2; return 1; }
+  state="${state^^}"; [[ ! "$state" =~ ^BLOCKED[^[:alnum:]-] ]] || state=BLOCKED
+  printf '%s\n' "$state"
 }
 
 # Cuts every run of two or more blank lines in status.md to one.
@@ -333,13 +333,13 @@ stamp_model_field() {
 # mark_backlog <task_id> <marker> — set every $BACKLOG line for <task_id> to
 # [<marker>] (one of " " W A B x), touching nothing else on the line; fails
 # with "Could not update backlog entry for <task_id>", writing nothing, when
-# the queue has no line for it. The rewrite is ops.set_marker's own
-# (render_marker prints it); the commit is pgai_atomic_write's.
+# the queue has no line for it. The rewrite is ops.set_marker's own, made in
+# one call (commit_marker) holding "$BACKLOG.lock" from read to atomic write,
+# keeping the file's mode, so a simultaneous writer's marker is never undone.
 mark_backlog() {
   local task_id="$1"
   local marker="$2"
-  pgai_atomic_write "$BACKLOG" pp_run_ops pgai_agent_kanban.ops render_marker \
-    "$BACKLOG" "$task_id" "$marker" || return 1
+  pp_run_ops pgai_agent_kanban.ops commit_marker "$BACKLOG" "$task_id" "$marker" || return 1
 }
 
 # --- _promote_mark_pending <task_id> <status_file> ---
@@ -465,10 +465,10 @@ recheck_waiting_tasks() {
     return 0
   fi
   _narrate_malformed_queue_task_ids "$BACKLOG" 'W ' "WAITING scan"
-  # Every [W] line, and every [ ] or [] line whose ## State reads WAITING.
+  # Every [W] line not BLOCKED or finished, and every [ ] or [] line whose ## State reads WAITING.
   # A failing scan is logged and ends this re-check only: the wake goes on.
   local waiting_ids scan_exit=0
-  # (rules 'W=*' ' []=WAITING', from the pass's kept queue snapshot).
+  # (rules 'W=,WAITING,BACKLOG,WORKING' ' []=WAITING', from the pass's kept queue snapshot).
   wake_queue_snapshot_scan waiting_ids waiting "$BACKLOG" "$TASKS_ROOT" || scan_exit=$?
   if [[ $scan_exit -ne 0 ]]; then
     log "WARNING: WAITING scan of ${BACKLOG} failed (exit ${scan_exit}; its error is above); no WAITING task re-checked this pass"

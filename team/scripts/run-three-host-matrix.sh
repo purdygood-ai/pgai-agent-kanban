@@ -68,6 +68,10 @@
 #   host skipped what it skipped, not just how much). A not-attempted host
 #   names the unavailable resource instead of a count -- it is never
 #   conflated with a pass, and it never silently drops from the report.
+#   Every host that did not pass also quotes why under "why:": the FAILED
+#   and ERROR lines of the log of the last step it ran (a build, a tree
+#   copy, the suites), else that log's last 20 lines. The report names no
+#   log file: the logs live in the scratch tree, removed on exit.
 #   A final line states the total wall-clock runtime across every host run.
 #
 # Exit codes:
@@ -152,8 +156,8 @@ set -uo pipefail
 # --- Clean exit handling: tear every image and scratch tree down first ---
 # Split in two so the report's own before/after image inspection can prove
 # image/container removal WHILE the report is being printed (the scratch
-# tree holding the per-host log files the report's messages point readers
-# at needs to survive until the report has actually been printed) -- the
+# tree holding the per-host logs the report quotes from needs to survive
+# until the report has actually been printed) -- the
 # scratch tree itself is still guaranteed gone by the time this process
 # exits, via _rtm_teardown_scratch in the EXIT trap below, on every path
 # including one that errors out before the report is ever reached.
@@ -353,16 +357,31 @@ _rtm_run_suites_in() {
 }
 
 # ---------------------------------------------------------------------------
+# _rtm_print_why <log-file>
+# Print why a host did not pass, from the log of the last step it ran: the
+# pytest FAILED and ERROR lines when there are any, else the log's last 20
+# lines.
+# ---------------------------------------------------------------------------
+_rtm_print_why() {
+    grep -E '^(FAILED|ERROR) ' "$1" 2>/dev/null || tail -n 20 "$1" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
 # Per-host result storage (parallel associative arrays keyed by host name).
+# RESULT_LOG holds the log of the last step a host ran; each step that
+# writes a log names it in _RTM_STEP_LOG before it starts, and the main
+# loop clears that before each host and stores it after.
 # ---------------------------------------------------------------------------
 declare -A RESULT_VERDICT RESULT_PASSED RESULT_FAILED RESULT_SKIPPED RESULT_ERRORED
-declare -A RESULT_CENSUS RESULT_RUNTIME RESULT_NOTE
+declare -A RESULT_CENSUS RESULT_RUNTIME RESULT_NOTE RESULT_LOG
+_RTM_STEP_LOG=""
 
 _rtm_run_host_dev() {
     local start end rc log
     start=$(date +%s)
     log="${_RTM_SCRATCH}/logs/dev.log"
     : > "$log"
+    _RTM_STEP_LOG="$log"
     local env_args=("PYTEST_ADDOPTS=-ra") _v
     for _v in "${_RTM_SCRUB_VARS[@]}"; do
         env_args+=("${_v}=")
@@ -374,7 +393,7 @@ _rtm_run_host_dev() {
     RESULT_RUNTIME[dev]=$((end - start))
     if [[ "$rc" -eq 2 ]]; then
         RESULT_VERDICT[dev]="not-attempted"
-        RESULT_NOTE[dev]="pytest (or a required pre-flight tool) is not available in this environment -- see ${log}"
+        RESULT_NOTE[dev]="pytest (or a required pre-flight tool) is not available in this environment"
         return
     fi
     read -r p f s e < <(_rtm_parse_pytest_counts "$log")
@@ -444,13 +463,14 @@ _rtm_ensure_base_image() {
         _RTM_BASE_BUILD_ERROR="could not read CLAUDE_CODE_VERSION/CODEX_VERSION from ${pins_file}"
         return 1
     fi
+    _RTM_STEP_LOG="${_RTM_SCRATCH}/logs/base-build-${image}.log"
     if ! pgai_docker "${_RTM_ENGINE}" build \
         -f "${REPO_ROOT}/docker/${image}/Dockerfile" \
         --build-arg "CLAUDE_CODE_VERSION=${claude_version}" \
         --build-arg "CODEX_VERSION=${codex_version}" \
         -t "$tag" "$REPO_ROOT" \
-        >"${_RTM_SCRATCH}/logs/base-build-${image}.log" 2>&1; then
-        _RTM_BASE_BUILD_ERROR="docker/${image}/Dockerfile build failed -- see ${_RTM_SCRATCH}/logs/base-build-${image}.log"
+        >"${_RTM_STEP_LOG}" 2>&1; then
+        _RTM_BASE_BUILD_ERROR="docker/${image}/Dockerfile build failed"
         return 1
     fi
     _RTM_CREATED_TAGS+=("$tag")
@@ -477,8 +497,9 @@ _rtm_build_derived_image() {
         printf 'USER kanban\n'
     } > "$dockerfile"
     local tag="pgai-kanban-host-matrix-${host}-${image}-$$:test"
+    _RTM_STEP_LOG="${_RTM_SCRATCH}/logs/${host}-${image}-build.log"
     if ! pgai_docker "${_RTM_ENGINE}" build -f "$dockerfile" -t "$tag" "$REPO_ROOT" \
-        >"${_RTM_SCRATCH}/logs/${host}-${image}-build.log" 2>&1; then
+        >"${_RTM_STEP_LOG}" 2>&1; then
         return 1
     fi
     _RTM_CREATED_TAGS+=("$tag")
@@ -496,8 +517,12 @@ _rtm_ensure_gitless_tree_copy() {
     [[ -n "${_RTM_GITLESS_TREE_COPY:-}" ]] && return 0
     local copy="${_RTM_SCRATCH}/gitless-tree-copy"
     mkdir -p "$copy"
-    if ! (cd "$REPO_ROOT" && git archive HEAD) | tar -x -C "$copy" 2>"${_RTM_SCRATCH}/logs/gitless-tree-copy-error.log"; then
-        _RTM_TREE_COPY_ERROR="git archive of the dev tree's HEAD failed -- see ${_RTM_SCRATCH}/logs/gitless-tree-copy-error.log"
+    _RTM_STEP_LOG="${_RTM_SCRATCH}/logs/gitless-tree-copy-error.log"
+    : > "${_RTM_STEP_LOG}"
+    # git's own error goes to the log as well as tar's, so a failed archive
+    # is reported by its cause, not by tar's reaction to an empty stream.
+    if ! (cd "$REPO_ROOT" && git archive HEAD 2>>"${_RTM_STEP_LOG}") | tar -x -C "$copy" 2>>"${_RTM_STEP_LOG}"; then
+        _RTM_TREE_COPY_ERROR="git archive of the dev tree's HEAD failed"
         return 1
     fi
     _RTM_GITLESS_TREE_COPY="$copy"
@@ -519,8 +544,9 @@ _rtm_ensure_tmuxless_tree_copy() {
     [[ -n "${_RTM_TMUXLESS_TREE_COPY:-}" ]] && return 0
     local copy="${_RTM_SCRATCH}/tmuxless-tree-copy"
     mkdir -p "$copy"
-    if ! git clone --no-hardlinks --quiet "$REPO_ROOT" "$copy" >"${_RTM_SCRATCH}/logs/tmuxless-tree-copy.log" 2>&1; then
-        _RTM_TREE_COPY_ERROR="git clone of the dev tree failed -- see ${_RTM_SCRATCH}/logs/tmuxless-tree-copy.log"
+    _RTM_STEP_LOG="${_RTM_SCRATCH}/logs/tmuxless-tree-copy.log"
+    if ! git clone --no-hardlinks --quiet "$REPO_ROOT" "$copy" >"${_RTM_STEP_LOG}" 2>&1; then
+        _RTM_TREE_COPY_ERROR="git clone of the dev tree failed"
         return 1
     fi
     _RTM_TMUXLESS_TREE_COPY="$copy"
@@ -568,7 +594,7 @@ _rtm_run_container_host() {
     local tag
     if ! _rtm_build_derived_image "$tree_host" "$image" "$package"; then
         RESULT_VERDICT[$host]="not-attempted"
-        RESULT_NOTE[$host]="derived image build (removing ${package} from ${image}) failed -- see ${_RTM_SCRATCH}/logs/${tree_host}-${image}-build.log"
+        RESULT_NOTE[$host]="derived image build (removing ${package} from ${image}) failed"
         RESULT_RUNTIME[$host]=$(( $(date +%s) - start ))
         return
     fi
@@ -595,6 +621,7 @@ _rtm_run_container_host() {
 
     local log="${_RTM_SCRATCH}/logs/${tree_host}-${image}.log"
     : > "$log"
+    _RTM_STEP_LOG="$log"
     # A throwaway root INSIDE the disposable container's own filesystem --
     # unrelated to the host's real framework temp root, and gone the moment
     # the --rm container exits. Named to avoid any resemblance to that host
@@ -627,7 +654,7 @@ _rtm_run_container_host() {
     RESULT_RUNTIME[$host]=$(( $(date +%s) - start ))
     if [[ "$rc" -eq 2 ]]; then
         RESULT_VERDICT[$host]="not-attempted"
-        RESULT_NOTE[$host]="pytest (or a required pre-flight tool) is not available inside the ${host} container -- see ${log}"
+        RESULT_NOTE[$host]="pytest (or a required pre-flight tool) is not available inside the ${host} container"
         return
     fi
     read -r p f s e < <(_rtm_parse_pytest_counts "$log")
@@ -650,7 +677,9 @@ for _host in "${HOSTS[@]}"; do
         dev)
             _RTM_RESULT_KEYS+=(dev)
             echo "=== [dev] starting ==="
+            _RTM_STEP_LOG=""
             _rtm_run_host_dev
+            RESULT_LOG[dev]="${_RTM_STEP_LOG}"
             echo "=== [dev] verdict: ${RESULT_VERDICT[dev]:-unknown} (${RESULT_RUNTIME[dev]:-0}s) ==="
             ;;
         gitless|tmuxless)
@@ -660,7 +689,9 @@ for _host in "${HOSTS[@]}"; do
                 _key="${_host}@${_image}"
                 _RTM_RESULT_KEYS+=("$_key")
                 echo "=== [${_key}] starting ==="
+                _RTM_STEP_LOG=""
                 _rtm_run_container_host "$_host" "$_image" "$_pkg"
+                RESULT_LOG[$_key]="${_RTM_STEP_LOG}"
                 echo "=== [${_key}] verdict: ${RESULT_VERDICT[$_key]:-unknown} (${RESULT_RUNTIME[$_key]:-0}s) ==="
             done
             ;;
@@ -671,7 +702,7 @@ _RTM_TOTAL_RUNTIME=$(( $(date +%s) - _RTM_TOTAL_START ))
 
 # --- Teardown BEFORE the after-inspection, so "after" means after cleanup ---
 # Images and containers only here (not the scratch tree yet): the report
-# below still needs to name the per-host log paths under the scratch tree.
+# below still quotes from the per-host logs under the scratch tree.
 # The EXIT trap tears the scratch tree down once the report has been
 # printed and this process actually exits.
 _rtm_teardown_images
@@ -721,6 +752,12 @@ for _host in "${_RTM_RESULT_KEYS[@]}"; do
             _RTM_ANY_NOT_PASSED=true
             ;;
     esac
+    # Why a host did not pass, quoted from its last step's log: the log
+    # itself is removed with the scratch tree when this script exits.
+    if [[ "${RESULT_VERDICT[$_host]:-unknown}" != "passed" && -s "${RESULT_LOG[$_host]:-}" ]]; then
+        echo "why:"
+        _rtm_print_why "${RESULT_LOG[$_host]}" | sed 's/^/  /'
+    fi
 done
 echo ""
 echo "--- image/container inspection: before this run vs. after its teardown ---"

@@ -78,6 +78,17 @@ if [[ ! -f "${_halt_path}" ]]; then
     exit 0
 fi
 
+# --- The python3 check, on its own ahead of the removal: a python3 older than
+# 3.12 gets the guard's python_version_guard.too_old refusal as the only
+# error, never the sentinel removal-failure error below. ---
+if ! pp_python_check pgai_agent_kanban.ops; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the sentinel removal runs
+    # in package Python this python3 cannot run; the guard printed its
+    # dual-channel refusal and the HALT was left in place.
+    # CENSUS-ANCHOR: unhalt-global-python-too-old-01
+    exit 1
+fi
+
 # --- Remove the HALT sentinel via Python library ---
 if pp_run_ops pgai_agent_kanban.ops unhalt_global "${KANBAN_ROOT}"; then
     printf 'global HALT cleared: %s removed — all projects will resume at next wake\n' "${_halt_path}"

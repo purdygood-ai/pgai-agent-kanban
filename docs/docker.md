@@ -50,19 +50,23 @@ some other terminal, a file you happened to create, or a directory that already
 exists: every step either creates what it needs or names it explicitly.
 
 **Under docker, your host user id must equal the image's.** The images run as
-the `kanban` user at uid 1000, and docker maps no ids, so a host user with any
-other id cannot reach the mounted kanban root: the container refuses to start
-with `entrypoint.kanban_root_access_denied`, naming both ids. Check yours on
-the host:
+the `kanban` user, and docker maps no ids, so a host user whose id differs from
+the image's cannot reach the mounted kanban root: the container refuses to start
+with `entrypoint.kanban_root_access_denied`, naming both ids. Under docker the
+build therefore uses your host user's id (`id -u`) by itself — in step 3 and in
+every rebuild through `scripts/container-build.sh`, `container-up.sh` or
+`container-shell.sh` — so the image fits the user who builds it; `--uid N` is
+for building for another user. Under podman (`[docker] docker_exe = podman`,
+see [Podman](#podman)) the image keeps uid 1000 and the launcher maps your host
+user onto it. Check yours on the host:
 
 ```bash
 id -u
 ```
 
-`1000` needs nothing more. Any other id has two ways out: run the container
-under podman (`[docker] docker_exe = podman`, see [Podman](#podman)), whose
-launcher maps your host user onto the image's user; or build the image for
-your id by adding `--uid "$(id -u)"` to the build command in step 3.
+`0` means you are root, and no image is built for root (`--uid 0` is refused):
+create an ordinary user and run every step below as that user, from a checkout
+it can read.
 
 Two paths appear throughout, and they are different directories on purpose:
 
@@ -120,8 +124,9 @@ Debian flavor is the right default; see [Choosing a flavor](#choosing-a-flavor)
 if you have a RHEL-lineage constraint, and [Build](#build) for the other
 flavors and the script's options.
 
-Under docker with a host user id other than 1000, add `--uid "$(id -u)"` to
-the command (see the prerequisite above).
+Under docker the build gives the image's user your host user's id; add
+`--uid N` only to build for another user. Run it as an ordinary user, never as
+root (see the prerequisite above).
 
 Running the command from your own shell is the whole authorization it needs.
 Only inside an agent wake does it print one `SKIPPED` line and exit `0` having
@@ -272,11 +277,16 @@ due, one `fired (minute=NN): <command>` line per job due that minute.
 
 `vars loaded` counts the active lines in `pseudocron.env`, and a fresh install
 logs `0`: the installed file sets nothing, and the jobs run on the scheduler's
-own environment, which here is the container shell's. That is healthy. Three
+own environment, which here is the container shell's. That is healthy. Four
 readings of the output do mean the board will not move:
 
 - **An `ERROR pseudocron` line** — the scheduler could not resolve the kanban
   root or find `pseudocron.cfg`, and exited.
+- **A `pseudocron.already_running` or `pseudocron.lock_unavailable` error** —
+  the scheduler's start was refused before it loaded anything:
+  `already_running` (exit 3) when another scheduler already holds this root's
+  lock, `lock_unavailable` (exit 1) when the lock could not be taken at all.
+  Each error carries its own remedy.
 - **`0 jobs loaded`** — `pseudocron.cfg` schedules nothing, so nothing fires.
 - **The same `fired` line twice in one minute** — you have two heartbeats. Stop
   the second scheduler; see [One heartbeat](#one-heartbeat-pseudocron-in-the-container).
@@ -328,6 +338,17 @@ All three run on the host and act on the kanban root they resolve: an exported
 `PGAI_AGENT_KANBAN_ROOT_PATH` when you have one, else the install they live in,
 found through its own `shell-env`. That root is the one the container mounts.
 
+A container belongs to the kanban root it was started for, which its
+`PGAI_AGENT_KANBAN_ROOT_PATH` names. When the container of that name was started
+for another install's root, `container-up.sh`, `container-down.sh`,
+`container-shell.sh` and `container-status.sh` leave it as it is: each exits `1`
+(`container_up.container_of_another_root`, and the same key under each script's
+own prefix), naming that root, and the remedy is a container name of this
+install's own, `[docker] container_name` in this root's `kanban.cfg` or
+`--name`. A root reached through a symlink is the same root. A container that
+names no root, or a root that is not on the host, is handled as before.
+`container-shell.sh --new` does not look at the named container.
+
 This path replaces steps 6 to 9. Do not also start a scheduler by hand; see
 [One scheduler, one heartbeat](#one-scheduler-one-heartbeat) below.
 
@@ -339,8 +360,17 @@ enforces that at start. **It refuses, with exit `1` and before any engine call,
 while your crontab carries a wake line of this kanban root**: a job line that
 runs `<root>/scripts/wake-batch.sh`, `<root>/scripts/wake.sh` or
 `<root>/scripts/wake-now.sh`, the root being the one `container-up.sh` acts on.
+The root counts written out, through a symlink, or as cron's shell expands it:
+`$NAME` or `${NAME}` takes the value of the crontab's own `NAME=` line above
+the job (the `$PGAI_AGENT_KANBAN_ROOT_PATH` form of `docs/OPERATIONS.md`), and
+`$HOME` or a leading `~` your home folder. Quotes count as the shell reads
+them, around the whole path or around the root alone (`"<root>"/scripts/wake-batch.sh`).
+A line that changes into the root first counts too: `cd <root> && bash
+scripts/wake-batch.sh` or `cd <root>; ./scripts/wake.sh`, with no other `cd`
+between. A name the crontab does not assign above the line does not count.
 Another kanban root's wake lines do not count, and neither do comments,
-including a commented-out wake line. There is no override flag.
+including a commented-out wake line, nor a relative `scripts/wake-batch.sh`
+with no `cd` into the root before it. There is no override flag.
 
 The refusal (error key `container_up.host_cron_wake_lines`) counts the wake
 lines without printing them, because a crontab line can carry environment
@@ -348,7 +378,7 @@ assignments. Its remedy is a command of this shape, with your home directory
 and kanban root filled in:
 
 ```
-crontab -l > /home/you/crontab-before-container-up.bak && crontab -l | grep -Ev '^[[:space:]]*[@*[:digit:]].*[^/[:alnum:]._-](/home/you/pgai_agent_kanban)/scripts/(cleanup/cleanup\.sh|cleanup/cleanup_logs\.sh|overwatch-sweep\.sh|wake-batch\.sh|wake-now\.sh|wake\.sh)([^/[:alnum:]._-]|$)' | crontab -
+crontab -l > /home/you/crontab-before-container-up.bak && crontab -l | grep -Ev '^[[:space:]]*[@*[:digit:]].*([^/[:alnum:]._-](/home/you/pgai_agent_kanban)/scripts/(cleanup/cleanup\.sh|cleanup/cleanup_logs\.sh|overwatch-sweep\.sh|wake-batch\.sh|wake-now\.sh|wake\.sh)([^/[:alnum:]._-]|$)|[^/[:alnum:]._-]cd[[:space:]]+(/home/you/pgai_agent_kanban)[[:space:]]*(&&|;)(.*[^/[:alnum:]._-])?(\./)?scripts/(cleanup/cleanup\.sh|cleanup/cleanup_logs\.sh|overwatch-sweep\.sh|wake-batch\.sh|wake-now\.sh|wake\.sh)([^/[:alnum:]._-]|$))' | crontab -
 ```
 
 It saves your crontab to `~/crontab-before-container-up.bak`, then reinstalls
@@ -356,7 +386,11 @@ it without this root's kanban job lines: its wake, `scripts/overwatch-sweep.sh`,
 `scripts/cleanup/cleanup.sh` and `scripts/cleanup/cleanup_logs.sh` jobs, which
 the container's pseudocron runs instead. Another kanban root's lines and every
 other line are kept. When a crontab line reaches the root through another
-spelling, a symlink say, the pattern names that spelling too. Run
+spelling, a symlink or a variable say, the pattern names that spelling too.
+A variable that another kanban root's lines also use under the same name
+gives both roots' lines the same text, which `grep` cannot tell apart: the
+pattern leaves those lines, `container-up.sh` refuses again, and you delete
+them by hand with `crontab -e`. Run
 `container-up.sh` again afterwards. A plain
 `upgrade.sh` run does not put the lines back: without `--wake-tier` it changes
 the crontab only to repair its `PATH` line. Only `upgrade.sh --wake-tier small`,
@@ -415,8 +449,10 @@ In order, it:
    to `logs/pseudocron.log`. That is the same command as step 7.
 5. Waits for the scheduler's first heartbeat, a `fired (minute=NN)` line written
    after the start, for up to `--heartbeat-timeout` seconds (default `120`).
-   pseudocron fires on the minute, so a healthy scheduler beats within about a
-   minute.
+   Every scheduler of the root writes to that log, so it checks both: the
+   heartbeat counts only while a scheduler of this root runs inside the
+   container. pseudocron fires on the minute, so a healthy scheduler beats
+   within about a minute.
 
 Expected: a first line naming the engine, container, image and kanban root, and
 a last line of the form
@@ -428,15 +464,18 @@ It is safe to run again. What it does depends on what it finds:
 |---|---|
 | No container of that name | Creates it and starts the scheduler. |
 | A stopped container of that name | Removes it, recreates it, starts the scheduler. |
-| Running, with no scheduler | Starts the scheduler, unless the container's image is not a kanban image: that is refused (`container_up.not_kanban_image`), and the remedy brings the container down first. |
+| A container of that name started for another install's root | Refuses (`container_up.container_of_another_root`) and leaves it as it is. |
+| Running, with no scheduler | Starts the scheduler, unless the container's image is not a kanban image: that is refused (`container_up.not_kanban_image`), and the remedy brings the container down first. A `pseudocron` tmux session the last scheduler left open, because a job it started still runs, is closed first; the job goes on. |
 | Running, with a live scheduler | Says so and exits `0`, starting nothing. If it runs a different image from the one requested, it says that too; bring it down first to switch images. |
 
 If no heartbeat appears within the timeout, it exits `1`
 (`container_up.heartbeat_unconfirmed`) and **leaves the container and its
 scheduler running** for you to inspect. The remedy tails the scheduler log.
 A fault shows there as an `ERROR pseudocron` line (an unresolved kanban root or
-a missing `pseudocron.cfg`) or as `0 jobs loaded`. A `vars loaded` count of `0`
-is not one (see step 8).
+a missing `pseudocron.cfg`), as a `pseudocron.already_running` error (another
+scheduler of this root, on the host say, holds its lock; its heartbeats do not
+count) or a `pseudocron.lock_unavailable` error (the scheduler's start was
+refused), or as `0 jobs loaded`. A `vars loaded` count of `0` is not one (see step 8).
 
 `container-up.sh` starts the scheduler and nothing else. The dashboard is not
 started.
@@ -455,8 +494,9 @@ started.
 
 Exit codes: `0` up with a confirmed heartbeat, already up, or skipped; `1`
 refused (host wake lines, missing image, image not buildable, build failed,
-not a kanban image, missing kanban root or `$HOME`, temp root not creatable,
-engine missing or an engine command failed) or no heartbeat within the timeout;
+not a kanban image, another install's container, missing kanban root or `$HOME`,
+temp root not creatable, engine missing or an engine command failed) or no
+heartbeat within the timeout;
 `2` usage error.
 
 ### Open a shell in it
@@ -546,8 +586,10 @@ against a container whose scheduler is live starts nothing. The rest is yours:
 - Do not start pseudocron by hand inside this container, including in a shell
   `container-shell.sh` opens in it.
 - Do not start one in a temporary container (`container-shell.sh --new`)
-  against the same kanban root while this container runs. That is a second
-  container, and a second heartbeat on the same board.
+  against the same kanban root while this container runs. The running
+  scheduler holds the root's scheduler lock, so that start is refused
+  (`pseudocron.already_running`, exit 3); see [pseudocron.md](pseudocron.md),
+  "Running".
 
 When more than one scheduler runs inside the container, `container-up.sh`
 prints a `WARNING` and `container-status.sh` prints an `ERROR` line. Neither
@@ -590,7 +632,7 @@ The exit code makes it usable as a check:
 |---|---|
 | `0` | The container runs with a live scheduler. |
 | `3` | It does not: absent, stopped, or running without a scheduler. |
-| `1` | Error: kanban root missing, engine missing, an engine query failed, or the report could not be assembled. |
+| `1` | Error: kanban root missing, engine missing, an engine query failed, the container of that name started for another install's root, or the report could not be assembled. |
 | `2` | Usage error. |
 
 Exit `0` says only that the container and its scheduler run. It does not judge
@@ -669,8 +711,8 @@ remedy resets it to `1800`.
 
 Exit codes: `0` stopped and removed (after the wait, after the timeout, or at
 once with `--now`), already absent, or skipped; `1` refused (kanban root
-missing, engine missing, or an engine command failed; the container is left as
-it was at that point); `2` usage error or a malformed
+missing, the container started for another install's root, engine missing, or
+an engine command failed; the container is left as it was at that point); `2` usage error or a malformed
 `container_stop_timeout_seconds`.
 
 ### HALT is never touched
@@ -780,10 +822,12 @@ snapshot of the distribution. The `FROM` line in `docker/rocky9/Dockerfile` name
 the quay.io reference deliberately; do not "simplify" it back to the Hub tag.
 
 **UID/GID is a build-time choice.** Every flavor creates the `kanban` user
-at UID/GID 1000 unless you build it with `scripts/container-build.sh <flavor>
---uid N --gid N`, which passes `KANBAN_UID` and `KANBAN_GID` as build
-arguments. Under docker the uid must equal your host user's (`id -u`); see
-the prerequisite at the top of [The board-up path](#the-board-up-path).
+at UID/GID 1000 by default. Under docker a build without `--uid` gives the
+user your host user's id (`id -u`), since the two must be equal; root and id
+1000 keep the default. `scripts/container-build.sh <flavor> --uid N --gid N`
+builds for another user, passing `KANBAN_UID` and `KANBAN_GID` as build
+arguments. See the prerequisite at the top of
+[The board-up path](#the-board-up-path).
 
 **Two kinds of flavor.** The *declared* flavors — the supported ones — are
 listed, one per line, in `team/config/container-images.txt`: today `debian`,
@@ -799,7 +843,8 @@ when you name it explicitly, and it is not a supported image (see
 ### The claude-abliterated flavor
 
 `docker/claude-abliterated/` is the image for running the kanban against
-private LLMs. It is declared in `team/config/container-images.txt`, so
+private LLMs; how to point the provider CLI at your server is in
+[private-models.md](private-models.md). It is declared in `team/config/container-images.txt`, so
 `scripts/container-build.sh --all`, `--image all`, the cold-build lane and a
 scheduled deep-verify build it exactly as they build the other two. Its base is a third-party image with a moving tag
 (`docker.io/t2fn/claude-abliterated:latest-amd64`), so a change published on that side
@@ -1112,7 +1157,7 @@ name each flavor as built or `FAILED`.
 | `--dev-tree DIR` | The checkout to build from. Default `PGAI_DEV_TREE_PATH`, else `[paths] dev_tree_path`. |
 | `--no-cache` | Build without the engine's layer cache. |
 | `--engine docker\|podman` | Engine to build with. Default `[docker] docker_exe`, else `docker`. |
-| `--uid N` | Build the image's `kanban` user with uid `N` instead of 1000. Under docker it must equal your host user's id: `--uid "$(id -u)"`. |
+| `--uid N` | Build the image's `kanban` user with uid `N`. Without it a docker build uses your host user's id (`id -u`), and 1000 when that is 0 or 1000; podman keeps 1000. Give it to build for another user. |
 | `--gid N` | Build the image's `kanban` group with gid `N` instead of 1000. |
 | `--dry-run` | Print each build command, and the tag command `--latest` would run, and run nothing. |
 | `--operator-approved` | Accepted and ignored: running the command is the authorization. |
@@ -1244,8 +1289,9 @@ and the volume you meant to.
 
 ### The three standard mounts
 
-The launcher always applies three bind mounts, at **matching host and container
-paths** so nothing needs translating on either side:
+The launcher always applies three bind mounts, plus one for each registered
+project's dev tree outside them, at **matching host and container paths** so
+nothing needs translating on either side:
 
 | Mounted | Why |
 |---|---|
@@ -1256,6 +1302,17 @@ paths** so nothing needs translating on either side:
 It exports `HOME`, `PGAI_AGENT_KANBAN_ROOT_PATH` and `PGAI_AGENT_KANBAN_TEMP_DIR`
 into the container to match, and the image's entrypoint `cd`s into the kanban
 root before handing you the shell.
+
+Each registered project's dev tree is mounted too, with nothing to pass, since
+a wake of the project needs it: the tree its `dev_tree_path` names (a blank one
+takes `kanban.cfg [paths] dev_tree_path`), at its resolved path, and once more at
+the path as configured when a symlink makes the two differ. A tree inside a
+folder already mounted (your home, the kanban root, a `--mount` target) gets no
+mount of its own, and neither does one that is not a directory on the host or
+whose path holds a `:`. These mounts come after the exported variables and
+before any `--mount`. Mounts are fixed when a container starts: a project
+registered later reaches the container after `container-down.sh` and
+`container-up.sh`.
 
 The temp root is the path the kanban root's settings resolve:
 `PGAI_AGENT_KANBAN_TEMP_DIR` when set, else `kanban.cfg [paths] tmp_root` /
@@ -1286,8 +1343,8 @@ Agents run with the provider's permission checks and sandbox off (README.md,
   anything changed outside the mounts is discarded when the container exits.
 - **Not isolated:** your whole home directory, mounted read-write — SSH keys,
   provider credentials in `~/.claude`, other checkouts, dotfiles, and
-  anything else under it — the kanban root, `secrets` included, and the
-  kanban's temp root. An agent
+  anything else under it — the kanban root, `secrets` included, the
+  kanban's temp root, and each registered project's dev tree. An agent
   in the container can read and change all of it, exactly as on the host.
   Each `--mount` adds another such path.
 - **Not isolated:** the network. The container runs on the engine's default
@@ -1442,7 +1499,8 @@ happen.
 | Error key | What it means | Printed remedy |
 |---|---|---|
 | `entrypoint.kanban_root_missing` | `PGAI_AGENT_KANBAN_ROOT_PATH` is unset or names no directory — usually a mount that did not happen. | `PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" team/scripts/container-shell.sh --kanban-root "$HOME/pgai_agent_kanban" --image-tag pgai-kanban:latest` — install.sh's default; name your own install if it lives elsewhere. |
-| `entrypoint.kanban_root_access_denied` | The kanban root exists, but this container user cannot read and write it, or cannot search a folder above it. Under docker this is a host user id that differs from the image's; the message names both ids. | When the folder belongs to another uid: `docker/build.sh debian --uid <owner uid>` followed by the launch command, rebuilding the image for that id (podman is named as the other way out). When it belongs to the container user: `chmod u+rwx <folder>`. |
+| `entrypoint.kanban_root_access_denied` | The kanban root exists, but its owner and mode deny this container user read, write or search on it, or it cannot search a folder above it. Under docker this is usually a host user id that differs from the image's; the message names both ids. | When the folder belongs to another ordinary uid: `docker/build.sh debian --uid <owner uid> --gid <group id>` followed by the launch command, rebuilding the image for those ids (a group id of 0 or one that cannot be read is left out; podman is named as the other way out). When it belongs to root (uid 0), for which no image is built: install and launch as an ordinary host user, the same remedy as `entrypoint.root_not_install`. When it belongs to the container user and its mode denies it: `chmod u+rwx <folder>`. |
+| `entrypoint.kanban_root_read_only` | The kanban root's owner and mode let this container user read, write and search it, yet a write is refused: the root is mounted read-only (a bind mount given `:ro`, or a read-only file system). No mode change can lift that, so no `chmod` is suggested. | `PGAI_AGENT_KANBAN_ROOT_PATH=<kanban-root> team/scripts/container-shell.sh --kanban-root <kanban-root> --image-tag pgai-kanban:latest`: the launcher mounts the root writable. The message adds `--volume <kanban-root>:<kanban-root>` — the bind mount without `:ro` — for driving the engine by hand. |
 | `entrypoint.home_missing` | `HOME` is unset or names no directory, so the login shell would source no dotfiles and the provider CLI would find no credentials. | `PGAI_AGENT_KANBAN_ROOT_PATH=<kanban-root> team/scripts/container-shell.sh --kanban-root <kanban-root> --image-tag pgai-kanban:latest`, with the kanban root the container was given. The launcher mounts and exports your host `$HOME`; the message adds `-v "$HOME:$HOME" -e "HOME=$HOME"` for driving the engine by hand. |
 | `entrypoint.root_is_checkout` | You mounted a git checkout: helpers were found at `team/scripts/` (checkout layout) instead of `scripts/` (install layout). | `cd <checkout> && PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" ./install.sh --no-system-cron && PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" team/scripts/container-shell.sh --kanban-root "$HOME/pgai_agent_kanban" --image-tag pgai-kanban:latest`, with the mounted checkout's path: install from it, then mount the install. |
 | `entrypoint.root_not_install` | The mounted directory is neither an install nor a checkout — an empty directory, a wrong path, or a partial copy. | The same install-then-launch command without the `cd`, run from the root of any checkout. |
@@ -1502,8 +1560,9 @@ tmux new -d -s pseudocron \
 
 One session, one process: the command `container-up.sh` runs, with the
 scheduler's output in the session's pane and appended to the log. If you launch a second workspace shell against the same
-volume, do not start a second pseudocron in it — that is the same two-heartbeat
-failure with both hearts inside containers.
+volume, do not start a second pseudocron in it: the first holds the kanban
+root's scheduler lock, so the second start is refused
+(`pseudocron.already_running`, exit 3) before it fires anything.
 
 **3. Confirm the single heartbeat.** In the container:
 

@@ -18,9 +18,15 @@ next free patch slot:
   - the next free slot is judged by the lane's prefixed tags: an
     unmerged ai_v2.5.1 takes its slot, a bare v2.5.2 from another lane
     does not;
+  - a file not already named for the resolved version is renamed to it
+    before PM is launched (``<version>-<slug>.md``, or
+    ``<version>-<whole stem in lower case>.md`` for a name carrying none),
+    the PM ticket names the new path, and the release close finds it; the
+    rename never replaces another file;
   - a resolved version above a max_* ceiling is skipped with the ceiling
     rejection log line, the file keeps its sentinel and PM is not launched;
-  - a failed PM launch gives the file its sentinel back for the retry;
+  - a failed PM launch gives the file its first name and its sentinel back
+    for the retry;
   - pm-agent.sh run by hand reads the file the same way: an empty, absent
     or placeholder section is planned as the version in the name and that
     version is written into the section; ``auto`` is refused naming
@@ -255,7 +261,60 @@ def test_next_slot_is_judged_by_the_lanes_prefixed_tags(lane, tmp_path):
     result = _run_discovery(root, tmp_path, decoy)
 
     assert result.returncode == 0, result.stderr
-    assert field_value(req.read_text(encoding="utf-8"), "Target Version") == "v2.5.2", result.stderr
+    renamed = req.parent / "v2.5.2-auto-feature.md"
+    assert not req.exists(), result.stderr
+    assert field_value(renamed.read_text(encoding="utf-8"), "Target Version") == "v2.5.2", result.stderr
+
+
+@pytest.mark.parametrize(
+    "first_name, renamed_name",
+    [
+        ("v2.9.0-asks-next.md", "v2.5.1-asks-next.md"),
+        ("BUG-0042-Asks-Next.md", "v2.5.1-bug-0042-asks-next.md"),
+    ],
+    ids=["another-version", "no-version"],
+)
+def test_an_auto_file_is_renamed_to_the_version_it_resolved_before_pm(lane, tmp_path, first_name, renamed_name):
+    root, _repo, decoy, snapshot = lane
+    req = _requirements(root, "## Target Version\nauto\n\n", name=first_name)
+    renamed = req.parent / renamed_name
+
+    result = _run_discovery(root, tmp_path, decoy)
+
+    assert "DISCOVERY_STATUS=produced_work" in result.stdout, result.stderr
+    assert not req.exists(), sorted(p.name for p in req.parent.iterdir())
+    text = renamed.read_text(encoding="utf-8")
+    assert field_value(text, "Target Version") == "v2.5.1", text
+    assert field_value(text, "Status") == "running", text
+    assert field_value(snapshot.read_text(encoding="utf-8"), "Target Version") == "v2.5.1"
+    [ticket] = _pm_tickets(root)
+    readme = (ticket / "README.md").read_text(encoding="utf-8")
+    assert field_value(readme, "Release Version") == "v2.5.1", readme
+    assert str(renamed) in readme and str(req) not in readme, readme
+    assert ship._release_bundle_file(req.parent, "v2.5.1") == renamed
+
+
+def test_the_rename_never_replaces_another_file(lane, tmp_path):
+    root, _repo, decoy, _snapshot = lane
+    req = _requirements(root, "## Target Version\nauto\n\n", name="v2.9.0-asks-next.md")
+    taken = req.parent / "v2.5.1-asks-next.md"
+    taken.write_text("another requirement\n", encoding="utf-8")
+    script = (
+        f'source "{_LIB}/ini_parser.sh"; source "{_LIB}/temp.sh"; source "{_LIB}/semver.sh"\n'
+        f'source "{_LIB}/project_paths.sh"; source "{_LIB}/discovery.sh"\n'
+        f'_disc_rename_requirements_file "{_PROJECT}" "{req}" "{taken}"\n'
+    )
+
+    env = _env(root, tmp_path, decoy)
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=str(root), env=env, timeout=60)
+
+    assert result.returncode == 1, result.stderr
+    refusal = parse_error_contract(result.stderr[result.stderr.find("error:") :])
+    assert refusal is not None, result.stderr
+    assert refusal["error"] == "discovery.requirements-rename-failed"
+    assert "already exists" in refusal["message"], refusal["message"]
+    assert taken.read_text(encoding="utf-8") == "another requirement\n"
+    assert field_value(req.read_text(encoding="utf-8"), "Target Version") == "auto"
 
 
 def test_auto_version_above_the_ceiling_is_skipped_with_the_rejection_line(lane, tmp_path):

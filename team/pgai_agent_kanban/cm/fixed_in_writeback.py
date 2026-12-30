@@ -56,6 +56,10 @@ Two subcommands, one per moment:
         the exit code. When no such bug exists it prints nothing, so the
         output is exactly the per-file warnings and the result line.
 
+A bug file is rewritten whole through ``lib/atomic_write``: a write that
+fails or is killed leaves its old text, its mode and its link, and a byte
+in it that is not UTF-8 is written back as it was.
+
 Invoke it through ``pp_run_ops`` (team/scripts/lib/pp_run_ops.sh) so the
 package resolves from the tree the release engine runs from, whatever the
 caller's working directory holds.
@@ -89,11 +93,16 @@ if not __package__:
 
 from pgai_agent_kanban.archive.layout import CATEGORY_BUGS, archive_layout_for_category_dir  # noqa: E402
 from pgai_agent_kanban.cm.changelog_writer import parse_bug_file  # noqa: E402
+from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
+from pgai_agent_kanban.lib.md_sections import mask_closed_fences  # noqa: E402
 
 _BUG_GLOB = "BUG-*.md"
 
 # The ## Fixed In section: heading line, then its body up to the next "## "
-# heading or end of file. Tolerates trailing whitespace on the heading.
+# heading or end of file. Tolerates trailing whitespace on the heading. It is
+# searched in mask_closed_fences' copy of the text, which keeps every offset,
+# so a "## " line inside a closed fenced code block is a sample, never the
+# section.
 _FIXED_IN_SECTION_RE = re.compile(
     r"(^##\s+Fixed\s+In\s*$)([\s\S]*?)(?=^##\s+|\Z)",
     re.MULTILINE,
@@ -178,21 +187,36 @@ def missing_fixed_in_lines(bugs_dir: pathlib.Path) -> list[str]:
     ]
 
 
+def _rewrite_bug_file(bug_path: pathlib.Path, text: str) -> None:
+    """Replace *bug_path*'s text with *text* atomically.
+
+    A write that fails or is killed leaves the old text; the file keeps its
+    mode and a linked file stays linked. *text* was read with
+    ``surrogateescape``, so a byte that is not UTF-8 is written back as it
+    was.
+
+    Raises:
+        OSError: the new text could not be written; the file is unchanged.
+    """
+    atomic_write(bug_path, text, prefix=".fixed_in_writeback_tmp_", errors="surrogateescape")
+
+
 def write_fixed_in(bug_path: pathlib.Path, version: str) -> bool:
     """Write *version* into *bug_path*'s ## Fixed In when that section is empty.
 
     An empty section (only whitespace and HTML comments) is filled in place,
     after its template comment when there is one; an absent section is
     appended at the end of the file. Returns True when the file was written,
-    False when the section already carried a value.
+    False when the section already carried a value. The file is rewritten
+    through ``atomic_write`` (see :func:`_rewrite_bug_file`).
     """
-    text = bug_path.read_text(encoding="utf-8")
-    match = _FIXED_IN_SECTION_RE.search(text)
+    text = bug_path.read_text(encoding="utf-8", errors="surrogateescape")
+    match = _FIXED_IN_SECTION_RE.search(mask_closed_fences(text))
     if match is None:
-        bug_path.write_text(text.rstrip("\n") + f"\n\n## Fixed In\n{version}\n", encoding="utf-8")
+        _rewrite_bug_file(bug_path, text.rstrip("\n") + f"\n\n## Fixed In\n{version}\n")
         return True
 
-    body = match.group(2)
+    body = text[match.start(2) : match.end(2)]
     if _HTML_COMMENT_RE.sub("", body).strip():
         return False
 
@@ -203,7 +227,7 @@ def write_fixed_in(bug_path: pathlib.Path, version: str) -> bool:
     else:
         heading_end = match.start(2)
         new_text = text[:heading_end] + f"\n{version}\n" + text[heading_end:].lstrip("\n")
-    bug_path.write_text(new_text, encoding="utf-8")
+    _rewrite_bug_file(bug_path, new_text)
     return True
 
 
@@ -214,14 +238,15 @@ def replace_fixed_in(bug_path: pathlib.Path, old_version: str, new_version: str)
     surrounding whitespace removed) is exactly *old_version*; the value is
     swapped in place and every other byte of the file is left as it was.
     Returns True when the file was written, False when the section is
-    absent or carries any other value (including none).
+    absent or carries any other value (including none). The file is
+    rewritten through ``atomic_write`` (see :func:`_rewrite_bug_file`).
     """
-    text = bug_path.read_text(encoding="utf-8")
-    match = _FIXED_IN_SECTION_RE.search(text)
+    text = bug_path.read_text(encoding="utf-8", errors="surrogateescape")
+    match = _FIXED_IN_SECTION_RE.search(mask_closed_fences(text))
     if match is None:
         return False
 
-    body = match.group(2)
+    body = text[match.start(2) : match.end(2)]
     if _HTML_COMMENT_RE.sub("", body).strip() != old_version:
         return False
 
@@ -236,7 +261,7 @@ def replace_fixed_in(bug_path: pathlib.Path, old_version: str, new_version: str)
 
     at = match.start(2) + start
     new_text = text[:at] + new_version + text[at + len(old_version) :]
-    bug_path.write_text(new_text, encoding="utf-8")
+    _rewrite_bug_file(bug_path, new_text)
     return True
 
 

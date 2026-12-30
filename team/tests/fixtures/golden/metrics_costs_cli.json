@@ -290,12 +290,12 @@
           "status": 200,
           "body": {
             "exit_code": 0,
-            "stdout": "=== Token Usage: 2026-05 — quiet ===\nDays with activity: 1 / 31\nRCs shipped:        0\nTotal invocations:  1\n\nToken totals:\n  Input (new):                          500 tokens\n  Cache writes:                           0 tokens\n  Cache reads:                            0 tokens\n  Output:                               100 tokens\n\nBy agent (cost share):\n  PM      $0.05 (100%)  — 1 invocations/day avg\n\nBy model:\n  claude-sonnet-4-6            $0.05 (100%)\n\nTotal cost:         $0.05\nDaily average:      $0.05\nProjected monthly:  $1.50 (extrapolated from observed days)\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $18 surplus\n  Anthropic Max programmatic credit ($200.00):  $198 surplus\n  Anthropic API direct (pay-as-you-go):           $1.50\n  Codex via ChatGPT Plus ($20.00):              $18 surplus\n  Codex via ChatGPT Pro ($200.00):               $198 surplus\n\nCheapest if mixed:\n  Max subscription + API overflow: $200.00 (costs $198 MORE vs. pure API at low usage)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
+            "stdout": "=== Token Usage: 2026-05 — quiet ===\nDays with activity: 1 / 31\nRCs shipped:        0\nTotal invocations:  1\n\nToken totals:\n  Input (new):                          500 tokens\n  Cache writes:                           0 tokens\n  Cache reads:                            0 tokens\n  Output:                               100 tokens\n\nBy agent (cost share):\n  PM      $0.05 (100%)  — 1 invocations/day avg\n\nBy model:\n  claude-sonnet-4-6            $0.05 (100%)\n\nTotal cost:         $0.05\nDaily average:      $0.05\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $20 surplus\n  Anthropic Max programmatic credit ($200.00):  $200 surplus\n  Anthropic API direct (pay-as-you-go):           $0.05\n  Codex via ChatGPT Plus ($20.00):              $20 surplus\n  Codex via ChatGPT Pro ($200.00):               $200 surplus\n\nCheapest if mixed:\n  Max subscription + API overflow: $200.00 (costs $200 MORE vs. pure API at low usage)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
             "stderr": "",
             "warnings": []
           }
         },
-        "reason": "The project names no dev_tree_path. The report used to look for token_pricing.json only under a project's dev tree and <kanban root>/team/scripts/lib/, so it left the subscription comparison out and warned. It now reads the kanban's own table, <kanban root>/scripts/lib/token_pricing.json (the one the aggregator prices with), so every project gets the comparison and no warning."
+        "reason": "The project names no dev_tree_path. The report used to look for token_pricing.json only under a project's dev tree and <kanban root>/team/scripts/lib/, so it left the subscription comparison out and warned. It now reads the kanban's own table, <kanban root>/scripts/lib/token_pricing.json (the one the aggregator prices with), so every project gets the comparison and no warning. May 2026 is a finished month, so the report prints no Projected monthly line and prices the subscription comparison at the month's actual total."
       },
       "GET /agent-metrics": {
         "reason": "The body gains code_graph: one row per project projects.cfg registers, read from each project's dev-tree code-graph cache (state, reason, files, nodes, edges, coverage, sizes, last build or refresh) with that project's codegraph_queries total over the same span. Every other key is unchanged; no fixture project has a built graph, so each row reads not built. Each code_graph row also carries health, the dev tree graph's last health check read from projects/<name>/codegraph/health.json alone; no fixture project has a record, so each reads not checked. Each code_graph row also carries docs, the docs object the project's recorded status reports, and queries_by_role, the span's code-graph query totals for pm, coder, writer and tester; no fixture project has a graph or a counted query, so each row's docs read not indexed with the row's reason and every role 0.",
@@ -453,6 +453,93 @@
           }
         },
         "reason": "A project naming no project directory is a designed refusal: the route answers 404 with error, message and remedy beside the envelope the script prints, instead of 500."
+      },
+      "GET /costs month": {
+        "outcome": {
+          "status": 200,
+          "body": {
+            "exit_code": 0,
+            "stdout": "=== Token Usage: 2026-05 — demo ===\nDays with activity: 3 / 31\nRCs shipped:        0\nTotal invocations:  58\n\nToken totals:\n  Input (new):                      134,000 tokens\n  Cache writes:                      10,000 tokens\n  Cache reads:                    3,400,000 tokens\n  Output:                            33,500 tokens\n\nBy agent (cost share):\n  CODER   $413.50 (93%)  — 15 invocations/day avg\n  TESTER  $29.20 (7%)  — 3 invocations/day avg\n  PM      $1.25 (0%)  — 1 invocations/day avg\n  CM      $0.90 (0%)  — 1 invocations/day avg\n\nBy model:\n  claude-opus-4-8              $442.70 (100%)\n  claude-sonnet-4-6            $1.25 (0%)\n  gpt-5-codex                  $0.90 (0%)\n\nTotal cost:         $444.85\nDaily average:      $148.28\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $425 short\n  Anthropic Max programmatic credit ($200.00):  $245 short\n  Anthropic API direct (pay-as-you-go):           $444.85\n  Codex via ChatGPT Plus ($20.00):              $425 short\n  Codex via ChatGPT Pro ($200.00):               $245 short\n\nCheapest if mixed:\n  Max subscription + API overflow: $444.85 (saves $0.00 vs. pure API)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
+            "stderr": "WARNING: cannot read <ROOT>/projects/demo/usage/daily/2026-05-12.json: Expecting property name enclosed in double quotes: line 1 column 3 (char 2)\n",
+            "warnings": []
+          }
+        },
+        "reason": "RCs shipped now counts the distinct RCs whose release-state/<version>.json reads outcome shipped with a closed_at in the scope; the fixture project has no release-state/ records, so it reads 0 where it used to count the RC roll-ups whose shipped_at (the time the roll-up was first written) fell in the month. May 2026 is a finished month, so the report prints no Projected monthly line and prices the subscription comparison at the month's actual total."
+      },
+      "GET /costs conflict": {
+        "outcome": {
+          "status": 422,
+          "body": {
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "error:   cost_report.argument_invalid\nmessage: cost-report.sh: conflicting scope flags: --month and --rc cannot be combined.\nremedy:  <ROOT>/scripts/cost-report.sh --help\n",
+            "warnings": []
+          }
+        },
+        "reason": "A usage error prints the house error block, key cost_report.argument_invalid, its message naming the flag and the value, its remedy the script's --help, instead of an ERROR: line; GET /costs answers it 422."
+      },
+      "GET /costs json": {
+        "outcome": {
+          "body": [
+            {
+              "cache_read_pct": 0.0,
+              "tokens_in": 8000,
+              "tokens_out": 900,
+              "version": "v1.3.0",
+              "tasks": 1
+            },
+            {
+              "cache_read_pct": 76.9,
+              "est_cost": 3.4,
+              "tasks": 1,
+              "tokens_in": 120000,
+              "tokens_out": 30000,
+              "version": "v1.1.0"
+            },
+            {
+              "cache_read_pct": 96.5,
+              "est_cost": 443.954,
+              "tasks": 3,
+              "tokens_in": 125000,
+              "tokens_out": 32500,
+              "version": "v1.2.0"
+            }
+          ],
+          "status": 200
+        },
+        "reason": "A cost row read the task count from totals.tasks or tasks_count, which the aggregator never writes, so a row built from a real roll-up never carried tasks. It now counts the entries of the roll-up's top-level tasks list, uncaptured tasks included, and leaves the field out when that list is empty: v1.1.0 lists 1 task, v1.2.0 lists 3 and v1.3.0 lists 1, so the fixture's totals.tasks figures (2 and 5) are no longer read."
+      },
+      "GET /costs json month": {
+        "outcome": {
+          "body": [
+            {
+              "cache_read_pct": 96.5,
+              "est_cost": 443.954,
+              "tasks": 3,
+              "tokens_in": 125000,
+              "tokens_out": 32500,
+              "version": "v1.2.0"
+            }
+          ],
+          "status": 200
+        },
+        "reason": "A cost row read the task count from totals.tasks or tasks_count, which the aggregator never writes, so a row built from a real roll-up never carried tasks. It now counts the entries of the roll-up's top-level tasks list, uncaptured tasks included, and leaves the field out when that list is empty: v1.1.0 lists 1 task, v1.2.0 lists 3 and v1.3.0 lists 1, so the fixture's totals.tasks figures (2 and 5) are no longer read."
+      },
+      "GET /costs json rc": {
+        "outcome": {
+          "body": [
+            {
+              "cache_read_pct": 76.9,
+              "est_cost": 3.4,
+              "tasks": 1,
+              "tokens_in": 120000,
+              "tokens_out": 30000,
+              "version": "v1.1.0"
+            }
+          ],
+          "status": 200
+        },
+        "reason": "A cost row read the task count from totals.tasks or tasks_count, which the aggregator never writes, so a row built from a real roll-up never carried tasks. It now counts the entries of the roll-up's top-level tasks list, uncaptured tasks included, and leaves the field out when that list is empty: v1.1.0 lists 1 task, v1.2.0 lists 3 and v1.3.0 lists 1, so the fixture's totals.tasks figures (2 and 5) are no longer read."
       }
     },
     "cli": {
@@ -467,18 +554,18 @@
       "cost month no dev tree": {
         "outcome": {
           "exit_code": 0,
-          "stdout": "=== Token Usage: 2026-05 — quiet ===\nDays with activity: 1 / 31\nRCs shipped:        0\nTotal invocations:  1\n\nToken totals:\n  Input (new):                          500 tokens\n  Cache writes:                           0 tokens\n  Cache reads:                            0 tokens\n  Output:                               100 tokens\n\nBy agent (cost share):\n  PM      $0.05 (100%)  — 1 invocations/day avg\n\nBy model:\n  claude-sonnet-4-6            $0.05 (100%)\n\nTotal cost:         $0.05\nDaily average:      $0.05\nProjected monthly:  $1.50 (extrapolated from observed days)\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $18 surplus\n  Anthropic Max programmatic credit ($200.00):  $198 surplus\n  Anthropic API direct (pay-as-you-go):           $1.50\n  Codex via ChatGPT Plus ($20.00):              $18 surplus\n  Codex via ChatGPT Pro ($200.00):               $198 surplus\n\nCheapest if mixed:\n  Max subscription + API overflow: $200.00 (costs $198 MORE vs. pure API at low usage)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
+          "stdout": "=== Token Usage: 2026-05 — quiet ===\nDays with activity: 1 / 31\nRCs shipped:        0\nTotal invocations:  1\n\nToken totals:\n  Input (new):                          500 tokens\n  Cache writes:                           0 tokens\n  Cache reads:                            0 tokens\n  Output:                               100 tokens\n\nBy agent (cost share):\n  PM      $0.05 (100%)  — 1 invocations/day avg\n\nBy model:\n  claude-sonnet-4-6            $0.05 (100%)\n\nTotal cost:         $0.05\nDaily average:      $0.05\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $20 surplus\n  Anthropic Max programmatic credit ($200.00):  $200 surplus\n  Anthropic API direct (pay-as-you-go):           $0.05\n  Codex via ChatGPT Plus ($20.00):              $20 surplus\n  Codex via ChatGPT Pro ($200.00):               $200 surplus\n\nCheapest if mixed:\n  Max subscription + API overflow: $200.00 (costs $200 MORE vs. pure API at low usage)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
           "stderr": ""
         },
-        "reason": "The project names no dev_tree_path. The report used to look for token_pricing.json only under a project's dev tree and <kanban root>/team/scripts/lib/, so it left the subscription comparison out and warned. It now reads the kanban's own table, <kanban root>/scripts/lib/token_pricing.json (the one the aggregator prices with), so every project gets the comparison and no warning."
+        "reason": "The project names no dev_tree_path. The report used to look for token_pricing.json only under a project's dev tree and <kanban root>/team/scripts/lib/, so it left the subscription comparison out and warned. It now reads the kanban's own table, <kanban root>/scripts/lib/token_pricing.json (the one the aggregator prices with), so every project gets the comparison and no warning. May 2026 is a finished month, so the report prints no Projected monthly line and prices the subscription comparison at the month's actual total."
       },
       "cost help": {
         "outcome": {
           "exit_code": 0,
-          "stdout": "team/scripts/cost-report.sh\nCost report for a day, week, month, year, date range or RC.\n\nThe human-readable output ends with a footer pointing to metrics-report.sh,\nwhich provides a per-RC JSON rollup, a cumulative CSV, JSONL streaming and\na live tail of RC close events.\n\nReads roll-up files produced by pm-agent/aggregate_tokens.py and\npricing data from the kanban's scripts/lib/token_pricing.json to produce\nhuman-readable or CSV cost reports.\n\nUSAGE:\n  cost-report.sh [--month YYYY-MM] [--day YYYY-MM-DD] [--rc <version>]\n                 [--week [YYYY-Www|current]] [--year [YYYY|current]]\n                 [--since YYYY-MM-DD] [--until YYYY-MM-DD]\n                 [--last N] [--last-N-days N]\n                 [--project <name>] [--csv]\n                 [--kanban-root <path>] [-h|--help]\n\nSCOPE FLAGS (at most one group; default is month-to-date):\n  --month YYYY-MM       Report on a specific calendar month.\n                        Default (no flag): current month-to-date.\n  --day YYYY-MM-DD      Report on a single day.\n  --rc <version>        Report on a single RC (e.g. v0.23.22).\n  --week [YYYY-Www|current]\n                        Report on an ISO week (Monday through Sunday).\n                        \"current\" or no argument = Monday through today.\n                        Example: --week 2026-W19\n  --year [YYYY|current]\n                        Report on a calendar year. \"current\" or no argument\n                        = Jan 1 through today. Example: --year 2026.\n  --since YYYY-MM-DD    Report from a specific date through today.\n                        May be combined with --until for an explicit range.\n  --until YYYY-MM-DD    Report from the earliest available day through the\n                        specified date. May be combined with --since.\n  --last N              Report on the N most recent days through today.\n                        --last 1 is today only; --last 7 is today + 6 prior.\n  --last-N-days N       Alias for --last N.\n\nOTHER FLAGS:\n  --project <name>      Project name (required; or set PGAI_PROJECT_NAME env).\n  --csv                 Emit machine-readable CSV rows instead of the\n                        human-readable block. Column order is stable.\n  --kanban-root <path>  Override PGAI_AGENT_KANBAN_ROOT_PATH.\n  -h, --help            Show this help and exit.\n\nAUTO-AGGREGATION:\n  If a roll-up the scope needs is missing, older than the newest task\n  tokens.json it is built from, or still counts a task whose record has\n  since moved to another day or release, the script invokes\n  aggregate_tokens.py to rebuild it on demand, then produces the report.\n  A roll-up is never rebuilt into less than it holds: a task it counts\n  whose folder has since been purged is carried into the rebuild from the\n  roll-up's own per-task figures. One that counts such a task without\n  holding its figures, or that names no tasks and has none in its scope\n  now, is read as saved, and one \"NOTE:\" line on stderr names it when its\n  inputs changed since it was written. Days are UTC days, and \"today\" is\n  the UTC date.\n\nPRICING:\n  Reads the kanban's own pricing table, the one aggregate_tokens.py prices\n  with: <kanban root>/scripts/lib/token_pricing.json, else the copy beside\n  this script's tree (team/scripts/lib/ in a source checkout). A project's\n  dev_tree_path is never read, so every project gets the comparison. With\n  no table the comparison is left out and a warning names the expected path.\n  Subscription comparison block values come from the \"subscriptions\" key.\n  Dollar amounts are never hardcoded in this script.\n\nAUTHORITATIVE COST SOURCE:\n  The Total cost displayed is sourced directly from the aggregator's cost_usd\n  field, which sums total_cost_usd from each tokens.json (the CLI's\n  authoritative per-invocation cost).  No recomputation from token counts\n  is performed at report time.  When legacy-schema tokens.json files are\n  present (legacy-schema data lacking total_cost_usd), the aggregator falls\n  back to pricing-table computation; a visible WARNING is shown at the top\n  of the report in that case.\n\nCODE-GRAPH QUERIES:\n  When the scope's roll-ups count code-graph verb runs made inside its\n  tasks, the human-readable report adds a \"codegraph_queries:\" line with\n  their total under \"Total invocations:\". A scope with no counted run\n  prints no such line. The --csv columns never change.\n\nGRACEFUL DEGRADATION:\n  - If a model in a roll-up lacks a pricing entry, a warning is emitted to\n    stderr and cost_usd for that entry is treated as 0.\n  - If no data is available for the requested scope, prints a clear message\n    and exits 0.\n\nEXIT CODES:\n  0 -- success (warnings may appear on stderr)\n  1 -- usage error or unrecoverable configuration failure\n\n",
+          "stdout": "team/scripts/cost-report.sh\nCost report for a day, week, month, year, date range or RC.\n\nThe human-readable output ends with a footer pointing to metrics-report.sh,\nwhich provides a per-RC JSON rollup, a cumulative CSV, JSONL streaming and\na live tail of RC close events.\n\nReads roll-up files produced by pm-agent/aggregate_tokens.py and\npricing data from the kanban's scripts/lib/token_pricing.json to produce\nhuman-readable or CSV cost reports.\n\nUSAGE:\n  cost-report.sh [--month YYYY-MM] [--day YYYY-MM-DD] [--rc <version>]\n                 [--week [YYYY-Www|current]] [--year [YYYY|current]]\n                 [--since YYYY-MM-DD] [--until YYYY-MM-DD]\n                 [--last N] [--last-N-days N]\n                 [--project <name>] [--csv]\n                 [--kanban-root <path>] [-h|--help]\n\nSCOPE FLAGS (at most one group; default is month-to-date):\n  --month YYYY-MM       Report on a specific calendar month.\n                        Default (no flag): current month-to-date.\n  --day YYYY-MM-DD      Report on a single day.\n  --rc <version>        Report on a single RC (e.g. v0.23.22).\n  --week [YYYY-Www|current]\n                        Report on an ISO week (Monday through Sunday).\n                        \"current\" or no argument = Monday through today.\n                        Example: --week 2026-W19\n  --year [YYYY|current]\n                        Report on a calendar year. \"current\" or no argument\n                        = Jan 1 through today. Example: --year 2026.\n  --since YYYY-MM-DD    Report from a specific date through today.\n                        May be combined with --until for an explicit range.\n  --until YYYY-MM-DD    Report from the earliest available day through the\n                        specified date. May be combined with --since.\n  --last N              Report on the N most recent days through today.\n                        --last 1 is today only; --last 7 is today + 6 prior.\n  --last-N-days N       Alias for --last N.\n\nOTHER FLAGS:\n  --project <name>      Project name (required; or set PGAI_PROJECT_NAME env).\n  --csv                 Emit machine-readable CSV rows instead of the\n                        human-readable block. Column order is stable.\n  --kanban-root <path>  Override PGAI_AGENT_KANBAN_ROOT_PATH.\n  -h, --help            Show this help and exit.\n\nAUTO-AGGREGATION:\n  If a roll-up the scope needs is missing, older than the newest task\n  tokens.json it is built from, still counts a task whose record has\n  since moved to another day or release, holds a task's row with a cost\n  and no tokens while that task's tokens.json records tokens, or names in\n  unpriced_models a model the pricing table, changed since the roll-up was\n  written, now lists while a task's tokens.json still has tokens on that\n  model priced from the table, the script invokes aggregate_tokens.py to\n  rebuild it on demand, then produces the report.\n  A roll-up is never rebuilt into less than it holds: a task it counts\n  whose folder has since been purged is carried into the rebuild from the\n  roll-up's own per-task figures. One that counts such a task without\n  holding its figures, or that names no tasks and has none in its scope\n  now, is read as saved, and one \"NOTE:\" line on stderr names it when its\n  inputs changed since it was written. Days are UTC days, and \"today\" is\n  the UTC date.\n\nPRICING:\n  Reads the kanban's own pricing table, the one aggregate_tokens.py prices\n  with: <kanban root>/scripts/lib/token_pricing.json, else the copy beside\n  this script's tree (team/scripts/lib/ in a source checkout). A project's\n  dev_tree_path is never read, so every project gets the comparison. With\n  no table the comparison is left out and a warning names the expected path.\n  Subscription comparison block values come from the \"subscriptions\" key.\n  Dollar amounts are never hardcoded in this script.\n\nAUTHORITATIVE COST SOURCE:\n  The Total cost displayed is sourced directly from the aggregator's cost_usd\n  field, which sums total_cost_usd from each tokens.json (the CLI's\n  authoritative per-invocation cost).  No recomputation from token counts\n  is performed at report time.  When legacy-schema tokens.json files are\n  present (legacy-schema data lacking total_cost_usd), the aggregator falls\n  back to pricing-table computation; a visible WARNING is shown at the top\n  of the report in that case.\n\nCODE-GRAPH QUERIES:\n  When the scope's roll-ups count code-graph verb runs made inside its\n  tasks, the human-readable report adds a \"codegraph_queries:\" line with\n  their total under \"Total invocations:\". A scope with no counted run\n  prints no such line. The --csv columns never change.\n\nGRACEFUL DEGRADATION:\n  - If a model in a roll-up lacks a pricing entry, a warning is emitted to\n    stderr and cost_usd for that entry is treated as 0.\n  - If no data is available for the requested scope, prints a clear message\n    and exits 0.\n\nEXIT CODES:\n  0 -- success (warnings may appear on stderr)\n  1 -- usage error or unrecoverable configuration failure\n\n",
           "stderr": ""
         },
-        "reason": "cost-report.sh's header, which --help prints, states the kanban-side pricing and aggregator lookup instead of the project's dev_tree_path. It also says when the report adds a codegraph_queries line. The AUTO-AGGREGATION section says a roll-up older than the newest task tokens.json it is built from, or still counting a task whose record has moved to another day or release, is rebuilt as a missing one is, and that days are UTC days. A purged task the roll-up holds its own figures for is carried into the rebuild; a roll-up a rebuild would shrink -- one counting a purged task without holding its figures, or naming no tasks with none in its scope -- is read as saved with a NOTE line instead. Its opening paragraph describes what the report covers and the metrics-report.sh footer."
+        "reason": "cost-report.sh's header, which --help prints, states the kanban-side pricing and aggregator lookup instead of the project's dev_tree_path. It also says when the report adds a codegraph_queries line. The AUTO-AGGREGATION section says a roll-up older than the newest task tokens.json it is built from, or still counting a task whose record has moved to another day or release, is rebuilt as a missing one is, and that days are UTC days. A purged task the roll-up holds its own figures for is carried into the rebuild; a roll-up a rebuild would shrink -- one counting a purged task without holding its figures, or naming no tasks with none in its scope -- is read as saved with a NOTE line instead. Its opening paragraph describes what the report covers and the metrics-report.sh footer. The AUTO-AGGREGATION section also says a roll-up holding a task's row with a cost and no tokens, while that task's tokens.json records tokens, is rebuilt, and so is one naming in unpriced_models a model the pricing table, changed since it was written, now lists while a task's tokens.json still has tokens on that model priced from the table."
       },
       "agent metrics": {
         "reason": "agent-metrics.sh prints a CODE GRAPH block after the project blocks, covering every project it reports on, read from the same code_graph rows GET /agent-metrics returns. A project with a graph prints stacked, labelled graph, coverage, health, docs and queries rows; one with no graph prints one line, its name and its state. Every line above the block is unchanged; no fixture project has a built graph, so each prints '<project>  not built', and none has a health record, so no health follows the state.",
@@ -515,10 +602,10 @@
       "cost month legacy": {
         "outcome": {
           "exit_code": 0,
-          "stdout": "*** WARNING: some or all costs in this report were computed from the price table\n*** <ROOT>/scripts/lib/token_pricing.json -- keep its per-model rates current.\n\n=== Token Usage: 2026-04 — demo ===\nDays with activity: 1 / 30\nRCs shipped:        1\nTotal invocations:  6\n\nToken totals:\n  Input (new):             120,000 tokens    $1.80\n  Cache writes:              8,000 tokens    $0.15\n  Cache reads:             400,000 tokens    $0.60\n  Output:                   30,000 tokens    $0.85\n\nBy agent (cost share):\n  CODER   $3.40 (100%)  — 6 invocations/day avg\n\nBy model:\n  claude-opus-4-7              $3.40 (100%)\n\nTotal cost:         $3.40\nDaily average:      $3.40\nProjected monthly:  $102.00 (extrapolated from observed days)\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $82 short\n  Anthropic Max programmatic credit ($200.00):  $98 surplus\n  Anthropic API direct (pay-as-you-go):           $102.00\n  Codex via ChatGPT Plus ($20.00):              $82 short\n  Codex via ChatGPT Pro ($200.00):               $98 surplus\n\nCheapest if mixed:\n  Max subscription + API overflow: $200.00 (costs $98 MORE vs. pure API at low usage)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
+          "stdout": "*** WARNING: some or all costs in this report were computed from the price table\n*** <ROOT>/scripts/lib/token_pricing.json -- keep its per-model rates current.\n\n=== Token Usage: 2026-04 — demo ===\nDays with activity: 1 / 30\nRCs shipped:        0\nTotal invocations:  6\n\nToken totals:\n  Input (new):             120,000 tokens    $1.80\n  Cache writes:              8,000 tokens    $0.15\n  Cache reads:             400,000 tokens    $0.60\n  Output:                   30,000 tokens    $0.85\n\nBy agent (cost share):\n  CODER   $3.40 (100%)  — 6 invocations/day avg\n\nBy model:\n  claude-opus-4-7              $3.40 (100%)\n\nTotal cost:         $3.40\nDaily average:      $3.40\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $17 surplus\n  Anthropic Max programmatic credit ($200.00):  $197 surplus\n  Anthropic API direct (pay-as-you-go):           $3.40\n  Codex via ChatGPT Plus ($20.00):              $17 surplus\n  Codex via ChatGPT Pro ($200.00):               $197 surplus\n\nCheapest if mixed:\n  Max subscription + API overflow: $200.00 (costs $197 MORE vs. pure API at low usage)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
           "stderr": ""
         },
-        "reason": "The table-priced banner named the legacy tokens.json schema and told the operator to upgrade token_capture.sh, which is wrong for a Codex record, priced from the table by design. It now says the costs were computed from the price table and names that file to keep current."
+        "reason": "The table-priced banner named the legacy tokens.json schema and told the operator to upgrade token_capture.sh, which is wrong for a Codex record, priced from the table by design. It now says the costs were computed from the price table and names that file to keep current. RCs shipped now counts the distinct RCs whose release-state/<version>.json reads outcome shipped with a closed_at in the scope; the fixture project has no release-state/ records, so it reads 0 where it used to count the RC roll-ups whose shipped_at (the time the roll-up was first written) fell in the month. April 2026 is a finished month, so the report prints no Projected monthly line and prices the subscription comparison at the month's actual total."
       },
       "cost rc bare": {
         "outcome": {
@@ -535,6 +622,102 @@
           "stderr": ""
         },
         "reason": "The table-priced banner named the legacy tokens.json schema and told the operator to upgrade token_capture.sh, which is wrong for a Codex record, priced from the table by design. It now says the costs were computed from the price table and names that file to keep current."
+      },
+      "cost month": {
+        "outcome": {
+          "exit_code": 0,
+          "stdout": "=== Token Usage: 2026-05 — demo ===\nDays with activity: 3 / 31\nRCs shipped:        0\nTotal invocations:  58\n\nToken totals:\n  Input (new):                      134,000 tokens\n  Cache writes:                      10,000 tokens\n  Cache reads:                    3,400,000 tokens\n  Output:                            33,500 tokens\n\nBy agent (cost share):\n  CODER   $413.50 (93%)  — 15 invocations/day avg\n  TESTER  $29.20 (7%)  — 3 invocations/day avg\n  PM      $1.25 (0%)  — 1 invocations/day avg\n  CM      $0.90 (0%)  — 1 invocations/day avg\n\nBy model:\n  claude-opus-4-8              $442.70 (100%)\n  claude-sonnet-4-6            $1.25 (0%)\n  gpt-5-codex                  $0.90 (0%)\n\nTotal cost:         $444.85\nDaily average:      $148.28\n\nSubscription comparison:\n  Anthropic Pro programmatic credit ($20.00):   $425 short\n  Anthropic Max programmatic credit ($200.00):  $245 short\n  Anthropic API direct (pay-as-you-go):           $444.85\n  Codex via ChatGPT Plus ($20.00):              $425 short\n  Codex via ChatGPT Pro ($200.00):               $245 short\n\nCheapest if mixed:\n  Max subscription + API overflow: $444.85 (saves $0.00 vs. pure API)\n\n--- New metrics surface (per-RC rollup + streaming) ---\n  metrics-report.sh --rc <version>   per-RC JSON rollup\n  metrics-report.sh --csv             cumulative RC history CSV\n  metrics-report.sh --format jsonl    JSON Lines for streaming\n  metrics-report.sh --tail            live-tail RC close events\n  metrics-report.sh --help            full usage\n",
+          "stderr": "WARNING: cannot read <ROOT>/projects/demo/usage/daily/2026-05-12.json: Expecting property name enclosed in double quotes: line 1 column 3 (char 2)\n"
+        },
+        "reason": "RCs shipped now counts the distinct RCs whose release-state/<version>.json reads outcome shipped with a closed_at in the scope; the fixture project has no release-state/ records, so it reads 0 where it used to count the RC roll-ups whose shipped_at (the time the roll-up was first written) fell in the month. May 2026 is a finished month, so the report prints no Projected monthly line and prices the subscription comparison at the month's actual total."
+      },
+      "cost csv month": {
+        "outcome": {
+          "exit_code": 0,
+          "stdout": "scope_type,scope_value,project,total_input_tokens,total_output_tokens,total_cache_create_tokens,total_cache_read_tokens,total_cost_usd,total_invocations,days_with_activity,rcs_shipped,agent,agent_input_tokens,agent_output_tokens,agent_cost_usd,agent_invocations,model,model_input_tokens,model_output_tokens,model_cost_usd,model_invocations\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,ALL,134000,33500,444.854,58,ALL,134000,33500,444.854,58\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,cm,9000,1000,0.9,3,,,,,\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,coder,100000,28000,413.504,45,,,,,\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,pm,10000,2000,1.25,2,,,,,\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,tester,15000,2500,29.2,8,,,,,\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,,,,,,claude-opus-4-8,115000,30500,442.704,53\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,,,,,,claude-sonnet-4-6,10000,2000,1.25,2\nmonth,2026-05,demo,134000,33500,10000,3400000,444.854,58,3,0,,,,,,gpt-5-codex,9000,1000,0.9,3\n",
+          "stderr": "WARNING: cannot read <ROOT>/projects/demo/usage/daily/2026-05-12.json: Expecting property name enclosed in double quotes: line 1 column 3 (char 2)\n"
+        },
+        "reason": "The rcs_shipped column: RCs shipped now counts the distinct RCs whose release-state/<version>.json reads outcome shipped with a closed_at in the scope; the fixture project has no release-state/ records, so it reads 0 where it used to count the RC roll-ups whose shipped_at (the time the roll-up was first written) fell in the month."
+      },
+      "cost csv range": {
+        "outcome": {
+          "exit_code": 0,
+          "stdout": "scope_type,scope_value,project,total_input_tokens,total_output_tokens,total_cache_create_tokens,total_cache_read_tokens,total_cost_usd,total_invocations,days_with_activity,rcs_shipped,agent,agent_input_tokens,agent_output_tokens,agent_cost_usd,agent_invocations,model,model_input_tokens,model_output_tokens,model_cost_usd,model_invocations\nrange,2026-05-02|2026-05-03|Range 2026-05-02 through 2026-05-03,demo,75000,20500,6000,2500000,431.204,41,1,0,ALL,75000,20500,431.204,41,ALL,75000,20500,431.204,41\nrange,2026-05-02|2026-05-03|Range 2026-05-02 through 2026-05-03,demo,75000,20500,6000,2500000,431.204,41,1,0,coder,60000,18000,402.004,33,,,,,\nrange,2026-05-02|2026-05-03|Range 2026-05-02 through 2026-05-03,demo,75000,20500,6000,2500000,431.204,41,1,0,tester,15000,2500,29.2,8,,,,,\nrange,2026-05-02|2026-05-03|Range 2026-05-02 through 2026-05-03,demo,75000,20500,6000,2500000,431.204,41,1,0,,,,,,claude-opus-4-8,75000,20500,431.204,41\n",
+          "stderr": ""
+        },
+        "reason": "The rcs_shipped column counts the distinct RCs whose release-state/<version>.json reads outcome shipped with a closed_at in the range, not the length of each day roll-up's list of RCs worked on; the fixture project has no release-state/ records, so it reads 0."
+      },
+      "cost last zero": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   cost_report.argument_invalid\nmessage: cost-report.sh: --last requires N >= 1 (got 0). Use --day YYYY-MM-DD for a single day.\nremedy:  <SCRIPT> --help\n"
+        },
+        "reason": "The --last 0 refusal pointed at --day today, a value the parser never read as a date; it now says --day YYYY-MM-DD. A usage error prints the house error block, key cost_report.argument_invalid, its message naming the flag and the value, its remedy the script's --help, instead of an ERROR: line; GET /costs answers it 422."
+      },
+      "cost conflict": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   cost_report.argument_invalid\nmessage: cost-report.sh: conflicting scope flags: --month and --day cannot be combined.\nremedy:  <SCRIPT> --help\n"
+        },
+        "reason": "A usage error prints the house error block, key cost_report.argument_invalid, its message naming the flag and the value, its remedy the script's --help, instead of an ERROR: line; GET /costs answers it 422."
+      },
+      "cost unknown arg": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   cost_report.argument_invalid\nmessage: cost-report.sh: unknown argument: --bogus\nremedy:  <SCRIPT> --help\n"
+        },
+        "reason": "A usage error prints the house error block, key cost_report.argument_invalid, its message naming the flag and the value, its remedy the script's --help, instead of an ERROR: line; GET /costs answers it 422."
+      },
+      "cost month missing value": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   cost_report.argument_invalid\nmessage: cost-report.sh: --month requires YYYY-MM argument\nremedy:  <SCRIPT> --help\n"
+        },
+        "reason": "A usage error prints the house error block, key cost_report.argument_invalid, its message naming the flag and the value, its remedy the script's --help, instead of an ERROR: line; GET /costs answers it 422."
+      },
+      "cost last word": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   cost_report.argument_invalid\nmessage: cost-report.sh: --last requires a positive integer argument (got 'abc')\nremedy:  <SCRIPT> --help\n"
+        },
+        "reason": "A usage error prints the house error block, key cost_report.argument_invalid, its message naming the flag and the value, its remedy the script's --help, instead of an ERROR: line; GET /costs answers it 422."
+      },
+      "cost no project": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   cost_report.project_required\nmessage: cost-report.sh: no project specified; pass --project <name> or set PGAI_PROJECT_NAME.\nremedy:  <SCRIPT> --project demo\n"
+        },
+        "reason": "No project prints the house error block, key cost_report.project_required, whose remedy names a registered project, instead of an ERROR: line; GET /costs answers it 422."
+      },
+      "show per agent no project": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   show_metrics.project_required\nmessage: show-metrics.sh: --per-agent needs a project; pass --project <name> or set PGAI_PROJECT_NAME.\nremedy:  <ROOT>/scripts/dashboard/show-metrics.sh --project demo --per-agent\n"
+        },
+        "reason": "--per-agent with no project prints the house error block, key show_metrics.project_required; GET /metrics answers it 422."
+      },
+      "show history csv no project": {
+        "outcome": {
+          "exit_code": 1,
+          "stdout": "",
+          "stderr": "error:   show_metrics.project_required\nmessage: show-metrics.sh: --history-csv needs a project; pass --project <name> or set PGAI_PROJECT_NAME.\nremedy:  <ROOT>/scripts/dashboard/show-metrics.sh --project demo --history-csv <ROOT>/projects/demo/metrics/history.csv\n"
+        },
+        "reason": "--history-csv with no project prints the house error block, key show_metrics.project_required; GET /metrics answers it 422."
+      },
+      "show per agent no rollups": {
+        "outcome": {
+          "exit_code": 0,
+          "stdout": "=== RC Metrics: quiet ===\n\n  (no releases yet)\n\n",
+          "stderr": ""
+        },
+        "reason": "A project with no RC roll-up prints the (no releases yet) block in the per-agent view too, exit 0, as the default view does."
       }
     }
   },

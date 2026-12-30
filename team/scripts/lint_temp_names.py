@@ -43,7 +43,8 @@ imported:
     ``.joinpath`` or an f-string ``f"{root}/NAME"``.
 
 The temp root in Python is a call to ``resolve_temp_root``,
-``route_temp_root`` or ``kanban_temp_root``, wrapped or not in ``str()`` /
+``route_temp_root`` or ``kanban_temp_root``, or to ``ensure_temp_root``
+given no path or the temp root, wrapped or not in ``str()`` /
 ``Path()``; a function of the same module that returns it; a variable
 every assignment of which is one; or a parameter every in-module call
 passes one for (so ``unwind-rc``'s backup folder, built from a parameter,
@@ -553,6 +554,9 @@ def scan_bash(path: Path, rel: str, handoffs: dict[str, set[str]] | None = None)
 # ---------------------------------------------------------------------------
 
 _ROOT_FUNCS = frozenset({"resolve_temp_root", "route_temp_root", "kanban_temp_root"})
+#: Functions that make a folder ready and return the path they were given,
+#: the temp root when given none (``ensure_temp_root()``).
+_ROOT_ENSURERS = frozenset({"ensure_temp_root"})
 _ROOT_WRAPPERS = frozenset({"str", "Path", "PurePath", "PosixPath", "fspath", "abspath", "realpath", "normpath"})
 _ROOT_METHODS = frozenset({"resolve", "absolute", "expanduser"})
 _TEMPFILE_FUNCS = frozenset(
@@ -662,6 +666,9 @@ class _PythonModule:
             name = _called_name(node)
             if name in _ROOT_FUNCS or name in self.root_funcs:
                 return True
+            if name in _ROOT_ENSURERS:
+                given = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "path"), None)
+                return given is None or self.is_root(given, scope)
             if name in _ROOT_WRAPPERS and node.args:
                 return self.is_root(node.args[0], scope)
             if name in _ROOT_METHODS and isinstance(node.func, ast.Attribute):
@@ -1154,10 +1161,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             f"({NAMES_MODULE}). Creators: the first argument of pgai_mktemp, pgai_mktemp_d and "
             "pgai_temp_subdir in bash under team/scripts and team/verification (comments and heredocs "
             "skipped); fixed names joined to the temp root in bash and Python; Python tempfile calls given "
-            "dir= of the temp root (resolve_temp_root()). Reports each name found on one side only, and "
-            "each call site whose name is built from a variable, by file and line, unless the name list's "
-            "VARIABLE_NAME_SITES accepts that site. Quality class: exits 0 whatever it finds (2 on a usage "
-            "error)."
+            "dir= of the temp root (resolve_temp_root() or ensure_temp_root()). Reports each name found on one "
+            "side only, and each call site whose name is built from a variable, by file and line, unless the "
+            "name list's VARIABLE_NAME_SITES accepts that site. Quality class: exits 0 whatever it finds (2 on a "
+            "usage error)."
         ),
         epilog=(
             "Clearing a finding:\n"

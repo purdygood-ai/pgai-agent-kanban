@@ -13,24 +13,34 @@
 #
 # Behavior:
 #   1. Resolve KANBAN_ROOT and temp root from env
-#   2. Read requirement doc (## Artifact Name, ## Output Formats) for output name and formats
+#   2. Read the output name from the WRITER polish ticket's ## Artifact Name (the
+#      README beside PGAI_WRITER_POLISH_TASK_ARTIFACTS), else the requirement doc's,
+#      else the project name; read ## Output Formats from the requirement doc.
+#      A "/" in the name becomes "-", so it is one file name.
 #   3. Find the deliverable .md file from WRITER polish task artifacts (PGAI_WRITER_POLISH_TASK_ARTIFACTS)
 #   4. For each output format:
-#       - markdown: copy working/<deliverable>.md to output/<output-name>.md
+#       - markdown: copy the deliverable to output/<output-name>.md
 #       - pdf: pandoc convert if pandoc available; graceful warning skip if not
-#       - other: print "not yet supported" message and log
+#       - other: print "not supported" message and log
+#      When no requested format could be made (pdf without pandoc, a failed
+#      pandoc run, or only unsupported formats), the Markdown deliverable is
+#      packaged instead, with one line naming each missing format and why.
 #   5. Write output/SUMMARY.md (in the task-local output/ directory)
-#   6. Publish main deliverable to:
+#   6. Publish every output made in step 4 to:
 #        projects/<project>/artifacts/v<semver>-<artifact_name>.<ext>
-#      Never overwrites an existing entry; exits advisory error if collision.
+#      Never overwrites an existing entry; a collision is reported and skipped.
 #   7. Flip originating requirement ## Status: running -> done
 #
 # Publish rules:
 #   - Publish path: projects/<project>/artifacts/v<semver>-<artifact_name>.<ext>
-#   - Only the MAIN deliverable is published; SUMMARY and other intermediates
-#     remain in the task-local output/ directory.
-#   - A collision (destination already exists) is logged and skipped — prior
-#     versions are NEVER overwritten.
+#   - Every output step 4 made is published (the Markdown file, the PDF, or
+#     the Markdown file packaged in place of a format that could not be
+#     made); SUMMARY.md and other intermediates remain in the task-local
+#     output/ directory.
+#   - The optional summary (v<semver>-<artifact_name>-summary.<ext>) is
+#     published whenever at least one output was.
+#   - A collision (destination already exists) is reported and skipped for
+#     that file alone — prior versions are NEVER overwritten.
 #   - PGAI_TARGET_VERSION env var is NOT required; the semver version arg IS the
 #     publish target version.
 #   - PGAI_PROJECT_NAME must be set to identify the target artifacts directory.
@@ -42,7 +52,7 @@
 #   PGAI_AGENT_KANBAN_TEMP_DIR          — temp dir root override (resolved via temp.sh resolver)
 #   PGAI_TARGET_VERSION                 — semver; overrides $2 for callers that set it
 #   PGAI_PROJECT_NAME                   — kanban project name (metadata source + publish target)
-#   PGAI_ARTIFACT_NAME                  — artifact slug; defaults to OUTPUT_NAME from requirement doc
+#   PGAI_ARTIFACT_NAME                  — artifact slug; defaults to OUTPUT_NAME (WRITER ticket, else requirement doc)
 #   PGAI_WRITER_POLISH_TASK_ARTIFACTS   — path to WRITER polish task artifacts (required)
 #   PGAI_DOC_WORKING_DIR                — explicit task-local scratch dir (overrides temp-root logic)
 
@@ -80,7 +90,8 @@ Configuration:
   PGAI_AGENT_KANBAN_ROOT_PATH       kanban root (when unset, read from this install's shell-env)
   PGAI_AGENT_KANBAN_TEMP_DIR        temp dir root override
   PGAI_PROJECT_NAME                 kanban project name (metadata source + publish target)
-  PGAI_ARTIFACT_NAME                artifact slug (default: OUTPUT_NAME from requirement doc)
+  PGAI_ARTIFACT_NAME                artifact slug (default: the output name, from the WRITER
+                                    polish ticket's ## Artifact Name, else the requirement doc's)
   PGAI_WRITER_POLISH_TASK_ARTIFACTS path to WRITER polish task artifacts (required)
   PGAI_DOC_WORKING_DIR              explicit task-local scratch dir override
 HELPTEXT
@@ -230,9 +241,13 @@ fi
 
 # --- Read metadata: output name and output formats ---
 #
-# Read from the originating requirement doc.
-#   - ## Artifact Name  → OUTPUT_NAME  (fallback: project name with WARNING)
-#   - ## Output Formats → OUTPUT_FORMATS (fallback: markdown with WARNING)
+#   - ## Artifact Name  → OUTPUT_NAME, from the WRITER polish ticket's README
+#     (beside PGAI_WRITER_POLISH_TASK_ARTIFACTS) first: the name the plan gave
+#     the document's tickets. A ticket without the section falls back to the
+#     originating requirement doc's, then to the project name with WARNING.
+#     A "/" in the name becomes "-", so the name stays one file name.
+#   - ## Output Formats → OUTPUT_FORMATS, from the originating requirement doc
+#     (fallback: markdown with WARNING)
 #   Requirement file is located by scanning the project's requirements/ directory
 #   for the file whose ## Target Version matches TARGET_VERSION.  If PGAI_PROJECT_NAME
 #   is not set, or no matching requirement file is found, fallbacks apply.
@@ -240,7 +255,9 @@ fi
 # A requirement doc's section is read with read_md_field (lib/md_field.sh,
 # sourced by lib/cm/common.sh): the heading matches in any letter case with
 # any blanks, or none, after "##" and between its words; the body ends at
-# the next "##" line ("###" included) or at end of file.
+# the next "##" line ("###" included) or at end of file. A "##" line inside
+# a closed fenced code block (a sample the doc shows) is not a heading; a
+# fence never closed hides nothing.
 
 # _requirement_field <file> <heading> [<heading>...]
 #   Print the body of the first named heading <file> carries, stopping also
@@ -252,7 +269,7 @@ _requirement_field() {
   shift
   for heading in "$@"; do
     rc=0
-    read_md_field --free-spacing --end-at-subheading --end-at-rule "$file" "$heading" || rc=$?
+    read_md_field --closed-fences --free-spacing --end-at-subheading --end-at-rule "$file" "$heading" || rc=$?
     [[ $rc -eq 3 ]] || return "$rc"
   done
   return 0
@@ -261,21 +278,23 @@ _requirement_field() {
 # _requirement_for_version <requirements-dir> <version>
 #   Print the path of the first requirement doc, in byte order of file
 #   name, whose ## Target Version body holds <version> alone on a line;
-#   skips REQUIREMENTS-TEMPLATE* and files that cannot be read. Prints
+#   skips REQUIREMENTS-TEMPLATE*, files an unwind withdrew
+#   (*.SUPERSEDED-on-cancel-*) and files that cannot be read. Prints
 #   nothing when no doc matches. Always returns 0.
 #   The match is exact per line, ignores surrounding blanks, and ignores
 #   letter case, as find_requirement_by_version (promote_bundled_items.py)
 #   does: <version> gets a "v" prefix unless it already starts with "v" or
 #   "V", so a body line V1.2.4 matches v1.2.4, V1.2.4 and 1.2.4.
 _requirement_for_version() {
-  local req_dir="$1" target="$2" md_file body line
+  local req_dir="$1" target="$2" md_file name body line
   target="${target#"${target%%[![:space:]]*}"}"
   target="${target%"${target##*[![:space:]]}"}"
   [[ "$target" == [vV]* ]] || target="v${target}"
   target="${target,,}"
   while IFS= read -r -d '' md_file; do
-    [[ "${md_file##*/}" == REQUIREMENTS-TEMPLATE* ]] && continue
-    body="$(read_md_field --free-spacing --end-at-subheading "$md_file" 'Target Version' 2>/dev/null)" || continue
+    name="${md_file##*/}"
+    [[ "$name" == REQUIREMENTS-TEMPLATE* || "${name,,}" == *.superseded-on-cancel-* ]] && continue
+    body="$(read_md_field --closed-fences --free-spacing --end-at-subheading "$md_file" 'Target Version' 2>/dev/null)" || continue
     while IFS= read -r line; do
       line="${line#"${line%%[![:space:]]*}"}"
       line="${line%"${line##*[![:space:]]}"}"
@@ -330,12 +349,24 @@ if [[ -n "$_meta_kanban_project" ]]; then
   fi
 fi
 
-if [[ -n "$_meta_req_file" ]]; then
-  # Read ## Artifact Name from requirement doc.
-  # Reduce to the first non-empty trimmed line so a trailing '---' rule or
-  # blank lines in the requirement doc cannot corrupt the published filename.
-  OUTPUT_NAME="$(_requirement_field "$_meta_req_file" 'Artifact Name' \
+# The name the plan gave the document's WRITER tickets: ## Artifact Name of the
+# polish ticket's README, which sits beside the artifacts/ folder finalize is
+# given. Each read keeps the first non-empty trimmed line, so a trailing '---'
+# rule or blank lines cannot corrupt the published filename.
+OUTPUT_NAME=""
+_meta_ticket_readme="$(dirname "${PGAI_WRITER_POLISH_TASK_ARTIFACTS:-.}")/README.md"
+if [[ -n "${PGAI_WRITER_POLISH_TASK_ARTIFACTS:-}" && -f "$_meta_ticket_readme" ]]; then
+  OUTPUT_NAME="$(_requirement_field "$_meta_ticket_readme" 'Artifact Name' \
     | sed -n '/[^[:space:]]/{s/[[:space:]]*$//;p;q}')"
+fi
+
+if [[ -n "$_meta_req_file" ]]; then
+  # A polish ticket without the section (or none at all): the requirement doc's
+  # ## Artifact Name, else the project name.
+  if [[ -z "$OUTPUT_NAME" ]]; then
+    OUTPUT_NAME="$(_requirement_field "$_meta_req_file" 'Artifact Name' \
+      | sed -n '/[^[:space:]]/{s/[[:space:]]*$//;p;q}')"
+  fi
   if [[ -z "$OUTPUT_NAME" ]]; then
     OUTPUT_NAME="$PROJECT_NAME"
     echo "WARNING: ## Artifact Name not found in requirement doc; using project name as fallback: $OUTPUT_NAME"
@@ -344,11 +375,17 @@ if [[ -n "$_meta_req_file" ]]; then
   OUTPUT_FORMATS_RAW="$(_requirement_field "$_meta_req_file" 'Output Formats' 'Output Format')"
 else
   # No requirement file found (PGAI_PROJECT_NAME not set or no version match).
-  # Fall back gracefully — warn and use project name.
-  OUTPUT_NAME="$PROJECT_NAME"
-  echo "WARNING: Could not locate requirement doc for $TARGET_VERSION; using project name as Output Name fallback: $OUTPUT_NAME"
+  # Fall back gracefully — warn and use the WRITER ticket's name, else the project name.
+  if [[ -z "$OUTPUT_NAME" ]]; then
+    OUTPUT_NAME="$PROJECT_NAME"
+    echo "WARNING: Could not locate requirement doc for $TARGET_VERSION; using project name as Output Name fallback: $OUTPUT_NAME"
+  else
+    echo "WARNING: Could not locate requirement doc for $TARGET_VERSION; using the WRITER ticket's Artifact Name: $OUTPUT_NAME"
+  fi
   OUTPUT_FORMATS_RAW=""
 fi
+# A "/" would make the name a path under output/ and artifacts/: one file name.
+OUTPUT_NAME="${OUTPUT_NAME//\//-}"
 
 # Parse list items from output formats (lines starting with - or *)
 OUTPUT_FORMATS=()
@@ -421,6 +458,8 @@ mkdir -p "$OUTPUT_DIR"
 OUTPUTS_PRODUCED=()
 OUTPUTS_SKIPPED=()
 OUTPUTS_UNSUPPORTED=()
+# Why each requested format was not made, for the Markdown fallback's line.
+OUTPUTS_MISSING_REASONS=()
 # Published artifacts (versioned copies in projects/<proj>/artifacts/).
 _PUB_ARTIFACTS_PUBLISHED=()
 
@@ -447,19 +486,34 @@ for FORMAT in "${OUTPUT_FORMATS[@]}"; do
         else
           echo "WARNING: [pdf] pandoc conversion failed; skipping PDF output." >&2
           OUTPUTS_SKIPPED+=("pdf (pandoc error)")
+          OUTPUTS_MISSING_REASONS+=("the PDF was not made because pandoc failed")
         fi
       else
         echo "WARNING: [pdf] pandoc not available; skipping PDF output." >&2
         OUTPUTS_SKIPPED+=("pdf (pandoc not installed)")
+        OUTPUTS_MISSING_REASONS+=("the PDF was not made because pandoc is missing")
       fi
       ;;
 
     *)
       echo "NOTE: [${FORMAT}] output format not supported; skipping."
       OUTPUTS_UNSUPPORTED+=("$FORMAT")
+      OUTPUTS_MISSING_REASONS+=("${FORMAT} is not supported")
       ;;
   esac
 done
+
+# --- No requested format made: package the Markdown deliverable instead ---
+# The version still ships with a document in artifacts/; the line names each
+# missing format and why.
+if [[ ${#OUTPUTS_PRODUCED[@]} -eq 0 ]]; then
+  DEST="$OUTPUT_DIR/${OUTPUT_NAME}.md"
+  _missing_reasons="$(printf '%s; ' "${OUTPUTS_MISSING_REASONS[@]}")"
+  echo "NOTE: [markdown] no requested format could be made (${_missing_reasons%; }); packaging the Markdown deliverable instead: $DEST"
+  cp "$DELIVERABLE" "$DEST"
+  OUTPUTS_PRODUCED+=("$DEST")
+  unset _missing_reasons
+fi
 
 # --- Write SUMMARY.md ---
 SUMMARY_PATH="$OUTPUT_DIR/SUMMARY.md"
@@ -552,20 +606,22 @@ echo "Last completed: $PROJECT_NAME $TARGET_VERSION"
 # Publish path: projects/<project>/artifacts/v<semver>-<artifact_name>.<ext>
 #
 # - PGAI_PROJECT_NAME must be set to identify the kanban project.
-# - ONLY the main deliverable is published (not SUMMARY or other intermediates).
+# - Every output in OUTPUTS_PRODUCED is published, each under its own
+#   extension (not SUMMARY or other intermediates).
 # - Prior versions are NEVER overwritten (collision → error log, advisory).
 # - PGAI_ARTIFACT_NAME overrides OUTPUT_NAME as the slug in the artifact filename.
 #
 # Optional summary variant:
-#   When PGAI_WRITER_POLISH_TASK_ARTIFACTS is set, scan that directory for a file
-#   whose name ends with "-summary.<ext>" and copy it as
-#   v<semver>-<artifact_name>-summary.<ext>.
+#   When PGAI_WRITER_POLISH_TASK_ARTIFACTS is set and at least one output was
+#   published, scan that directory for a file whose name ends with
+#   "-summary.<ext>" and copy it as v<semver>-<artifact_name>-summary.<ext>.
 #
 # Collision policy:
 #   NEVER overwrite an existing artifacts/ entry. A collision is an error (logged
-#   to stderr) but does not abort finalize (step is advisory). Versioned naming
-#   must guarantee uniqueness across releases; if a collision occurs, the operator
-#   must resolve it manually.
+#   to stderr) for that file alone: the other outputs are still published and
+#   finalize does not abort (step is advisory). Versioned naming must guarantee
+#   uniqueness across releases; if a collision occurs, the operator must resolve
+#   it manually.
 
 echo ""
 echo "[publish] Checking whether to publish to projects artifacts library..."
@@ -586,44 +642,46 @@ else
   # Destination directory.
   _pub_dest_dir="${KANBAN_ROOT}/projects/${_pub_kanban_project}/artifacts"
 
-  # Find the packaged markdown output (primary artifact).
-  _pub_src_md="${OUTPUT_DIR}/${OUTPUT_NAME}.md"
-
-  if [[ ! -f "$_pub_src_md" ]]; then
-    echo "  [publish] WARNING: packaged output not found at ${_pub_src_md}; skipping publish." >&2
-    echo "  [publish] The finalize step must produce a markdown output before publish can run." >&2
+  if [[ ${#OUTPUTS_PRODUCED[@]} -eq 0 ]]; then
+    echo "  [publish] WARNING: finalize made no output for ${_pub_ver}; nothing to publish." >&2
   else
     # Ensure the destination directory exists.
     if ! mkdir -p "$_pub_dest_dir" 2>/dev/null; then
       echo "  [publish] WARNING: could not create artifacts directory ${_pub_dest_dir}; skipping publish." >&2
     else
-      # Determine destination filename.
-      _pub_dest_filename="${_pub_ver}-${_pub_artifact_name}.md"
-      _pub_dest_path="${_pub_dest_dir}/${_pub_dest_filename}"
+      # Publish each output once, under its own extension.
+      _pub_any_published=false
+      declare -A _pub_seen=()
+      for _pub_src in "${OUTPUTS_PRODUCED[@]}"; do
+        [[ -n "${_pub_seen[$_pub_src]:-}" ]] && continue
+        _pub_seen[$_pub_src]=1
+        if [[ ! -f "$_pub_src" ]]; then
+          echo "  [publish] WARNING: packaged output not found at ${_pub_src}; skipping it." >&2
+          continue
+        fi
+        _pub_dest_path="${_pub_dest_dir}/${_pub_ver}-${_pub_artifact_name}.${_pub_src##*.}"
 
-      # Collision check — never overwrite.
-      if [[ -e "$_pub_dest_path" ]]; then
-        echo "  [publish] ERROR: destination already exists: ${_pub_dest_path}" >&2
-        echo "  [publish] Versioned artifact filenames must be unique across releases." >&2
-        echo "  [publish] Resolve the collision manually before re-running finalize." >&2
-        # Report the error but do not abort finalize (step is advisory).
-        _pub_collision=true
-      else
-        _pub_collision=false
-        # Copy the packaged output to the artifacts library.
-        if cp "$_pub_src_md" "$_pub_dest_path" 2>/dev/null; then
+        # Collision check — never overwrite.
+        if [[ -e "$_pub_dest_path" ]]; then
+          echo "  [publish] ERROR: destination already exists: ${_pub_dest_path}" >&2
+          echo "  [publish] Versioned artifact filenames must be unique across releases." >&2
+          echo "  [publish] Resolve the collision manually before re-running finalize." >&2
+          # Report the error but do not abort finalize (step is advisory).
+        elif cp "$_pub_src" "$_pub_dest_path" 2>/dev/null; then
           echo "  [publish] Published: ${_pub_dest_path}"
           _PUB_ARTIFACTS_PUBLISHED+=("$_pub_dest_path")
+          _pub_any_published=true
         else
-          echo "  [publish] WARNING: cp failed for ${_pub_src_md} -> ${_pub_dest_path}" >&2
+          echo "  [publish] WARNING: cp failed for ${_pub_src} -> ${_pub_dest_path}" >&2
         fi
-      fi
+      done
+      unset _pub_seen _pub_src
 
       # --- Summary variant ---
       # When PGAI_WRITER_POLISH_TASK_ARTIFACTS is set, look for a *-summary.md
       # (or *-summary.<ext>) file in the WRITER polish task's artifacts/ directory.
       # This is the optional executive-summary companion produced by some WRITER tasks.
-      if [[ "${_pub_collision}" == "false" && -n "$_pub_writer_artifacts_dir" ]]; then
+      if [[ "${_pub_any_published}" == "true" && -n "$_pub_writer_artifacts_dir" ]]; then
         if [[ ! -d "$_pub_writer_artifacts_dir" ]]; then
           echo "  [publish] WARNING: PGAI_WRITER_POLISH_TASK_ARTIFACTS dir not found: ${_pub_writer_artifacts_dir}" >&2
         else
@@ -672,7 +730,7 @@ else
       done
     fi
 
-  fi  # src_md exists
+  fi  # outputs to publish
 
   # --- Record Last Released and clear Active RC in release-state.md ---
   #
@@ -711,7 +769,8 @@ fi  # publish target version and project resolved
 #   2. Delegate entirely to promote_bundled_items.py --doc-mode, passing the
 #      exact TARGET_VERSION from the $2 argument (never derived).
 #      That function scans requirements/ for the file whose ## Target Version
-#      matches the semver verbatim, then promotes its ## Status running -> done.
+#      matches the semver verbatim, then promotes its ## Status running -> done
+#      (a bundle's items too, each one a DONE task of that version claims).
 #      Exits non-zero if no match found; idempotent if already done.
 #
 # The step is advisory on failure: a warning is logged and finalize exits 0.

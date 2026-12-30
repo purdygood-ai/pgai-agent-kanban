@@ -78,13 +78,18 @@ RUN claude --version \
 # Non-root user. Fixed UID/GID 1000 matches the most common host operator
 # UID on Linux workstations; override at build time with
 # --build-arg KANBAN_UID=<uid> --build-arg KANBAN_GID=<gid> if the host
-# UID differs (docker/build.sh FLAVOR --uid N --gid N passes both), or run
+# UID differs (docker/build.sh FLAVOR --uid N --gid N passes both; under
+# docker, docker/build.sh passes the host user's id by itself), or run
 # with 'docker run --user <uid>:<gid>'. Same pattern as
 # the debian flavor so both images run as the same non-root user model.
+# --non-unique lets an id the base image already holds (group 100, users)
+# be used as well; the kanban user and group still carry exactly that id.
+# --no-log-init keeps a large id (from a directory service) from growing
+# /var/log/lastlog into a huge sparse file.
 ARG KANBAN_UID=1000
 ARG KANBAN_GID=1000
-RUN groupadd --gid "${KANBAN_GID}" kanban \
-    && useradd --uid "${KANBAN_UID}" --gid "${KANBAN_GID}" \
+RUN groupadd --non-unique --gid "${KANBAN_GID}" kanban \
+    && useradd --non-unique --no-log-init --uid "${KANBAN_UID}" --gid "${KANBAN_GID}" \
                --create-home --shell /bin/bash kanban
 
 WORKDIR /pgai_agent_kanban

@@ -247,7 +247,7 @@ P	10	-	0	single	debug-logs.sh	debug-logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROO
 C	10	-	0	stream	pause	-
 
 W	11	training-logs	-	1
-P	11	-	0	single	training-logs.sh	PGAI_REASONING_TRACE=1 training-logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
+P	11	-	0	single	training-logs.sh	training-logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
 C	11	-	0	30	pause	change
 
 W	12	terminal	-	2

@@ -23,5 +23,4 @@ HALT:              off[K
   max patch:       99[K
   size:            not built[K
 [K
-[2mupdated <DATETIME>[0m[K
-[J
+[2mupdated <DATETIME>[0m[K[J

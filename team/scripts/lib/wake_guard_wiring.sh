@@ -26,14 +26,17 @@
 #                                                 from process name, TTY, or
 #                                                 an unrelated variable.
 #                                                 Exported for every role,
-#                                                 including cm, so the
-#                                                 guard's own role=="cm"
-#                                                 pass-through path (rather
-#                                                 than its
-#                                                 role-undeterminable
-#                                                 fail-open path) is what
-#                                                 lets CM's remote
-#                                                 operations through.
+#                                                 including cm. It labels
+#                                                 the guard's record and
+#                                                 message and never lets a
+#                                                 remote verb through: CM's
+#                                                 remote operations pass
+#                                                 because a cm dispatch
+#                                                 never gets the shim on
+#                                                 PATH (below), and the
+#                                                 guard refuses a cm, or a
+#                                                 missing role, that
+#                                                 reaches it.
 #         PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE  Absolute path to this
 #                                                 task's own evidence file,
 #                                                 always under its logs/

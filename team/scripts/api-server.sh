@@ -88,14 +88,20 @@
 # prints a failure line naming the surviving PID and exits non-zero.
 #
 # Usage:
-#   api-server.sh <start|stop|status> [--kanban-root <path>] [--help]
+#   api-server.sh [--kanban-root <path>] <start|stop|status> [--help]
+#
+# --kanban-root may sit anywhere on the command line: lib/env_bootstrap.sh
+# consumes it before this script reads its subcommand.
 #
 # Subcommands:
 #   start   Start the API server in the background in its own process group
 #           (via setsid) so that stop can kill the entire group.  No-op (with
 #           a message) when a process matching the pidfile is the running API
 #           server.  Reports the squatter PID and cause when the port is
-#           occupied but untracked.
+#           occupied but untracked.  Reports started (exit 0) once the server
+#           holds the port, and failed (exit 1, pidfile removed, log named)
+#           once the server exits, however long either takes; a server alive
+#           but not listening after 15 seconds is reported as still starting.
 #   stop    Verify that the tracked server (or the orphan occupying the port)
 #           is the API server by its command line, then send SIGTERM to its
 #           entire process group and wait for the port to be released before
@@ -141,13 +147,16 @@
 # Exit codes:
 #   0   Success (start/stop completed, or status is "running" or orphan found).
 #   1   Error, stop refused (port holder is not the API server, or is the
-#       API server of another kanban root), API port could not be resolved,
+#       API server of another kanban root), the kanban root is not a
+#       directory (api_server.kanban_root_missing), API port could not be resolved,
 #       or server not running (status subcommand when truly not running, or
 #       when the port is held by another install's server).
 #   2   Usage error (unknown subcommand or missing argument).
 
 set -euo pipefail
-ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
+# The prelude consumes --kanban-root wherever it sits on the command line,
+# exports the root, and names the source that won in
+# _PGAI_ENV_BOOTSTRAP_ROOT_SOURCE (read by the missing-root refusal below).
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -190,7 +199,7 @@ _API_ENTRYPOINT="pgai_agent_kanban.api.main"
 # exit 0 included), so the destination is pinned here rather than delegated
 # to print_usage_and_exit (which routes exit 0 to stdout).
 _USAGE_TEXT="$(cat <<EOT
-Usage: ${_SCRIPT_NAME} <start|stop|status> [--kanban-root <path>] [--help]
+Usage: ${_SCRIPT_NAME} [--kanban-root <path>] <start|stop|status> [--help]
 
 Subcommands:
   start    Start the API server in its own process group (setsid).
@@ -204,8 +213,8 @@ Subcommands:
            another install's server on the port is named with its root.
 
 Flags:
-  --kanban-root <path>   Override PGAI_AGENT_KANBAN_ROOT_PATH.
-  --help                 Print this usage and exit 0.
+$(env_bootstrap_kanban_root_help)
+  --help             Print this usage and exit 0.
 
 Environment:
   PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root directory.  The root is found in
@@ -229,21 +238,12 @@ EOT
 # ---------------------------------------------------------------------------
 # Parse arguments
 # ---------------------------------------------------------------------------
-KANBAN_ROOT_OVERRIDE=""
-
+# lib/env_bootstrap.sh has already removed --kanban-root from the arguments
+# and exported the root it named.
 shift || true   # consume the subcommand (or empty shift when $1 was unset)
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --kanban-root)
-            [[ $# -lt 2 ]] && { echo "${_SCRIPT_NAME}: --kanban-root requires a value" >&2; exit 2; }
-            KANBAN_ROOT_OVERRIDE="$2"
-            shift 2
-            ;;
-        --kanban-root=*)
-            KANBAN_ROOT_OVERRIDE="${1#--kanban-root=}"
-            shift
-            ;;
         --help|-h)
             printf '%s\n' "$_USAGE_TEXT" >&2
             exit 0
@@ -255,12 +255,6 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-
-# Apply --kanban-root override when given.
-if [[ -n "$KANBAN_ROOT_OVERRIDE" ]]; then
-    PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT_OVERRIDE"
-    export PGAI_AGENT_KANBAN_ROOT_PATH
-fi
 
 # Validate that a subcommand was supplied.
 case "${_SUBCOMMAND}" in
@@ -293,6 +287,34 @@ if [[ -z "${_KANBAN_ROOT}" ]]; then
     echo "PGAI_AGENT_KANBAN_ROOT_PATH not set — source shell-env (or pass --kanban-root)" >&2
     exit 1
 fi
+# A root that is not a directory is refused before anything is derived from
+# it: the prelude honors a root that does not exist yet (realpath -m).
+if [[ ! -d "${_KANBAN_ROOT}" ]]; then
+    _ROOT_SOURCE="${_PGAI_ENV_BOOTSTRAP_ROOT_SOURCE:-}"
+    [[ -n "${_ROOT_SOURCE}" ]] || _ROOT_SOURCE="the install's shell-env"
+    # BLOCK-WORTHY (docs/blocking-site-census.md): every path below (pidfile,
+    # state directory, kanban.cfg for the port) lives under the root; acting
+    # on a root that does not exist would create a stray tree or probe a
+    # port no install configured.
+    pgai_emit_error_contract \
+        "api_server.kanban_root_missing" \
+        "${_SCRIPT_NAME}: the kanban root ${_KANBAN_ROOT} (from ${_ROOT_SOURCE}) is not a directory, so there is no install to ${_SUBCOMMAND} the API server for. Nothing was probed, started or signalled." \
+        "bash $(printf '%q' "${_SELF_PATH}") --kanban-root $(printf '%q' "${HOME:-/home/op}/pgai_agent_kanban") ${_SUBCOMMAND}"
+    # CENSUS-ANCHOR: api-server-kanban-root-missing-01
+    exit 1
+fi
+
+# --- The python3 check, on its own ahead of the port lookup: a python3 older than
+#     3.12 gets the guard's python_version_guard.too_old refusal as the only
+#     error, never the api-server.port.unresolved refusal below. ---
+if ! pp_python_check pgai_agent_kanban.api.config; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the port lookup runs in package
+    # Python this python3 cannot run; the guard printed its dual-channel
+    # refusal and nothing was created, probed, started or signalled.
+    # CENSUS-ANCHOR: api-server-python-too-old-01
+    exit 1
+fi
+
 # Absolutize the winning root so paths derived from it are never relative.
 _KANBAN_ROOT="$(realpath "${_KANBAN_ROOT}")"
 export PGAI_AGENT_KANBAN_ROOT_PATH="${_KANBAN_ROOT}"
@@ -573,6 +595,27 @@ _wait_for_port_release() {
 }
 
 # ---------------------------------------------------------------------------
+# Helper: wait for a just-started server <pid> to hold the API port, up to
+# _START_WAIT_SECONDS.  Returns 0 as soon as the port is held, 1 as soon as
+# the process is gone, and 1 at the bound with the process still alive (the
+# caller tells the last two apart with kill -0).
+# ---------------------------------------------------------------------------
+_START_WAIT_SECONDS=15
+_wait_for_start() {
+    local _pid="$1" _i
+    for (( _i = 0; _i < _START_WAIT_SECONDS * 2; _i++ )); do
+        sleep 0.5
+        if _probe_port_pid "${_API_PORT}" &>/dev/null; then
+            return 0
+        fi
+        if ! kill -0 "${_pid}" 2>/dev/null; then
+            return 1
+        fi
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
 # Subcommand: start
 # ---------------------------------------------------------------------------
 _cmd_start() {
@@ -617,15 +660,21 @@ _cmd_start() {
     # quickly with an error (e.g. loopback guard rejection).
     echo "${_new_pid}" > "${_PIDFILE}"
 
-    # Brief pause to let the process start or fail, then verify it is still alive.
-    sleep 1
-    if kill -0 "${_new_pid}" 2>/dev/null; then
+    # Wait for what the server does, not for how long it has lived: the start
+    # worked once the port is held (it was free before the start), and failed
+    # once the process is gone, however long either takes.  A server still
+    # loading its modules is alive but holds no port yet.
+    if _wait_for_start "${_new_pid}"; then
         echo "${_SCRIPT_NAME}: API server started (pid ${_new_pid})"
-    else
-        rm -f "${_PIDFILE}"
-        echo "${_SCRIPT_NAME}: API server failed to start — check ${_LOGFILE}" >&2
-        return 1
+        return 0
     fi
+    if kill -0 "${_new_pid}" 2>/dev/null; then
+        echo "${_SCRIPT_NAME}: API server still starting (pid ${_new_pid}) after ${_START_WAIT_SECONDS}s, port ${_API_PORT} not yet held — check ${_LOGFILE}; run status to see whether it came up"
+        return 0
+    fi
+    rm -f "${_PIDFILE}"
+    echo "${_SCRIPT_NAME}: API server failed to start — check ${_LOGFILE}" >&2
+    return 1
 }
 
 # ---------------------------------------------------------------------------

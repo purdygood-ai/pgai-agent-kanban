@@ -73,9 +73,10 @@
 #       the local branch's commit: the push is skipped. Never asks the
 #       remote under a PGAI_AGENT_ROLE other than cm.
 #   cm_open_rc_resume_mark_pushed
-#       Sets RC_BRANCH_PUSHED=1 after the push, unless this run is a resumed
-#       open and the remote branch existed at run start (it is not this
-#       run's to delete). Always returns 0.
+#       Sets RC_BRANCH_PUSHED=1 just before the push, so a signal while it
+#       runs still has the rollback delete what reached the remote, unless
+#       this run is a resumed open and the remote branch existed at run
+#       start (it is not this run's to delete). Always returns 0.
 #   cm_open_rc_resume_rollback <repo_root> <main_branch>
 #       Called by rollback_on_exit on a failed run. When resuming, prints
 #       what was kept because it existed at run start, and checks out
@@ -86,8 +87,9 @@
 # RC_BRANCH_PUSHED as described above. Uses read_field (common.sh),
 # pp_run_ops (JSON field reads of the per-RC record), the role gates
 # pp_agent_role_may_contact_remote and pp_agent_role_is_non_cm
-# (project_paths.sh, which the caller sources) and
-# SCRIPT_COMMIT_TRAILER_KEY (script_commit_marker.sh). Safe under the
+# (project_paths.sh, which the caller sources),
+# SCRIPT_COMMIT_TRAILER_KEY (script_commit_marker.sh) and git_checkout
+# (git_checkout.sh), both sourced below. Safe under the
 # caller's `set -euo pipefail`; adds no refusal site and no exit.
 
 # Guard against double-sourcing.
@@ -101,6 +103,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # SCRIPT_COMMIT_TRAILER_KEY, which marks the measured-pace refresh commit.
 # shellcheck source=../script_commit_marker.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../script_commit_marker.sh"
+# git_checkout, which returns the dev tree to the main branch: a checkout git
+# made counts as made when only the post-checkout hook failed.
+if ! declare -F git_checkout >/dev/null 2>&1; then
+  # shellcheck source=../git_checkout.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/../git_checkout.sh"
+fi
 
 _OPEN_RC_RESUMING=0             # 1 once cm_open_rc_resume_detect finds a resumable open
 _OPEN_RC_RESUME_LOCAL_SHA=""    # the local RC branch's commit at run start, empty when absent
@@ -234,7 +242,7 @@ cm_open_rc_resume_rollback() {
     echo "  Kept, because they existed at run start: ${joined%, }." >&2
   fi
   if [[ $_OPEN_RC_RESUME_CHECKED_OUT -eq 1 ]]; then
-    if git -C "$repo_root" checkout "$main_branch" >/dev/null 2>&1; then
+    if git_checkout --silent "$repo_root" "$main_branch"; then
       echo "  Rolled back: dev tree returned to $main_branch." >&2
     else
       echo "  WARNING: could not check out $main_branch in $repo_root. Needs Human: yes" >&2

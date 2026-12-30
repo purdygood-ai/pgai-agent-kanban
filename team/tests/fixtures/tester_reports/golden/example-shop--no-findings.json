@@ -1,0 +1,11 @@
+{
+  "recommendation": "pass",
+  "systemic_risk": "low",
+  "summary": null,
+  "findings": [],
+  "raw": {
+    "recommendation": "PASS",
+    "systemic_risk": "Low"
+  },
+  "integration_tests": null
+}

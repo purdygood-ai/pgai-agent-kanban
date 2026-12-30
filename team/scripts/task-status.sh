@@ -26,7 +26,7 @@
 #
 #   task-status.sh render <path/to/status.md> [--section <heading> --body <text>]... \
 #       [--skip-missing] [--insert-after <heading>]... [--wake-note <text>] \
-#       [--collapse-blank-lines]
+#       [--wake-note-replaces <text>] [--collapse-blank-lines]
 #
 # <STATE> must be one of: BACKLOG|WAITING|WORKING|BLOCKED|DONE|WONT-DO
 # (see team/scripts/lib/validate_state.sh for the sibling bash validator of
@@ -60,7 +60,7 @@
 # Either flag on a state other than BLOCKED, an unknown code, or an unknown,
 # repeated, missing or malformed action argument is refused dual-channel and
 # nothing is written. A --state DONE or WONT-DO write removes the record.
-# A task whose role is not CODER, WRITER, TESTER, CM or PM gets its state
+# A task whose role is not CODER, WRITER, TESTER, CM, PM or PO gets its state
 # written, with a warning on stderr and no record.
 #
 # --read-state is the read-only form: it prints the file's ## State value,
@@ -91,7 +91,9 @@
 # --wake-note <text> appends <text> to ## Summary as a "[wake] <text>" line
 # below what the section holds -- the note every wake requeue leaves, so the
 # agent's own Summary is kept; past a fixed size the oldest [wake] notes are
-# dropped first, never the agent's text. Both report a
+# dropped first, never the agent's text; --wake-note-replaces <text> first
+# drops every earlier "[wake] <text>..." line, so a repeated note is held
+# once. Both report a
 # failure as one plain stderr line with exit 1 rather than a dual-channel
 # refusal; render's missing-section line is "Could not update ## <heading>
 # block".

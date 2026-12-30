@@ -30,7 +30,11 @@ stderr and exits 1 unless noted)
 3. The version is ``vX.Y.Z``.
 4. A HALT file is in place: ``<root>/HALT`` (global) or
    ``<root>/projects/<name>/HALT``.
-5. The project directory exists.
+5. The project directory exists. Every refusal up to here is decided
+   before any git command runs. Only then does an unwind that holds the
+   release lock set aside the ignored files the RC branch and main track a
+   file in the place of (:func:`~pgai_agent_kanban.cm.ignored_files.kept_through_release`),
+   settled when the unwind ends.
 6. The version is not a tag in the repository (shipped releases are never
    unwound).
 7. ``release-state.md`` exists, can be read and is not empty (an unreadable
@@ -38,9 +42,9 @@ stderr and exits 1 unless noted)
    ``unwind_rc.state_empty``), its Active RC is not ``none``, and it is the
    version being unwound. ``force=True`` bypasses this last comparison and
    nothing else.
-8. Every state input the plan reads -- task READMEs, queue files, the
-   requirements file, the tasks directory -- that exists can
-   be read; one that cannot refuses dual-channel
+8. Every state input the plan reads -- task READMEs and status files,
+   queue files, the requirements file, the tasks directory -- that exists
+   can be read; one that cannot refuses dual-channel
    (``unwind_rc.state_unreadable``) before anything is changed, rather than
    reading as empty and being skipped.
 
@@ -53,24 +57,47 @@ let a scripted caller run with the one flag. The REST route never does.
 What an unwind does (steps a-l)
 -------------------------------
 a. Backup: ``tasks/queues/``, ``requirements/``, ``priority/``,
-   ``release-state.md``, ``release-state/`` and every task folder whose
-   README names the version are copied to
+   ``release-state.md``, ``release-state/`` and every task folder of the
+   version (one whose README ``## Release Version`` is the version, read by
+   :func:`pgai_agent_kanban.cm.release_version.task_release_version`;
+   whatever else a README mentions does not count) are copied to
    ``<temp root>/unwind-rc-<version>-backup-<timestamp>/`` before anything
-   changes. A failed copy stops the unwind (exit 2).
-c. Git: check out ``<prefix>main``, delete ``<prefix>rc/<version>`` locally
-   (``git branch -D``) and -- for a project that pushes -- on the project's
-   remote (``git push <remote> --delete``) when it exists there, then
-   force-delete (``git branch -D``, local only) each RC task's feature
-   branch: ``<prefix>feature/<task id>``, and the legacy unprefixed
-   ``feature/CLAUDE-<task id>`` shape. A failing checkout or RC branch
-   delete stops the unwind (exit 2); a task branch that cannot be deleted is
-   a warning.
-d. Every task folder naming the version gets ``## State`` WONT-DO and a
+   changes. A failed copy stops the unwind (exit 2). The end of the backup
+   step and the closing summary print the command that restores it into
+   the project's own folder, ``cp -a <backup>/. <root>/projects/<name>/``,
+   both paths shell-quoted.
+c. Git: take the uncommitted squash of ``<prefix>rc/<version>`` a killed
+   ``release.sh`` staged on main off it, before any checkout
+   (:func:`pgai_agent_kanban.cm.cancel.take_uncommitted_squash_off_main`:
+   a staged file exactly the RC branch's goes back, named in one line; one
+   changed since stays, named in one WARNING), check out ``<prefix>main``
+   and take an unfinished release of the version off it (:func:`pgai_agent_kanban.cm.cancel.find_unfinished_release`:
+   the release commits a killed ``release.sh`` left on main go with ``git
+   reset --keep``, one line naming the old and the new commit, or one
+   WARNING when they cannot be told from other work); remove each linked
+   worktree checked out on ``<prefix>rc/<version>`` (``git worktree remove
+   --force``, one line each; never the main worktree or one on another
+   branch, and uncommitted files there are discarded, not backed up);
+   delete ``<prefix>rc/<version>`` -- for a project that pushes -- on the
+   project's remote (``git push <remote> --delete``) when it exists there,
+   then locally (``git branch -D``); then force-delete (``git branch -D``,
+   local only) each RC task's feature branch: ``<prefix>feature/<task
+   id>``, and the legacy unprefixed ``feature/CLAUDE-<task id>`` shape. A
+   failing checkout, a worktree git will not remove
+   (``unwind_rc.worktree_remove_failed``, before any branch is deleted) or a
+   failing RC branch delete stops the unwind (exit 2); a remote that
+   refuses the delete leaves the local branch in place, so a re-run
+   finishes the unwind. A task branch that cannot be deleted is a warning.
+d. Every task folder of the version gets ``## State`` WONT-DO and a
    ``## Cancellation Note (<timestamp>)`` section, through
    :mod:`pgai_agent_kanban.task_status`; a folder that already carries a
    Cancellation Note is left alone, and a status.md with no ``## State`` is
-   left alone with a warning.
-e. Their queue lines in the seven backlogs are set to ``[x]`` through
+   left alone with a warning. The plan lists the folders by the same tests:
+   the unfinished and the finished ones it changes (the finished with the
+   state they have now), the count already cancelled, and the ones it
+   skips.
+e. Their queue lines in the seven backlogs (the lines carrying their task
+   ids; the plan lists the open ones) are set to ``[x]`` through
    :func:`pgai_agent_kanban.ops.write.set_marker`.
 f. The version's requirements file is renamed
    ``<name>.SUPERSEDED-on-cancel-<timestamp>.md`` (``git mv`` when tracked)
@@ -114,7 +141,13 @@ make a project pushable.
 - ``push``: a resolved project whose ``push_to_remote`` is absent, blank,
   ``true`` or anything but ``false`` -- the default is unchanged. The plan
   checks the remote for the RC branch (``git ls-remote``) and step c deletes it
-  there when it exists. Nothing extra is narrated.
+  there when it exists. Nothing extra is narrated. A remote that does not
+  answer (``git ls-remote --exit-code`` exits with anything but 0 or 2, read
+  by :func:`pgai_agent_kanban.cm.cancel.remote_listing_answer`) is never read
+  as one without the branch: the plan refuses before anything is changed,
+  also under ``--dry-run`` (``unwind_rc.remote_unanswered``, dual-channel,
+  exit 1), and step c, asking again, stops with both branches kept (exit 2).
+  A dev tree with no remote of that name has no branch there to delete.
 - ``no-push``: a resolved project with ``push_to_remote = false``. Narrated
   ``[unwind-rc] Push policy: push_to_remote=false — skipping <remote>
   operations. Local cleanup only.``; the plan lists the remote branch as
@@ -166,6 +199,7 @@ only when stdin is a terminal).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import fnmatch
@@ -184,12 +218,15 @@ from pgai_agent_kanban import task_status
 from pgai_agent_kanban.cm import cancel as _cancel
 from pgai_agent_kanban.cm import write_rc_state
 from pgai_agent_kanban.cm.read_state_field import read_state_field
+from pgai_agent_kanban.cm.ignored_files import kept_through_release
+from pgai_agent_kanban.cm.release_lock import held_release_lock
+from pgai_agent_kanban.cm.release_version import task_release_version
 from pgai_agent_kanban.lib import md_fields
 from pgai_agent_kanban.lib import push_decision as _push_decision
 from pgai_agent_kanban.lib import temp_root as _temp_root_resolver
 from pgai_agent_kanban.lib.atomic_write import atomic_write
 from pgai_agent_kanban.lib.dev_tree import global_dev_tree, project_dev_tree
-from pgai_agent_kanban.lib.error_contract import format_error_contract
+from pgai_agent_kanban.lib.error_contract import format_error_contract, record_refusal_text
 from pgai_agent_kanban.lib.stdio import write_stderr as _write_stderr
 from pgai_agent_kanban.lib.stdio import write_stdout as _write_stdout
 from pgai_agent_kanban.ops import resolve as ops_resolve
@@ -203,6 +240,7 @@ from pgai_agent_kanban.overwatch.halt_provenance import (
     unhalt_command,
     unhalt_global_command,
 )
+from pgai_agent_kanban.overwatch.worktree_residue import list_worktrees
 
 __all__ = [
     "CLI_VERBS",
@@ -235,9 +273,13 @@ _FINISHED_STATES = ("DONE", "WONT-DO")
 _RULE = "=" * 60
 _THIN_RULE = "-" * 60
 _QUEUE_NAMES = ("coder", "cm", "pm", "tester", "writer", "bug", "priority")
-# A queue line the plan lists as open: one starting "[ ]", or one carrying a
-# [W], [A] or [B] marker anywhere.
-_OPEN_QUEUE_LINE_RE = re.compile(r"^\[ \]|\[W\]|\[A\]|\[B\]")
+# A queue line the plan lists as open: a list item (optionally indented, any
+# whitespace around the dash) whose marker is [ ], [W], [A] or [B], or the
+# "[]" alias of [ ].
+_OPEN_QUEUE_LINE_RE = re.compile(r"^[ \t]*-[ \t]*\[[ WAB]?\]")
+# The task id a queue line carries: the first word after its marker, matched
+# as ops.write.set_marker matches an entry (list dash, bracket, whitespace).
+_QUEUE_LINE_KEY_RE = re.compile(r"^[ \t]*-[ \t]*\[[^\]\n]*\][ \t]+(\S+)")
 _CANCELLATION_NOTE_RE = re.compile(r"^## Cancellation Note", re.M)
 # Task branches step c deletes: the project's naming, <prefix>feature/<task id>,
 # and the legacy unprefixed shape, feature/<task id> for a CLAUDE- task id.
@@ -440,10 +482,13 @@ def _git(repo: str, *args: str, merge_stderr: bool = False) -> subprocess.Comple
     """Run ``git -C <repo> <args>`` with its output captured as text.
 
     *merge_stderr* sends stderr into stdout (the script's ``2>&1``). A
-    missing git binary reads as the shell's exit 127.
+    missing git binary reads as the shell's exit 127. A ``git checkout``
+    passes :func:`pgai_agent_kanban.cm.cancel.checkout_result`, so a checkout
+    git made reads as made when only the repository's post-checkout hook
+    failed.
     """
     try:
-        return subprocess.run(
+        done = subprocess.run(
             ["git", "-C", repo, *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
@@ -454,15 +499,67 @@ def _git(repo: str, *args: str, merge_stderr: bool = False) -> subprocess.Comple
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(["git", *args], 127, "", "git: command not found\n")
+    return _cancel.checkout_result(repo, list(args), done)
 
 
 def _local_branch_exists(repo: str, branch: str) -> bool:
     return _git(repo, "rev-parse", "--verify", f"refs/heads/{branch}").returncode == 0
 
 
+class _RemoteUnanswered(Exception):
+    """The remote was asked whether it has the RC branch and did not answer."""
+
+    def __init__(self, line: str, remote: str, branch: str) -> None:
+        super().__init__(line)
+        self.line = line
+        self.remote = remote
+        self.branch = branch
+
+
 def _remote_branch_exists(repo: str, remote: str, branch: str) -> bool:
-    """Ask *remote* for *branch*; callers reach this only when ``_origin_skip_reason`` returned ``""``."""
-    return _git(repo, "ls-remote", "--exit-code", "--heads", remote, branch).returncode == 0
+    """Ask *remote* for *branch*; callers reach this only when ``_origin_skip_reason`` returned ``""``.
+
+    The answer is read by :func:`pgai_agent_kanban.cm.cancel.remote_listing_answer`.
+    A dev tree with no remote of that name (``git remote get-url`` fails)
+    has no branch there to delete, so its failed question reads as False.
+
+    Raises:
+        _RemoteUnanswered: *remote* is configured but did not answer, so
+            whether it holds *branch* is unknown.
+    """
+    listed = _git(repo, "ls-remote", "--exit-code", "--heads", remote, branch)
+    answer = _cancel.remote_listing_answer(listed)
+    if answer is not None:
+        return answer
+    if _git(repo, "remote", "get-url", remote).returncode != 0:
+        return False
+    raise _RemoteUnanswered(_cancel.remote_unanswered_line(listed, remote, branch), remote, branch)
+
+
+def _remote_unanswered_refusal(
+    ctx: OpsContext, name: str, version: str, repo: str, exc: _RemoteUnanswered, changed: str, exit_code: int
+) -> UnwindRcError:
+    """The refusal for a remote that did not answer whether it has the RC branch; *changed* says what was done."""
+    remote_check = f"git -C {shlex.quote(repo)} ls-remote --heads {shlex.quote(exc.remote)} {shlex.quote(exc.branch)}"
+    dry_run = installed_script_command(ctx.kanban_root, _SCRIPT, "--project", name, "--key", version, "--dry-run")
+    # BLOCK-WORTHY (docs/blocking-site-census.md): verification unable to
+    # run. A remote that did not answer may still hold the RC branch; going
+    # on as if it did not would clear Active RC and leave the branch there,
+    # so the version could not be opened again. Stopped before any branch
+    # is deleted or release-state.md is reset.
+    # CENSUS-ANCHOR: unwind-remote-unanswered-01
+    return UnwindRcError(
+        "unwind_rc.remote_unanswered",
+        f"ERROR: {exc.line}; {changed}\n"
+        + format_error_contract(
+            "unwind_rc.remote_unanswered",
+            f"unwind-rc of {version} in project {name} stopped: {exc.line}, and a remote that did not answer "
+            f"may still hold the branch; {changed} Run the unwind again once the remote answers.",
+            f"{remote_check} && {dry_run}",
+        )
+        + "\n",
+        exit_code=exit_code,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -475,12 +572,20 @@ class _Inventory:
     """Everything the plan lists and the steps act on."""
 
     tasks_all: list[str]
+    # Step d's verdict on each task folder, by the tests the step makes (_task_disposition):
+    # unfinished tasks it sets to WONT-DO, finished ones it sets to WONT-DO with the state they
+    # have now, the count it skips as already cancelled, and the folders it leaves as they are.
     tasks_active: list[str]
+    tasks_finished: list[tuple[str, str]]
+    tasks_cancelled: int
+    tasks_skipped: list[tuple[str, str]]
     queue_files: list[pathlib.Path]
     queue_entries: list[str]
     requirements_file: str
     rc_local: bool
     rc_remote: bool
+    # Linked worktrees checked out on the RC branch, which step c removes before it deletes the branch.
+    pinned_worktrees: list[str]
     # Why the remote was not checked ("" when it was): see _origin_skip_reason.
     origin_skip: str
     # The project's remote (git_remote_name, origin when absent or blank).
@@ -490,11 +595,9 @@ class _Inventory:
     discovery_files: list[str]
     rc_json: pathlib.Path
     rc_json_outcome: str | None
-
-
-def _version_pattern(version: str) -> re.Pattern[str]:
-    """*version* as a search pattern, ``.`` matching any character (a grep pattern)."""
-    return re.compile(version)
+    # The commits an unfinished release of the version left on main, which
+    # step c takes off before it deletes the RC branch (None: no such release).
+    unfinished: _cancel.UnfinishedRelease | None = None
 
 
 def _grep_literal(text: str) -> str:
@@ -596,38 +699,83 @@ def _rc_json_outcome(path: pathlib.Path) -> str | None:
         return "(unreadable)"
 
 
+def _task_version(readme: pathlib.Path) -> str:
+    """The release version *readme*'s ``## Release Version`` names (``""`` when none).
+
+    Read through :func:`task_release_version`, the reader the release close
+    uses, which reads a byte that is not UTF-8 as U+FFFD.
+    """
+    return task_release_version(readme)
+
+
+def _task_disposition(status: pathlib.Path) -> tuple[str, str]:
+    """How step d treats the task folder whose status file is *status*, by the tests it makes.
+
+    ``("change", <state now>)`` for a folder step d sets to WONT-DO;
+    ``("cancelled", "")`` for one that already carries a Cancellation Note,
+    which it skips; ``("skip", <reason>)`` for one it leaves as it is: no
+    status.md, or a status.md with no ``## State`` heading.
+    """
+    if not status.is_file():
+        return "skip", "no status.md"
+    text = _read_state_text(status)
+    if _CANCELLATION_NOTE_RE.search(text):
+        return "cancelled", ""
+    try:
+        task_status.replace_section(text, "State", "WONT-DO")
+    except task_status.TaskStatusError:
+        return "skip", "no ## State heading"
+    return "change", task_status.read_state(status)
+
+
 def _inventory(
     ctx: OpsContext, project: str, version: str, repo: str, rc_branch: str, origin_skip: str, remote: str
 ) -> _Inventory:
     """Collect what the unwind will touch, without changing anything.
 
+    The tasks are those whose README ``## Release Version`` is *version*
+    (:func:`_task_version`), whatever else a README mentions; the queue
+    entries are the open lines carrying one of those task ids.
+
     *remote* is asked about the RC branch (``git ls-remote``) only when
     *origin_skip* is empty, i.e. the project pushes; otherwise ``rc_remote``
     is False and no remote is contacted.
     """
-    pattern = _version_pattern(version)
     tasks_dir = ctx.tasks_dir(project)
     tasks_all: list[str] = []
     tasks_active: list[str] = []
+    tasks_finished: list[tuple[str, str]] = []
+    tasks_cancelled = 0
+    tasks_skipped: list[tuple[str, str]] = []
     for name in _sorted_entries(tasks_dir):
         folder = tasks_dir / name
         readme = folder / "README.md"
         if not folder.is_dir() or not readme.is_file():
             continue
-        if not pattern.search(_read_state_text(readme)):
+        # The read refuses an unreadable README before the field is taken from it.
+        _read_state_text(readme)
+        if _task_version(readme) != version:
             continue
         tasks_all.append(name)
-        status = folder / "status.md"
-        if status.is_file() and task_status.read_state(status) not in _FINISHED_STATES:
+        kind, detail = _task_disposition(folder / "status.md")
+        if kind == "cancelled":
+            tasks_cancelled += 1
+        elif kind == "skip":
+            tasks_skipped.append((name, detail))
+        elif detail in _FINISHED_STATES:
+            tasks_finished.append((name, detail))
+        else:
             tasks_active.append(name)
 
     queue_files = [ctx.queue_path(project, agent) for agent in _QUEUE_NAMES]
     queue_entries: list[str] = []
+    selected = set(tasks_all)
     for queue in queue_files:
         if not queue.is_file():
             continue
         for line in _terminated_lines(_read_state_text(queue)):
-            if _OPEN_QUEUE_LINE_RE.search(line) and pattern.search(line):
+            key = _QUEUE_LINE_KEY_RE.match(line)
+            if _OPEN_QUEUE_LINE_RE.search(line) and key and key.group(1) in selected:
                 queue_entries.append(f"{queue.name}: {line}")
 
     requirements_file = ""
@@ -641,16 +789,21 @@ def _inventory(
                 break
 
     requirements_text = _read_state_text(requirements_file) if requirements_file else ""
+    rc_local = _local_branch_exists(repo, rc_branch)
     discovery_dir = ctx.project_root(project) / ".discovery-state"
     rc_json = ctx.project_root(project) / "release-state" / f"{version}.json"
     return _Inventory(
         tasks_all=tasks_all,
         tasks_active=tasks_active,
+        tasks_finished=tasks_finished,
+        tasks_cancelled=tasks_cancelled,
+        tasks_skipped=tasks_skipped,
         queue_files=queue_files,
         queue_entries=queue_entries,
         requirements_file=requirements_file,
-        rc_local=_local_branch_exists(repo, rc_branch),
+        rc_local=rc_local,
         rc_remote=False if origin_skip else _remote_branch_exists(repo, remote, rc_branch),
+        pinned_worktrees=_cancel.pinned_worktrees(repo, rc_branch) if rc_local else [],
         origin_skip=origin_skip,
         remote=remote,
         priority_to_flip=_bundled_ids_to_flip(ctx.queue_path(project, "priority"), requirements_text, "PRIORITY"),
@@ -712,17 +865,17 @@ def unwind_rc(
 
     Raises:
         UnwindRcError: a check refused, the prompt was declined or
-            unanswered (exit 1), or a step failed after the backup (exit 2).
+            unanswered (exit 1), another command still held the project's
+            release lock after the wait (``unwind_rc.release_lock_busy``,
+            exit 1), or a step failed after the backup (exit 2).
+
+    A dry run takes no lock. Otherwise the question, when one is asked, is
+    asked without the project's release lock
+    (:mod:`pgai_agent_kanban.cm.release_lock`); the lock is then taken and
+    the plan read and printed again before anything is changed.
     """
     say_raw = out or _write_stdout
     warn_raw = err or _write_stderr
-
-    def say(line: str = "") -> None:
-        say_raw(line + "\n")
-
-    def warn(line: str) -> None:
-        warn_raw(line + "\n")
-
     answered = confirm or (force and force_answers_prompt)
     if not dry_run and not answered and prompt is None:
         # BLOCK-WORTHY (docs/blocking-site-census.md): an approval by design.
@@ -741,6 +894,84 @@ def unwind_rc(
             + "\n",
         )
 
+    def body(
+        ask: Prompt | None, *, replan: bool = False, guard: contextlib.ExitStack | None = None
+    ) -> UnwindOutcome | None:
+        return _unwind_rc(
+            ctx,
+            project,
+            version,
+            dry_run=dry_run,
+            confirm=confirm,
+            force=force,
+            ask=ask,
+            replan=replan,
+            guard=guard,
+            repo_root=repo_root,
+            temp_root=temp_root,
+            say_raw=say_raw,
+            warn_raw=warn_raw,
+        )
+
+    if dry_run or not answered:
+        planned = body(None if dry_run else prompt)
+        if planned is not None:
+            return planned
+    name = _resolve_project(ctx, project)
+    rerun = ["--project", name, "--key", version, "--confirm", *(["--force"] if force else [])]
+    with held_release_lock(
+        ctx,
+        name,
+        command="unwind-rc",
+        verb="unwind_rc",
+        rerun=installed_script_command(ctx.kanban_root, _SCRIPT, *rerun),
+        refusal=UnwindRcError,
+        say=lambda line: say_raw(line + "\n"),
+    ), contextlib.ExitStack() as guard:
+        return body(None, replan=not answered, guard=guard)
+
+
+def _unwind_rc(
+    ctx: OpsContext,
+    project: str,
+    version: str,
+    *,
+    dry_run: bool,
+    confirm: bool,
+    force: bool,
+    ask: Prompt | None,
+    replan: bool,
+    guard: contextlib.ExitStack | None,
+    repo_root: str | None,
+    temp_root: str | None,
+    say_raw: Writer,
+    warn_raw: Writer,
+) -> UnwindOutcome | None:
+    """The unwind itself, from project resolution on (see :func:`unwind_rc`).
+
+    A dry run prints the plan and returns. With *ask*, the plan is printed
+    and the question asked, and the call returns None once it is answered
+    yes, having changed nothing. Otherwise the unwind proceeds unasked; the
+    caller holds the project's release lock. With *replan* (the question was
+    answered in an earlier call) the plan is read again but not printed
+    again; a refusal it reaches is still raised. With *guard*, the
+    ignored-file guard is entered on it once the checks that need no git
+    have passed, just before the first git command, and is settled when the
+    caller closes *guard*.
+    """
+    quiet = replan
+
+    def say(line: str = "") -> None:
+        if not quiet:
+            say_raw(line + "\n")
+
+    def warn(line: str) -> None:
+        warn_raw(line + "\n")
+
+    def warn_text(text: str) -> None:
+        if not quiet:
+            warn_raw(text)
+
     name = _resolve_project(ctx, project)
     # Decided before the repository is resolved, so an unresolved project's
     # skip line is printed even when a check below refuses.
@@ -756,7 +987,11 @@ def unwind_rc(
     release_state = ctx.release_state_path(name)
     tmp_root = temp_root or _temp_root(ctx)
 
-    _preflight(ctx, name, version, repo_root, release_tag, force)
+    _preflight(ctx, name, version)
+    if guard is not None:
+        # Entered only now, so every refusal above starts no process and copies nothing.
+        guard.enter_context(kept_through_release(lambda: (repo_root, prefix), version, say_raw, warn_raw))
+    _preflight_repository(ctx, name, version, repo_root, release_tag)
     try:
         state_text = _read_state_text(release_state)
     except _UnreadableState as exc:
@@ -801,7 +1036,7 @@ def unwind_rc(
                 "  Only the active RC can be unwound without --force.\n"
                 "  Use --force to override this check (e.g. partial-unwind recovery).\n",
             )
-        warn_raw(
+        warn_text(
             "WARNING: Active RC mismatch (--force bypassing check).\n"
             f"  Active RC: {active}\n"
             f"  Requested: {version}\n\n"
@@ -813,6 +1048,12 @@ def unwind_rc(
         inv = _inventory(ctx, name, version, repo_root, rc_branch, origin_skip, remote)
     except _UnreadableState as exc:
         raise _unreadable_state_refusal(ctx, name, version, exc) from exc
+    except _RemoteUnanswered as exc:
+        raise _remote_unanswered_refusal(
+            ctx, name, version, repo_root, exc, "nothing was changed.", EXIT_REFUSED
+        ) from exc
+    if inv.rc_local:
+        inv.unfinished = _cancel.find_unfinished_release(repo_root, version, main_branch, rc_branch, release_tag, remote)
     ts = _local_now()
     halt_scope = "global" if (ctx.kanban_root / "HALT").is_file() else "per-project"
     _print_plan(
@@ -834,11 +1075,11 @@ def unwind_rc(
         say("Dry run complete.  No changes were made.")
         return UnwindOutcome(name, rc_branch, "planned")
 
-    if not answered:
+    if ask is not None:
         say("This will permanently modify state across all stores listed above.")
         say("There is NO undo except the backup created in step (a).")
         say()
-        answer = prompt(f"Proceed with unwind of {rc_branch}? Type 'yes' to continue: ")
+        answer = ask(f"Proceed with unwind of {rc_branch}? Type 'yes' to continue: ")
         if answer is None:
             raise UnwindRcError("unwind_rc.declined", "")
         if answer.strip(" \t\n") != "yes":
@@ -846,9 +1087,11 @@ def unwind_rc(
             say("Unwind aborted. No changes were made.")
             raise UnwindRcError("unwind_rc.declined", "")
         say()
+        return None
+    quiet = False
 
     backup_dir = _step_backup(say, ctx, name, version, tmp_root, inv)
-    _step_git(say, warn, name, repo_root, main_branch, rc_branch, inv, prefix)
+    _step_git(say, warn, ctx, name, version, repo_root, main_branch, rc_branch, inv, prefix)
     cancelled = _step_tasks(say, warn_raw, ctx, name, version, ts, inv)
     _step_queues(say, inv)
     superseded = _step_requirements(say_raw, warn_raw, ctx, name, version, ts, inv)
@@ -863,7 +1106,7 @@ def unwind_rc(
     say("  unwind-rc.sh complete — all steps (a-l) finished.")
     say(f"  RC {version} has been fully unwound.")
     say(f"  Backup is at: {backup_dir}")
-    say(f"  (To restore: cp -a {backup_dir}/. {os.path.dirname(str(project_root))}/)")
+    say(f"  (To restore: cp -a {shlex.quote(backup_dir + '/.')} {shlex.quote(str(project_root) + '/')})")
     say(_RULE)
     say()
     return UnwindOutcome(name, rc_branch, "unwound", backup_dir, tuple(cancelled))
@@ -894,8 +1137,8 @@ def _unreadable_state_refusal(ctx: OpsContext, name: str, version: str, exc: _Un
     )
 
 
-def _preflight(ctx: OpsContext, name: str, version: str, repo: str, release_tag: str, force: bool) -> None:
-    """Checks 3-6 and the release-state.md presence check, in the script's order."""
+def _preflight(ctx: OpsContext, name: str, version: str) -> None:
+    """Checks 3-5, in the script's order; none of them runs git."""
     if not _VERSION_RE.match(version):
         # BLOCK-WORTHY (docs/blocking-site-census.md): a malformed version
         # names no RC; refused before any git or file work.
@@ -931,6 +1174,10 @@ def _preflight(ctx: OpsContext, name: str, version: str, repo: str, release_tag:
             f"ERROR: project directory not found: {project_root}\n"
             f"  Project '{name}' does not exist under projects/.\n",
         )
+
+
+def _preflight_repository(ctx: OpsContext, name: str, version: str, repo: str, release_tag: str) -> None:
+    """Check 6 and the release-state.md presence check, in the script's order."""
     if _git(repo, "rev-parse", "--verify", f"refs/tags/{release_tag}").returncode == 0:
         listed = _git(repo, "rev-list", "-n1", release_tag)
         commit = listed.stdout.rstrip("\n") if listed.returncode == 0 else "<unknown>"
@@ -991,6 +1238,10 @@ def _print_plan(say: Callable[..., None], inv: _Inventory, **kw) -> None:
 
     rc_branch = kw["rc_branch"]
     say("  c. Git unwind")
+    if inv.unfinished is not None and inv.unfinished.resettable:
+        say(f"     - {_cancel.unfinished_release_plan_line(inv.unfinished)}")
+    for path in inv.pinned_worktrees:
+        say(f"     - Remove worktree:      {path}  (checked out on {rc_branch})")
     say(f"     - Delete local branch:  {rc_branch}  " + ("[EXISTS]" if inv.rc_local else "[not found — skip]"))
     if inv.origin_skip:
         remote_state = f"[skipped — {inv.origin_skip}]"
@@ -1006,8 +1257,16 @@ def _print_plan(say: Callable[..., None], inv: _Inventory, **kw) -> None:
             say(f"     - {task}")
     else:
         say(f"     No active task folders referencing {version} found.")
-    if len(inv.tasks_all) > len(inv.tasks_active):
-        say(f"     ({len(inv.tasks_all) - len(inv.tasks_active)} task(s) already in DONE/WONT-DO — no change)")
+    if inv.tasks_finished:
+        say(f"     {len(inv.tasks_finished)} finished task(s) will be marked WONT-DO:")
+        for task, state in inv.tasks_finished:
+            say(f"     - {task}  (now {state})")
+    if inv.tasks_cancelled:
+        say(f"     ({inv.tasks_cancelled} task(s) already cancelled — no change)")
+    if inv.tasks_skipped:
+        say(f"     {len(inv.tasks_skipped)} task(s) skipped, left as they are:")
+        for task, reason in inv.tasks_skipped:
+            say(f"     - {task}  ({reason})")
     say()
 
     say("  e. Queue entries -> [x]")
@@ -1121,7 +1380,7 @@ def _step_backup(
     for task in inv.tasks_all:
         _backup(tasks_dir / task, f"tasks/{task}")
     say(f"  Backup complete: {backup_dir}")
-    say(f"  (To restore: cp -a {backup_dir}/. <project-root>/)")
+    say(f"  (To restore: cp -a {shlex.quote(backup_dir + '/.')} {shlex.quote(str(ctx.project_root(name)) + '/')})")
     say()
     return backup_dir
 
@@ -1129,14 +1388,28 @@ def _step_backup(
 def _step_git(
     say: Callable[..., None],
     warn: Callable[[str], None],
+    ctx: OpsContext,
     name: str,
+    version: str,
     repo: str,
     main_branch: str,
     rc_branch: str,
     inv: _Inventory,
     prefix: str,
 ) -> None:
-    """Step c: leave the RC branch, delete it locally and on the remote, delete orphan task branches.
+    """Step c: leave the RC branch, delete it on the remote then locally, delete orphan task branches.
+
+    The uncommitted squash of the RC on main is taken off before the
+    checkout of main, which would delete git's squash message
+    (:func:`pgai_agent_kanban.cm.cancel.take_uncommitted_squash_off_main`).
+
+    An unfinished release of the version on main (``inv.unfinished``) is
+    taken off it first, while the RC branch is still there to compare
+    against (:func:`pgai_agent_kanban.cm.cancel.take_unfinished_release_off_main`).
+
+    Each linked worktree checked out on the RC branch (``inv.pinned_worktrees``)
+    is removed first, one line each, so git lets the branch go; one that
+    cannot be removed stops the unwind before any branch is deleted.
 
     An orphan task branch is a local branch named for one of the RC's tasks
     (``inv.tasks_all``) under ``_task_branch_names``; it is force-deleted
@@ -1147,6 +1420,10 @@ def _step_git(
     and no remote is contacted.
     """
     say("--- Step c: Git unwind ---")
+    # Before the checkout, which deletes git's squash message even when the
+    # branch stays the same: the message is how the squash is told apart.
+    squash = _cancel.find_uncommitted_squash(repo, main_branch, rc_branch) if inv.rc_local else None
+    _cancel.take_uncommitted_squash_off_main(squash, say, warn)
     say(f"  Checking out {main_branch} ...")
     done = _git(repo, "checkout", main_branch, merge_stderr=True)
     say_text(say, done.stdout)
@@ -1156,6 +1433,36 @@ def _step_git(
             f"ERROR: could not checkout {main_branch} in {repo}\n",
             exit_code=EXIT_PARTIAL,
         )
+
+    _cancel.take_unfinished_release_off_main(repo, inv.unfinished, say, warn)
+
+    if inv.pinned_worktrees:
+        say(f"  Removing worktrees checked out on {rc_branch} ...")
+        for path in inv.pinned_worktrees:
+            _remove_pinned_worktree(say, ctx, name, version, repo, path)
+
+    # The remote branch goes first: a delete the remote refuses stops the
+    # unwind with the local branch, which every later decision reads, still
+    # in place, so a re-run finishes it.
+    remote = inv.remote
+    if inv.origin_skip:
+        say(
+            f"  [{inv.origin_skip}] skipping {remote} push for {name}: "
+            f"git push {remote} --delete {rc_branch} (Step c)"
+        )
+    elif _remote_still_has(ctx, name, version, repo, remote, rc_branch):
+        say(f"  Deleting remote branch: {remote}/{rc_branch}")
+        done = _git(repo, "push", remote, "--delete", rc_branch, merge_stderr=True)
+        say_text(say, done.stdout)
+        if done.returncode != 0:
+            raise UnwindRcError(
+                "unwind_rc.git_failed",
+                f"ERROR: failed to delete remote branch {remote}/{rc_branch}\n",
+                exit_code=EXIT_PARTIAL,
+            )
+        say(f"  Remote branch {remote}/{rc_branch} deleted.")
+    else:
+        say(f"  Remote branch {remote}/{rc_branch} not found — skipping.")
 
     if _local_branch_exists(repo, rc_branch):
         say(f"  Deleting local branch: {rc_branch}")
@@ -1170,26 +1477,6 @@ def _step_git(
         say(f"  Local branch {rc_branch} deleted.")
     else:
         say(f"  Local branch {rc_branch} not found — skipping.")
-
-    remote = inv.remote
-    if inv.origin_skip:
-        say(
-            f"  [{inv.origin_skip}] skipping {remote} push for {name}: "
-            f"git push {remote} --delete {rc_branch} (Step c)"
-        )
-    elif _remote_branch_exists(repo, remote, rc_branch):
-        say(f"  Deleting remote branch: {remote}/{rc_branch}")
-        done = _git(repo, "push", remote, "--delete", rc_branch, merge_stderr=True)
-        say_text(say, done.stdout)
-        if done.returncode != 0:
-            raise UnwindRcError(
-                "unwind_rc.git_failed",
-                f"ERROR: failed to delete remote branch {remote}/{rc_branch}\n",
-                exit_code=EXIT_PARTIAL,
-            )
-        say(f"  Remote branch {remote}/{rc_branch} deleted.")
-    else:
-        say(f"  Remote branch {remote}/{rc_branch} not found — skipping.")
 
     say()
     pattern = _task_branch_pattern(prefix)
@@ -1214,6 +1501,42 @@ def _step_git(
     else:
         say(f"  No orphan task branches ({pattern}) found.")
     say()
+
+
+def _remove_pinned_worktree(
+    say: Callable[..., None], ctx: OpsContext, name: str, version: str, repo: str, path: str
+) -> None:
+    """Remove the linked worktree at *path*, which holds the RC branch, narrating one line.
+
+    Raises:
+        UnwindRcError: git would not remove it (a locked worktree); exit 2, no branch deleted yet.
+    """
+    done = _cancel.remove_worktree(repo, path)
+    if done.returncode == 0:
+        say(_cancel.WORKTREE_REMOVED_LINE.format(path=path))
+        return
+    say_text(say, done.stdout + done.stderr)
+    rerun = installed_script_command(ctx.kanban_root, _SCRIPT, "--project", name, "--key", version)
+    target = os.path.realpath(path)
+    locked = any(e.locked and os.path.realpath(e.path) == target for e in list_worktrees(pathlib.Path(repo)) or [])
+    clear = _cancel.clear_worktree_command(repo, path, locked=locked)
+    # BLOCK-WORTHY (docs/blocking-site-census.md): git refuses to delete a
+    # branch a worktree has checked out, so going on would stop at the branch
+    # delete with the RC half unwound. Stopped after the backup and before
+    # any branch is deleted; a re-run starts from the same point.
+    # CENSUS-ANCHOR: unwind-worktree-remove-failed-01
+    raise UnwindRcError(
+        "unwind_rc.worktree_remove_failed",
+        format_error_contract(
+            "unwind_rc.worktree_remove_failed",
+            f"The worktree at {path} is checked out on the RC branch for {version} and "
+            f"'git worktree remove --force' could not remove it (exit {done.returncode}); no branch was "
+            "deleted and release-state.md is unchanged.",
+            f"{clear} && {rerun}",
+        )
+        + "\n",
+        exit_code=EXIT_PARTIAL,
+    )
 
 
 def _task_branch_pattern(prefix: str) -> str:
@@ -1249,6 +1572,18 @@ def say_text(say: Callable[..., None], text: str) -> None:
         say(text[:-1] if text.endswith("\n") else text)
 
 
+def _remote_still_has(ctx: OpsContext, name: str, version: str, repo: str, remote: str, rc_branch: str) -> bool:
+    """Step c's own question to *remote*; one that goes unanswered stops step c with both branches kept."""
+    try:
+        return _remote_branch_exists(repo, remote, rc_branch)
+    except _RemoteUnanswered as exc:
+        changed = (
+            "the backup is taken and the main branch checked out, but the RC branch is kept here and on the "
+            "remote and release-state.md is unchanged, so a run again finishes the unwind."
+        )
+        raise _remote_unanswered_refusal(ctx, name, version, repo, exc, changed, EXIT_PARTIAL) from exc
+
+
 def _step_tasks(
     say: Callable[..., None],
     warn_raw: Writer,
@@ -1258,7 +1593,10 @@ def _step_tasks(
     ts: str,
     inv: _Inventory,
 ) -> list[str]:
-    """Step d: WONT-DO and a Cancellation Note for every task folder naming the version."""
+    """Step d: WONT-DO and a Cancellation Note for every task folder of the version.
+
+    A byte that is not UTF-8 in a status.md is written back as it was.
+    """
     say("--- Step d: Task folder state ---")
     flipped: list[str] = []
     already = missing = 0
@@ -1274,7 +1612,7 @@ def _step_tasks(
             missing += 1
             continue
         try:
-            text = status.read_text(encoding="utf-8")
+            text = status.read_text(encoding="utf-8", errors="surrogateescape")
         except OSError as exc:
             raise UnwindRcError(
                 "unwind_rc.write_failed", f"ERROR: failed to update {status} ({exc})\n", exit_code=EXIT_PARTIAL
@@ -1292,7 +1630,7 @@ def _step_tasks(
             continue
         new_text = task_status.set_or_append_section(new_text, f"Cancellation Note ({ts})", note)
         try:
-            atomic_write(status, new_text, prefix=".unwind_rc_tmp_", preserve_mode=True)
+            atomic_write(status, new_text, prefix=".unwind_rc_tmp_", errors="surrogateescape", preserve_mode=True)
         except OSError as exc:
             raise UnwindRcError(
                 "unwind_rc.write_failed", f"ERROR: failed to update {status} ({exc})\n", exit_code=EXIT_PARTIAL
@@ -1411,7 +1749,7 @@ def _close_superseded(warn_raw: Writer, path: str) -> bool:
     False, leaving it as it was, when it already reads ``wont-do`` or when
     it cannot be rewritten (warned on *warn_raw*).
     """
-    if read_state_field(path, "Status").strip().lower() == _SUPERSEDED_STATUS:
+    if read_state_field(path, "Status", errors="replace").strip().lower() == _SUPERSEDED_STATUS:
         return False
     if not _set_status_line(path, _SUPERSEDED_STATUS):
         warn_raw(f"  WARNING: could not set ## Status to {_SUPERSEDED_STATUS} in {path}\n")
@@ -1425,11 +1763,12 @@ def bundled_items(requirements_text: str, kind: str) -> list[str]:
     Each line of the section contributes its first ``<KIND>-NNNN...`` token,
     with a trailing ``.md`` removed. The section is read by
     :func:`task_status.read_section`: it ends at the next level-2 heading,
-    and a ``###`` subheading stays inside it.
+    a ``###`` subheading stays inside it, and a ``## Bundled Items`` sample
+    inside a closed fenced code block is skipped.
     """
     ids: list[str] = []
     token = re.compile(r"\b(" + kind + r"-\d+[^\s`)\"]*)")
-    body = task_status.read_section(requirements_text, _BUNDLED_ITEMS_HEADING) or ""
+    body = task_status.read_section(requirements_text, _BUNDLED_ITEMS_HEADING, closed_fences=True) or ""
     for line in body.splitlines():
         match = token.search(line)
         if match:
@@ -1487,7 +1826,7 @@ def _step_reopen_bundled(
             if not intake:
                 warn(f"  WARNING: could not find {kind.lower()} file for {ident} — ## Status not reset")
                 continue
-            current = read_state_field(intake, "Status")
+            current = read_state_field(intake, "Status", errors="replace")
             if current == "open":
                 say(f"  {ident} — ## Status already open")
                 already_open += 1
@@ -1517,17 +1856,22 @@ def _set_status_line(path: str, value: str) -> bool:
     """Set the value line of *path*'s ``## Status`` to *value*, keeping every other line.
 
     The rewrite is :func:`md_fields.set_value_line`, committed by an atomic
-    write that keeps the file's mode. Returns False, writing nothing, when
-    the file cannot be read or written or carries no ``## Status`` heading.
+    write that keeps the file's mode; a byte that is not UTF-8 is written
+    back as it was. Returns False, writing nothing, when the file cannot be
+    read or written or carries no ``## Status`` heading.
     """
     try:
-        text = pathlib.Path(path).read_text(encoding="utf-8")
-        if task_status.read_section(text, "Status", end_at_subheading=True) is None:
+        text = pathlib.Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        if task_status.read_section(text, "Status", end_at_subheading=True, closed_fences=True) is None:
             return False
         atomic_write(
-            path, md_fields.set_value_line(text, "Status", value), prefix=".unwind_rc_tmp_", preserve_mode=True
+            path,
+            md_fields.set_value_line(text, "Status", value),
+            prefix=".unwind_rc_tmp_",
+            errors="surrogateescape",
+            preserve_mode=True,
         )
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         return False
     return True
 
@@ -1671,7 +2015,10 @@ def _cli_main(argv: list[str] | None = None) -> int:
 
     ``--force`` also answers the prompt here, as the script's ``--force``
     always has. Prints the narration to stdout; a refusal's remaining text
-    goes to stderr and the exit code is :func:`unwind_exit_code`'s.
+    goes to stderr and the exit code is :func:`unwind_exit_code`'s. A
+    refusal whose text carries a dual-channel block is also recorded in the
+    refusal ledger of the ``--project`` it names (a dry run records nothing,
+    as it changes nothing); the printed text is not altered.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] not in CLI_VERBS:
@@ -1693,6 +2040,12 @@ def _cli_main(argv: list[str] | None = None) -> int:
             temp_root=opts.temp_root or None,
         )
     except UnwindRcError as exc:
+        if not opts.dry_run:
+            try:
+                project = ops_resolve.resolve_project_name(ctx, opts.project)
+            except OpsError:
+                project = opts.project
+            record_refusal_text(exc.text, project=project, kanban_root=ctx.kanban_root, surface="unwind.py:unwind_rc")
         if exc.text:
             _write_stderr(exc.text)
         return unwind_exit_code(exc)

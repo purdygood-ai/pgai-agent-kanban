@@ -14,7 +14,9 @@
 # byte-identical to what the roster band shows for that agent under an
 # identical crontab and clock. The schedule is the crontab, or, when it
 # schedules no kanban entry and the kanban root has a pseudocron.cfg, that
-# pseudocron schedule (lib/schedule_text.sh).
+# pseudocron schedule (lib/schedule_text.sh). With that pseudocron schedule
+# and the bundled scheduler not running, every row stays and NEXT reads
+# "not running".
 #
 # LAST FIRED and LAST RESULT are read from the agent's own cron log
 # ($KANBAN_ROOT/logs/cron-<agent>.log, lower-cased -- the same log
@@ -63,6 +65,8 @@
 # An agent whose cron log does not exist yet (a freshly installed
 # schedule entry that has not fired once) renders the literal value
 # "no log yet" in both columns rather than being dropped from the band.
+# A cron log that exists but cannot be read (a permissions change, a
+# damaged disk) renders "unknown" in both columns.
 #
 # Output shape (default, one line per roster agent):
 #   AGENT      LAST FIRED           LAST RESULT          NEXT
@@ -73,6 +77,10 @@
 # When neither the crontab nor a pseudocron.cfg resolves a roster agent:
 #   AGENT      LAST FIRED           LAST RESULT           NEXT
 #   no roster agents found — manual mode only
+#
+# When roster_entries.py fails (exits non-zero), the schedule was not read
+# and the band says so instead of "manual mode only":
+#   schedule unknown — roster could not be read (roster_entries.py failed)
 #
 # Usage:
 #   status-band.sh [--kanban-root <path>] [--no-color]
@@ -286,7 +294,8 @@ _status_band_reason_label() {
 # and the trim to the column are made here, in bash, exactly as before.
 #
 # Both outputs default to "no log yet" when <log_file> does not exist,
-# "no data yet" / "no result yet" when it exists but no matching line was
+# "unknown" when it exists and the tail of it cannot be read, and
+# "no data yet" / "no result yet" when it was read but no matching line was
 # found within the scan window (e.g. a firing still in progress, or a log
 # that predates the timestamped log() convention) -- never blank, and
 # never a raw log line.
@@ -301,11 +310,14 @@ _status_band_reason_label() {
 #   reason   the text is a done: completed=0 line's reason, for
 #            _status_band_reason_label
 #   cleanup  the text is a cleanup run's result text, for the column trim
+#   unread   the log could not be read; the timestamp and text are empty
 #
 # The caller appends one unterminated line to the window, and the scan
 # reads every line but the last: a window whose final line has no newline
 # (a log of one line not yet terminated) is then skipped exactly as a
 # `read` loop skips it, without an awk extension to tell the two apart.
+# That appended line reads "!" when the tail of the log could not be read,
+# and the scan then reports the kind "unread" with no timestamp.
 #
 # A "done: completed=N ... reason=\"...\"" line's count is the digits after
 # the line's first "done: completed=", and its reason is the text inside the
@@ -367,6 +379,10 @@ END {
   # A batch that entered no project, scanned back to the window start
   # without meeting an earlier closing line, still reads as its own reason.
   if (result_kind == "" && zero_batch) settle("label", disabled ? "project disabled" : "no project run")
+  if (held == "!") {
+    fired = ""
+    settle("unread", "")
+  }
   print fired
   print result_kind
   print result_text
@@ -388,10 +404,13 @@ _status_band_distill() {
   # every process of the pipeline before going on, so none outlives the
   # renderer to be left for PID 1 to reap (one zombie per render under a
   # PID 1 that never reaps). awk reads its input to the end, so tac is
-  # never cut off mid-write. A log tail cannot read (a permissions change
-  # under the pane, say) scans as an empty window: the placeholders stay.
+  # never cut off mid-write. A tail that fails (a permissions change under
+  # the pane, a read error on a damaged disk) ends the window with "!", not
+  # "x", and the scan reports it as unread: an unread log is never shown as
+  # an empty one.
   local _sbd_out _sbd_fields=()
-  _sbd_out="$({ tail -n 5000 "$log_file" | tac || true; printf 'x'; } | awk "$_STATUS_BAND_SCAN_AWK")" || true
+  _sbd_out="$({ if tail -n 5000 "$log_file" 2>/dev/null | tac; then printf 'x'; else printf '\n!'; fi; } \
+    | awk "$_STATUS_BAND_SCAN_AWK")" || true
   mapfile -t _sbd_fields <<<"$_sbd_out"
   (( ${#_sbd_fields[@]} >= 4 )) || return 0
 
@@ -410,6 +429,10 @@ _status_band_distill() {
         STATUS_BAND_LAST_RESULT="${STATUS_BAND_LAST_RESULT:0:_COL_RESULT_W-3}..."
       fi
       ;;
+    unread)
+      STATUS_BAND_LAST_FIRED="unknown"
+      STATUS_BAND_LAST_RESULT="unknown"
+      ;;
   esac
   return 0
 }
@@ -419,14 +442,16 @@ _status_band_distill() {
 #
 # Distils <log_file> as _status_band_distill does and keeps its values in
 # STATUS_BAND_LAST_FIRED / STATUS_BAND_LAST_RESULT only when it fired later
-# than the log already distilled into them: a timestamp outranks "no data
-# yet", which outranks "no log yet", and of two timestamps the later wins.
+# than the log already distilled into them: a timestamp outranks "unknown"
+# (a log that could not be read), which outranks "no data yet", which
+# outranks "no log yet", and of two timestamps the later wins.
 # ---------------------------------------------------------------------------
 _status_band_fired_rank() {
   case "$1" in
     "no log yet") printf '0' ;;
     "no data yet") printf '1' ;;
-    *) printf '2' ;;
+    "unknown") printf '2' ;;
+    *) printf '3' ;;
   esac
 }
 
@@ -453,12 +478,19 @@ CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "$CRON_PARSER_LIB")"
 NOW_TS="$(date +%s)"
 
 roster_band_fetch_entries "$ROSTER_ENTRIES_PY" "$CRON_PARSER_LIB" "$CRONTAB_TEXT" "$NOW_TS"
+# A pseudocron schedule no scheduler runs has no next run to show.
+dashboard_schedule_stopped_notice "$CRONTAB_TEXT" || true
 
 # ---------------------------------------------------------------------------
 # Render
 # ---------------------------------------------------------------------------
 printf '%s%s%s\n' "${BOLD}" "$(_status_band_row AGENT 'LAST FIRED' 'LAST RESULT' 'NEXT')" "$RESET"
 
+if [[ "$ROSTER_BAND_READ_FAILED" == "true" ]]; then
+  # The schedule was not read: never report that as "manual mode only".
+  printf 'schedule unknown \xe2\x80\x94 roster could not be read (roster_entries.py failed)\n'
+  exit 0
+fi
 if [[ ${#ROSTER_BAND_AGENTS[@]} -eq 0 ]]; then
   printf '%sno roster agents found \xe2\x80\x94 manual mode only%s\n' "${DIM}" "$RESET"
   exit 0
@@ -470,6 +502,7 @@ for _sb_i in "${!ROSTER_BAND_AGENTS[@]}"; do
   # NEXT is the same display text roster_band_fetch_entries built for this
   # agent, minus its own leading "<AGENT> " token -- never recomputed.
   _sb_next="${_sb_display#"${_sb_agent}" }"
+  [[ -n "$DASHBOARD_SCHEDULE_STOPPED_NOTICE" ]] && _sb_next="not running"
 
   _sb_log_file="${LOG_DIR}/cron-${_sb_agent,,}.log"
   _status_band_distill "$_sb_log_file"

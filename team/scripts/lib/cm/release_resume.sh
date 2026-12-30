@@ -4,17 +4,21 @@
 # CM release resume stage: finishes the close of a release that was tagged
 # but stopped before its closing summary (a kill, a crash, a lost host).
 # Without it, a re-run of cm/release.sh stops at Step 2 "no RC branch"
-# (release_preflight.sh), because Step 11 already deleted the RC branch, and
-# the steps after the stop -- release-state.md, bundle and bug promotion, the
-# per-RC record, the push, metrics, Fixed In, the archive -- never run.
+# (release_preflight.sh) when Step 11 already deleted the RC branch, or, when
+# the RC branch is still there, runs the pre-tag steps again under a tag
+# that already exists; either way the steps after the stop -- release-state.md,
+# bundle and bug promotion, the per-RC record, the push, metrics, Fixed In,
+# the archive -- never run.
 #
 # Public entry points
 # -------------------
 #   cm_release_resume_close
-#       Called once by cm_release_preflight's Step 2, just before its "no RC
-#       branch" stop. Returns 0, having changed nothing and printed nothing,
-#       unless the release is resumable:
-#         - no <prefix>rc/* branch (the only place it is called),
+#       Called by cm_release_preflight's Step 2 just before its "no RC
+#       branch" stop, and by cm_release_resume_tagged_rc below. Returns 0,
+#       having changed nothing and printed nothing, unless the release is
+#       resumable:
+#         - no <prefix>rc/* branch, or one cm_release_resume_tagged_rc found
+#           already tagged,
 #         - a close marker, <project root>/release-state/<version>.closing
 #           (release_close_marker.sh), whose version's tag <prefix><version>
 #           exists and points at the prefixed main branch's head; the marker
@@ -43,6 +47,27 @@
 #       --decide-only it returns at once: a decide-only run never resumes.
 #       When the tag is at main's head but Active RC names another version,
 #       cm_release_close_active_rc_guard refuses before any step runs.
+#   cm_release_resume_tagged_rc
+#       Called by cm_release_preflight's Step 2 once it has found the RC
+#       branch. Returns 0 at once, having changed nothing and printed
+#       nothing, unless a run of either release command (this one, or
+#       ship-rc.sh) already tagged this RC, as the repository shows it: the
+#       tag <prefix><version> points at the prefixed main branch's head, and
+#       main holds this RC's "Release <version>" commit with a tree
+#       identical to the RC branch's as it is now
+#       (_cm_release_prior_squash_commit, release_squash.sh; with that stage
+#       not loaded the RC is not taken as tagged). When no close marker
+#       release-state/<version>.closing exists (ship-rc.sh writes none), a
+#       fresh one with no finished step is written
+#       (cm_release_close_marker_write). It then prints one line, checks out
+#       the main branch and finishes the close through
+#       cm_release_resume_close, whose Step 11 deletes the RC branch: no
+#       pre-tag step runs, no release file is committed and main never
+#       moves back. Under --decide-only it returns at once, writing nothing.
+#       Before anything else it copies each ignored file of the dev tree that
+#       the RC branch or main tracks a file in the place of
+#       (pgai_agent_kanban.cm.ignored_files set-aside), for every run that
+#       found its RC branch; cm_release_put_back_changes settles the copies.
 #   cm_release_close_active_rc_guard <marker>
 #       Step 12's guard (release_close.sh calls it before its write) and the
 #       resume's up-front check. Returns 0 when Active RC reads ACTIVE_RC or
@@ -64,12 +89,15 @@
 # holds the RC's tree), because release.sh defines its own hook-step callback
 # after the preflight that calls this stage.
 #
-# Sourced by release_close.sh (which calls the guard at Step 12). Reads, by
+# Sourced by release_preflight.sh (whose Step 2 calls both resume entry
+# points) and release_close.sh (which calls the guard at Step 12). Reads, by
 # call time: PROJECT_NAME, KANBAN_ROOT, REPO_ROOT, MAIN_BRANCH, _RELEASE_PREFIX,
-# RELEASE_STATE, _CM_PROJECT_ROOT, PROJECT_HOOKS_DIR, _CM_DECIDE_ONLY; sets
-# ACTIVE_RC, RC_BRANCH, RELEASE_TAG and the marker's saved variables. Uses
+# RELEASE_STATE, _CM_PROJECT_ROOT, PROJECT_HOOKS_DIR, _CM_DECIDE_ONLY, and
+# ACTIVE_RC and RC_BRANCH for the tagged-RC check; sets ACTIVE_RC, RC_BRANCH,
+# RELEASE_TAG and the marker's saved variables. Uses git_step (release.sh),
+# _cm_release_prior_squash_commit (release_squash.sh),
 # pp_run_ops, pp_prefix_tag, pp_git_remote_name, pgai_format_error_contract,
-# cm_release_close_marker_stranded_heads and _report_stranded
+# cm_release_close_marker_stranded_heads, _report_stranded and _write
 # (release_close_marker.sh), cm_release_close, cm_release_record_missing, semver_gte,
 # _cm_release_campaign_spend_parse_until (release_campaign_spend.sh),
 # cm_resolve_and_enforce_hook and _run_release_hook. No inline Python: the
@@ -84,6 +112,12 @@ fi
 # read_field, which the guard reads Active RC with.
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+# git_checkout, for the checkouts here and release_preflight.sh's Step 4a: a
+# checkout git made counts as made when only the post-checkout hook failed.
+if ! declare -F git_checkout >/dev/null 2>&1; then
+    # shellcheck source=../git_checkout.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/../git_checkout.sh"
+fi
 
 # _cm_release_resume_tag_at_main <version>: prints the release tag
 # <prefix><version> when it exists and points at the prefixed main branch's
@@ -230,6 +264,21 @@ cm_release_close_active_rc_guard() {
   # erase that RC's state -- an invariant, not a guess to paper over.
   # CENSUS-ANCHOR: release-resume-active-rc-mismatch-01
   exit 1
+}
+
+# cm_release_resume_tagged_rc -- entry point (see header doc above).
+cm_release_resume_tagged_rc() {
+  [[ "${_CM_DECIDE_ONLY:-false}" == "true" || -z "${_CM_PROJECT_ROOT:-}" ]] && return 0
+  pp_run_ops pgai_agent_kanban.cm.ignored_files set-aside --repo "$REPO_ROOT" --label "[cm-release]" "$RC_BRANCH" "$MAIN_BRANCH" || true
+  local tag
+  tag="$(_cm_release_resume_tag_at_main "$ACTIVE_RC")" || return 0
+  declare -F _cm_release_prior_squash_commit >/dev/null 2>&1 || return 0
+  [[ -n "$(_cm_release_prior_squash_commit)" ]] || return 0
+  # The tag and the tree decide; a tag ship-rc.sh made left no marker to resume from.
+  [[ -f "${_CM_PROJECT_ROOT}/release-state/${ACTIVE_RC}.closing" ]] || { RELEASE_TAG="$tag"; cm_release_close_marker_write; }
+  echo "[cm-release] ${ACTIVE_RC} is already tagged ${tag} at ${MAIN_BRANCH}'s head by an interrupted run, and ${RC_BRANCH} is unchanged since; checking out ${MAIN_BRANCH} to finish its close."
+  git_step "git checkout ${MAIN_BRANCH}" git_checkout "$REPO_ROOT" --quiet "$MAIN_BRANCH"
+  cm_release_resume_close
 }
 
 # cm_release_resume_close -- entry point (see header doc above).

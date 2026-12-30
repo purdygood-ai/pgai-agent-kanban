@@ -10,6 +10,9 @@ the pieces it composes:
 * :func:`resolve_git_target` — the dev tree, feature branch, source branch
   and (still present) worktree a blocked task's git work lives in, shared
   by every action that reads the task's repository.
+* :func:`commits_of_its_own` — whether the feature branch the wake would
+  re-create for a task holds commits no other ref reaches, so a requeue
+  that names no resume mode keeps that branch (``resume: branch``).
 * :func:`snapshot_commits_ahead` — before a timed-out task is requeued onto
   its existing branch, record the commits that branch holds ahead of the
   source branch under ``artifacts/block-evidence/commits-ahead-<UTC>.txt``.
@@ -31,10 +34,11 @@ the pieces it composes:
 
 Requeue budget
 --------------
-A verifier passes on any block other than the one its action addressed, so
-a task whose blocks alternate between two reasons (a timeout, then a dirty
-worktree, then a timeout...) passes every verification, restarts its block
-epoch each time and would be requeued forever. The budget is the bound
+A block for a different reason from the one a requeue addressed starts a
+new block epoch (``block_triage.same_failure``), so a task whose blocks
+alternate between two reasons (a timeout, then a dirty worktree, then a
+timeout...) restarts its block epoch each time and would be requeued
+forever. The budget is the bound
 that survives epoch restarts: the Block Record's ``requeues`` counts every
 requeue since the record was created and is reset only when the task
 reaches DONE or WONT-DO (which removes the record). Once it reaches the
@@ -72,7 +76,7 @@ other evidence file.
 
 Usage (import):
     from pgai_agent_kanban.overwatch.block_requeue import (
-        resolve_git_target, snapshot_commits_ahead, timeout_seconds, zero_progress_count,
+        resolve_git_target, commits_of_its_own, snapshot_commits_ahead, timeout_seconds, zero_progress_count,
         zero_progress_reset_text, transient_retry_state, PendingCheck,
         read_ledger, append_pending, settle_entry, latest_pending, verify,
         resolve_requeue_budget, RequeueBudgetError,
@@ -95,6 +99,7 @@ from pgai_agent_kanban.lib import ini
 from pgai_agent_kanban.lib.atomic_write import atomic_write
 from pgai_agent_kanban.lib.branch_prefix import InvalidBranchPrefixError, ini_branch_prefix_for_project_root
 from pgai_agent_kanban.lib.timeutil import compact_utc_stamp, format_iso
+from pgai_agent_kanban.ops import write as ops_write
 from pgai_agent_kanban.overwatch.block_evidence import latest_dispatch
 from pgai_agent_kanban.overwatch.block_record import NONE_VALUE, BlockRecord, parse_evidence
 from pgai_agent_kanban.overwatch.readonly_git import run_readonly_git
@@ -290,6 +295,58 @@ def resolve_git_target(task_dir: Path, record: BlockRecord, *, require_source: b
         source=source,
         worktree=worktree,
     )
+
+
+def wake_feature_branch(task_dir: Path) -> str:
+    """The feature branch the wake creates for the task in *task_dir*.
+
+    ``<branch_prefix>feature/<task id>``, the name the dispatch passes to
+    ``create_task_worktree`` (``wake_driver_worktree.sh``); a prefix the
+    project's configuration refuses reads as none.
+    """
+    try:
+        prefix = ini_branch_prefix_for_project_root(project_root_of(task_dir))
+    except InvalidBranchPrefixError:
+        prefix = ""
+    return f"{prefix}feature/{task_dir.name}"
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnCommits:
+    """A feature branch holding commits no other ref reaches.
+
+    Fields:
+        branch  the branch name.
+        count   how many commits only it holds; -1 when git could not count
+                them (an unknown count is kept as work, never guessed safe).
+        tip     the branch tip, abbreviated.
+    """
+
+    branch: str
+    count: int
+    tip: str
+
+
+def commits_of_its_own(task_dir: Path) -> OwnCommits | None:
+    """The commits only the task's feature branch holds, or None.
+
+    The branch is the one the wake re-creates on dispatch
+    (:func:`wake_feature_branch`) in the project's dev tree; the test is the
+    one the wake's own requeues and the operator reset apply
+    (``ops.write._unmerged_branch_commits``): a commit counts when no other
+    local branch, tag or remote-tracking ref reaches it (the dev tree's
+    HEAD never counts). None when no dev tree is configured or readable, the branch does
+    not exist, or every commit on it is reachable from elsewhere: a fresh
+    start then loses nothing. Read-only git only.
+    """
+    repo = configured_dev_tree(project_root_of(task_dir))
+    if repo is None or not repo.is_dir():
+        return None
+    branch = wake_feature_branch(task_dir)
+    unique = ops_write._unmerged_branch_commits(repo, branch)
+    if unique is None:
+        return None
+    return OwnCommits(branch=branch, count=unique[0], tip=unique[1])
 
 
 # ---------------------------------------------------------------------------

@@ -105,8 +105,10 @@ RUN claude --version \
 # (team/scripts/container-shell.sh) bind-mounts the operator's home and the
 # kanban root at matching host and container paths, so under docker the
 # image's user id must equal the host user's. KANBAN_UID/KANBAN_GID default
-# to 1000, as in the debian and rocky9 flavors; build for another id with
-# docker/build.sh claude-abliterated --uid N --gid N. Whatever this
+# to 1000, as in the debian and rocky9 flavors; under docker,
+# docker/build.sh passes the host user's id, and --uid N --gid N build for
+# another id. --no-log-init keeps a large id from growing /var/log/lastlog
+# into a huge sparse file. Whatever this
 # third-party base image left at those ids on arrival, the image must end up
 # owning exactly them: reconcile rather than collide. Handles all three
 # arrival states and is idempotent -- rerunning this block once it has
@@ -121,7 +123,7 @@ RUN existing_group="$(getent group "${KANBAN_GID}" | cut -d: -f1)"; \
     fi; \
     existing_user="$(getent passwd "${KANBAN_UID}" | cut -d: -f1)"; \
     if [ -z "${existing_user}" ]; then \
-        useradd --uid "${KANBAN_UID}" --gid "${KANBAN_GID}" --create-home --shell /bin/bash kanban; \
+        useradd --no-log-init --uid "${KANBAN_UID}" --gid "${KANBAN_GID}" --create-home --shell /bin/bash kanban; \
     elif [ "${existing_user}" != "kanban" ]; then \
         usermod --login kanban --gid "${KANBAN_GID}" --home /home/kanban --move-home "${existing_user}"; \
     fi

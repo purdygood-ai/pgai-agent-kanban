@@ -24,6 +24,10 @@ WHAT THE STUB DOES
 - ``claude --version`` -- prints a fixed, caller-controlled version string
   and exits 0.  Answers the identity-log block's version query
   (``team/scripts/wake/claude.sh``'s ``PROVIDER-IDENTITY-LOG`` block).
+- ``claude auth status ...`` -- answers the login question the model
+  preflight asks (``claude_login_state``) and exits; not counted as a call.
+  Logged in by default; ``set_stub_login`` makes it answer logged out or
+  unreadably.
 - Any other invocation (a task dispatch via ``provider_dispatch``) --
   increments a durable call counter under *control_dir*, dumps its own
   received environment to ``call-<n>-env.txt`` (this is what proves a value
@@ -74,7 +78,8 @@ WHAT THE STUB DOES
                                 modes, after ``set_stub_hang_state`` the stub
                                 first writes that State through the real
                                 ``task-status.sh`` (the kanban root, project
-                                and task taken from the status.md path), as
+                                and task taken from the status.md path, every
+                                live name removed), as
                                 an agent finishing its task and then hanging
                                 on a stray tool call does.
     reject-stack-flag        -- a call given
@@ -126,6 +131,8 @@ import shlex
 import stat
 from pathlib import Path
 
+from pgai_agent_kanban.lib.sandbox_env import LIVE_NAMES
+
 _DEFAULT_VERSION = "2.1.251 (Claude Code)"
 
 # The provider's safeguard stop. Built from the wording the prompt-delivery
@@ -141,6 +148,12 @@ _FAIL_TEXT = "stub provider failure"
 
 #: The real status writer a hang mode runs after ``set_stub_hang_state``.
 _TASK_STATUS_SH = Path(__file__).resolve().parents[2] / "scripts" / "task-status.sh"
+
+#: ``env`` options removing every live name, so the status write a hang mode
+#: makes acts on the root taken from the status.md path and on nothing an
+#: inherited live path names. The names are the one list in
+#: ``pgai_agent_kanban.lib.sandbox_env``.
+_LIVE_NAME_UNSETS = " ".join(f"-u {shlex.quote(name)}" for name in LIVE_NAMES)
 
 _USAGE_LIMIT_TEXT = "Claude usage limit reached."
 
@@ -239,6 +252,15 @@ for _arg in "$@"; do
     exit 0
   fi
 done
+
+# --- auth status query: answer per set_stub_login and exit, not counted ---
+if [[ "${{1:-}}" == "auth" && "${{2:-}}" == "status" ]]; then
+  case "$(cat "$CONTROL_DIR/login" 2>/dev/null || echo logged-in)" in
+    logged-out) echo '{{"loggedIn": false, "authMethod": "none"}}'; exit 1 ;;
+    unreadable) echo "stub: cannot read the login state" >&2; exit 2 ;;
+    *) echo '{{"loggedIn": true, "authMethod": "oauth_token"}}'; exit 0 ;;
+  esac
+fi
 
 mkdir -p "$CONTROL_DIR"
 
@@ -370,7 +392,7 @@ if [[ "$mode" == "hang" || "$mode" == "hang-ignore-term" ]]; then
   if [[ -f "$CONTROL_DIR/hang-state" && "$status_path" == */projects/*/tasks/*/status.md ]]; then
     _task_dir="${{status_path%/status.md}}"; _root="${{_task_dir%/projects/*}}"
     _rest="${{_task_dir#"$_root"/projects/}}"
-    env -u PGAI_TASKS_DIR -u PGAI_PROJECT_ROOT KANBAN_ROOT="$_root" PGAI_AGENT_KANBAN_ROOT_PATH="$_root" \
+    env {_LIVE_NAME_UNSETS} KANBAN_ROOT="$_root" PGAI_AGENT_KANBAN_ROOT_PATH="$_root" \
       bash {shlex.quote(str(_TASK_STATUS_SH))} --project "${{_rest%%/*}}" --key "${{_task_dir##*/}}" \
       --state "$(cat "$CONTROL_DIR/hang-state")" >/dev/null 2>&1
   fi
@@ -446,6 +468,13 @@ def set_stub_mode(control_dir: Path, mode: str) -> None:
     module's docstring for what each does.
     """
     (control_dir / "mode").write_text(mode + "\n", encoding="utf-8")
+
+
+def set_stub_login(control_dir: Path, state: str) -> None:
+    """Set how ``claude auth status`` answers: ``"logged-in"`` (the default),
+    ``"logged-out"`` (``loggedIn`` false, exit 1, as the real CLI does) or
+    ``"unreadable"`` (no JSON, exit 2)."""
+    (control_dir / "login").write_text(state + "\n", encoding="utf-8")
 
 
 def set_stub_stop(control_dir: Path, *, exit_code: int = 1, state: str | None = None, quoted: bool = False) -> None:
@@ -550,7 +579,7 @@ def set_stub_hang_state(control_dir: Path, state: str) -> None:
 
 def call_count(control_dir: Path) -> int:
     """Number of times the stub has been invoked in task-dispatch mode
-    (``--version`` queries are not counted)."""
+    (``--version`` and ``auth status`` queries are not counted)."""
     count_file = control_dir / "call_count"
     if not count_file.exists():
         return 0
